@@ -42,6 +42,17 @@ int potrf(int n, std::complex<double>* a);
 // Multi-threaded real symmetric positive-definite Cholesky (A = U^T U) into upper triangle of a.
 // Returns -1 if no host LAPACK library is available, 0 on success, or LAPACK info > 0.
 int potrf_upper(int n, double* a);
+// Multi-threaded complete-pivoted Cholesky (P^T A P = L L^T) for positive-semidefinite matrices (LAPACK dpstrf).
+// On exit (return >= 0): lower triangle of columns 0..rank-1 of a holds L_piv, piv_out[0..n-1] holds 0-based
+// permutation indices so row piv_out[i] of unpermuted L equals row i of L_piv. Returns -1 if dpstrf is unavailable,
+// 0 if full rank, or LAPACK info > 0 if numerically rank-deficient (valid truncated factorization of rank `rank`).
+bool has_pstrf();
+int pstrf_lower(int n, double* a, int* piv_out, int& rank, double tol);
+// Multi-threaded thin Householder QR (A = Q R) for m >= n column-major matrices (LAPACK dgeqrf + dorgqr).
+// Overwrites a (m x n) with orthonormal Q (m x n) and writes upper-triangular R (n x n) to r_out.
+// Returns -1 if dgeqrf/dorgqr are unavailable, 0 on success, or LAPACK info.
+bool has_thin_qr();
+int thin_qr(int m, int n, double* a, double* r_out);
 // The same, and R^-1 into the upper triangle of inv (lower triangle zeroed). Return 0, or LAPACK's info of the
 // step that failed.
 int potrf_inverse(int n, double* a, double* inv);

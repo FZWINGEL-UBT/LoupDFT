@@ -187,6 +187,23 @@ def _bind_v7_api(c_lib):
             ],
             ci,
         ),
+        "ldft_gto_v8_nmr_response": (
+            [
+                vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v8_thc_response_rks": (
+            [
+                vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
+                ip, dp, ci, dp, ip,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
     }
 
     for name, (argtypes, restype) in required_sigs.items():
@@ -1424,11 +1441,10 @@ class TenXCV7:
         build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
         k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
         if for_response:
-            sxc_x = ncart * (ncart + 1) // 2
-            sbc_x = n * (n + 1) // 2
-            per_c_giao_x = 8.0 * (3.0 * sxc_x + 4.0 * n * n + 3.5 * sbc_x)
-            giao_shell_scr_x = int(max_aux_ncart * per_c_giao_x / 0.40) + (256 << 20)
-            resp_scr = max(2 * cubic + u_bytes + (256 << 20), giao_shell_scr_x)
+            # AO-pair-blocked GIAO stream caps GIAO scratch <= 384 MiB for any l_max / nao.
+            # giao_jk holds cached by_ (cubic) + bcp (cubic) alongside scratch; giao_k_mat streams host-buffered BM'.
+            giao_shell_scr_x = 448 << 20
+            resp_scr = max(2 * cubic + u_bytes + (192 << 20), 2 * cubic + giao_shell_scr_x)
         else:
             resp_scr = 0
         stage_x = 2 * rcol_x * pblk_x
@@ -1573,13 +1589,27 @@ class TenXCV7:
         want_resp = bool(for_response) or (self.lr_compress == 0.0) or (n <= 320)
         if want_resp:
             nbuf_b = aux_j * nocc_act * nvirt_act * 8
-            sxc_j = ncart * (ncart + 1) // 2
-            sbc_j = n * (n + 1) // 2
-            per_c_giao_j = 8.0 * (3.0 * sxc_j + 4.0 * n * n + 3.5 * sbc_j)
-            giao_shell_scr_j = int(max_aux_ncart * per_c_giao_j / 0.40) + (256 << 20)
+            # AO-pair-blocked GIAO stream caps GIAO scratch <= 384 MiB (+ Ozaki margin = 512 MiB) for any l_max / nao.
+            giao_shell_scr_j = 512 << 20
             giao_peak_b = max(2 * cubic_j + u_bytes + (256 << 20), giao_shell_scr_j)
-            # Streamed v7_nmr_response_rks holds at most 19*nbuf (8 top-level + 11 Part B) + ~24*ne2
-            nmr_peak_b = 21 * nbuf_b + 24 * ne2_b + (256 << 20)
+            nmr_thc_auto = int(os.environ.get("LOUPDFT_NMR_THC_AUTO_NAO", "380") or "380")
+            use_thc_resp = (self.use_thc == "on") or (self.use_thc == "auto" and n >= nmr_thc_auto)
+            if use_thc_resp:
+                # Theta-only build_mag Theorem-3 level=3 THC NMR avoids 16*nbuf dense B0/B1/gam0/gam1 storage.
+                # Actual level=3 nmu is ~9.5-10.2*nao (e.g. 5118 for nao=505 Cr(CO)6); Part A & Part B do not overlap.
+                corr_scr_j = thc_scr_j
+                nmu_nmr = int(max(10.3 * n, 115.0 * int(self.mol.natm)))
+                if self.mr_mode == "diff":
+                    nmr_peak_b = max(thc_scr_j, 12 * 8 * nmu_nmr * nmu_nmr + 14 * ne2_b + (768 << 20))
+                else:
+                    nmr_peak_b = max(thc_scr_j, 8 * 8 * nmu_nmr * nmu_nmr + 4 * ne2_b + (768 << 20))
+            else:
+                # Streamed v8 v7_nmr_response_rks runs Part A (8+8=16*nbuf + 18-20*ne2) and Part B (8+7=15*nbuf +
+                # 14*ne2 for diff; 0 for log_rpa/ring/ring_diff) in disjoint ArenaScopes + Ozaki-I scratch headroom.
+                part_a_ne2 = 22 if self.mr_mode in ("ring_diff", "log_rpa") else 18
+                part_a_b = 16 * nbuf_b + part_a_ne2 * ne2_b
+                part_b_b = (15 * nbuf_b + 14 * ne2_b) if self.mr_mode == "diff" else 0
+                nmr_peak_b = max(part_a_b, part_b_b) + (384 << 20)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
                 resp_cap = max(giao_peak_b, int(0.80 * room_b) - b_j_est - w_bytes - (256 << 20))
@@ -1588,9 +1618,14 @@ class TenXCV7:
                 resp_scr_j = resp_raw
         else:
             resp_scr_j = 0
+        # Reserve persistent by_ = B_j @ Co whenever NMR/grad response will call fit_j.set_k_right(Co)
+        # (a_sr != 0) or SCF keeps in-core B_j @ Co, so correlated response never loses Ozaki-I scratch room.
         inc_by_j = (
             cubic_j
-            if (self.single_switch is not None and self.single_switch > 0.0 and cubic_j <= (256 << 20))
+            if (
+                (want_resp and self.a_sr != 0.0)
+                or (self.single_switch is not None and self.single_switch > 0.0 and cubic_j <= (256 << 20))
+            )
             else 0
         )
         work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, corr_scr_j, resp_scr_j) + (64 << 20)

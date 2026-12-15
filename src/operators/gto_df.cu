@@ -155,12 +155,16 @@ void ExchangeCache32::reserve(Device& dev, int n, int naux, int width, bool allo
   tail_ = {};
   disabled_ = true;
   if (off && std::string(off) == "0") return;
+  const bool force_ext = (off && std::string(off) == "1");
   const std::size_t bytes = sizeof(float) * n * n * naux;
   // All users submit the unpack and its products on dev.stream() after
   // allocating their working panels. Later phases may reclaim the tail.
   tail_ = dev.arena().borrow_tail(bytes);
   if (!tail_.data) {
     if (!allow_external) return;
+    // Avoid blowing up peak VRAM with multi-GiB external FP32 B copies when a large arena is already
+    // resident (e.g. fit_x on Caffeine 0.78 GiB / Cr(CO)6 2.59 GiB); on-the-fly pblk unpack costs < 0.2 s.
+    if (!force_ext && bytes > (512ULL << 20) && dev.arena().capacity() >= (1ULL << 30)) return;
     std::size_t free_b = 0, total_b = 0;
     if (gpuMemGetInfo(&free_b, &total_b) != gpuSuccess) return;
     const auto reserve = std::max<std::size_t>(1ULL << 30, (total_b + 9) / 10);
@@ -394,21 +398,38 @@ __global__ void mirror_fields(T* fields, int n, int nt) {
   }
 }
 
+static void mirror_giao_fields(Device& dev, int ns, int pb, double* fields, bool f32) {
+  if (!fields || pb <= 0) return;
+  const int nt = (ns + 31) / 32;
+  const dim3 grid(nt * nt, 3 * pb), block(32, 8);
+  if (f32) mirror_fields<<<grid, block, 0, dev.stream()>>>(reinterpret_cast<float*>(fields), ns, nt);
+  else mirror_fields<<<grid, block, 0, dev.stream()>>>(fields, ns, nt);
+  LDFT_CUDA(gpuGetLastError());
+}
+
 static void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
                         const double* cart, i64 component_stride, const double* centres, const double* cfit,
-                        double* vj, double* fields, bool f32, const int* row_index) {
+                        double* vj, double* fields, bool f32, const int* row_index,
+                        int b_sph0 = 0, int b_sph1 = -1, i64 pair_off = 0, i64 pair_stride = 0,
+                        bool do_mirror = true) {
   const int ns = orb.nsph, nc = orb.ncart;
+  if (b_sph1 < 0) b_sph1 = ns;
+  const int nb = b_sph1 - b_sph0;
+  if (nb <= 0 || pb <= 0) return;
   const int *ao = orb.sph_off, *ar = orb.sph_row;
   const double* av = orb.sph_val;
   const int *off = aux.sph_off + p0, *row = aux.sph_row;
   const double* val = aux.sph_val;
   const i64 nn = i64(ns) * ns, field = nn * pb;
-  const i64 np = cart_pairs(nc);
+  const i64 np = (pair_stride > 0) ? pair_stride : cart_pairs(nc);
   // Different centres imply different shells, so every Cartesian entry
   // needed by a lower spherical pair is itself in the stored triangle.
-  parallel_for(dev, nn, [=] __device__(i64 i) {
-    const int a = i % ns, b = i / ns, m = 3 * a, n = 3 * b;
+  parallel_for(dev, i64(ns) * nb, [=] __device__(i64 idx) {
+    const int a = static_cast<int>(idx % ns);
+    const int b = b_sph0 + static_cast<int>(idx / ns);
     if (a < b) return;
+    const i64 i = i64(a) + i64(b) * ns;
+    const int m = 3 * a, n = 3 * b;
     const int a0 = ao[a], a1 = ao[a + 1], b0 = ao[b], b1 = ao[b + 1];
     const double dx = centres[m] - centres[n], dy = centres[m + 1] - centres[n + 1],
                  dz = centres[m + 2] - centres[n + 2];
@@ -426,7 +447,7 @@ static void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::De
           double tx = 0, ty = 0, tz = 0;
           for (int l = b0; l < b1; ++l) {
             const i64 col = ar[l];
-            const double* u = base + (ar[j] + col * nc - col * (col + 1) / 2);
+            const double* u = base + (ar[j] + col * nc - col * (col + 1) / 2 - pair_off);
             tx += av[l] * u[0];
             ty += av[l] * u[component_stride];
             tz += av[l] * u[2 * component_stride];
@@ -469,12 +490,116 @@ static void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::De
       vj[2 * nn + t] -= jz;
     }
   });
-  if (!fields) return;
-  const int nt = (ns + 31) / 32;
-  const dim3 grid(nt * nt, 3 * pb), block(32, 8);
-  if (f32) mirror_fields<<<grid, block, 0, dev.stream()>>>(reinterpret_cast<float*>(fields), ns, nt);
-  else mirror_fields<<<grid, block, 0, dev.stream()>>>(fields, ns, nt);
-  LDFT_CUDA(gpuGetLastError());
+  if (fields && do_mirror) mirror_giao_fields(dev, ns, pb, fields, f32);
+}
+
+struct GiaoBChunk {
+  int b_sh0 = 0, b_sh1 = 0;
+  int b_sph0 = 0, b_sph1 = 0;
+  i64 pair_off = 0;
+  i64 sxc = 0;
+};
+
+struct GiaoStreamPlan {
+  std::vector<GiaoBChunk> bchunks;
+  i64 sxc_alloc = 0;
+  int cmax_x = 1;
+  int pmax = 1;
+};
+
+// Bounded-VRAM AO-pair-blocked GIAO stream planner: guarantees total GIAO scratch stays <= 384 MiB
+// (and <= 50% of remaining arena) for ANY auxiliary angular momentum l_max (g/h/i/k) and ANY nao by
+// partitioning orbital column shells [b_sh0, b_sh1) into contiguous lower-triangle slabs and sub-blocking
+// spherical auxiliary functions [p0 + q0, p0 + q0 + qb). Keeps single-chunk fast path whenever room suffices.
+static GiaoStreamPlan make_giao_stream_plan(const HostBasis& orb_h, const GtoDf::DevBasis& orb,
+                                            const HostBasis& aux_h, const GtoDf::DevBasis& aux,
+                                            std::size_t room_bytes, double per_p_bytes) {
+  GiaoStreamPlan plan;
+  const int nraw = orb.nshell, nco = orb.ncart, ns = orb.nsph;
+  const i64 sxc_full = cart_pairs(nco);
+  int max_aux_ncart = 1;
+  for (const Shell& sh : aux_h.shells) max_aux_ncart = std::max(max_aux_ncart, ncart(sh.l));
+
+  std::size_t cap_mb = 384;
+  if (const char* e = std::getenv("LOUPDFT_GIAO_SCRATCH_MB")) {
+    const int v = std::atoi(e);
+    if (v > 0) cap_mb = static_cast<std::size_t>(v);
+  }
+  const std::size_t cap_bytes = cap_mb << 20;
+  const std::size_t room_half = static_cast<std::size_t>(0.50 * static_cast<double>(room_bytes));
+  const std::size_t total_budget = std::max<std::size_t>(1ULL << 20, std::min(cap_bytes, room_half));
+
+  int force_chunks = 0;
+  if (const char* e = std::getenv("LOUPDFT_GIAO_FORCE_CHUNK")) force_chunks = std::atoi(e);
+  int force_pmax = 0;
+  if (const char* e = std::getenv("LOUPDFT_GIAO_FORCE_PMAX")) force_pmax = std::atoi(e);
+
+  const bool need_p = (per_p_bytes > 0.0);
+  const double x_one_shell_bytes = 24.0 * static_cast<double>(sxc_full) * static_cast<double>(max_aux_ncart);
+  const double min_p_bytes = need_p ? per_p_bytes : 0.0;
+  const double max_x_for_single =
+      need_p ? std::max<double>(0.0, std::min<double>(0.65 * static_cast<double>(total_budget),
+                                                      static_cast<double>(total_budget) - min_p_bytes))
+             : static_cast<double>(total_budget);
+
+  if (force_chunks <= 1 && x_one_shell_bytes <= max_x_for_single) {
+    plan.bchunks.push_back({0, nraw, 0, ns, 0, sxc_full});
+    plan.sxc_alloc = sxc_full;
+    if (!need_p) {
+      plan.cmax_x = std::min(aux.ncart, std::min(2048, std::max(max_aux_ncart,
+          static_cast<int>(static_cast<double>(total_budget) / std::max(1.0, 24.0 * static_cast<double>(sxc_full))))));
+      plan.pmax = std::min(aux.nsph, 2048);
+    } else {
+      const double denom = 24.0 * static_cast<double>(sxc_full) + per_p_bytes;
+      int c_joint = static_cast<int>(static_cast<double>(total_budget) / std::max(1.0, denom));
+      c_joint = std::max(max_aux_ncart, std::min(aux.ncart, std::min(2048, c_joint)));
+      if (24.0 * static_cast<double>(sxc_full) * c_joint > max_x_for_single) c_joint = max_aux_ncart;
+      plan.cmax_x = c_joint;
+      const double p_rem = std::max(per_p_bytes,
+          static_cast<double>(total_budget) - 24.0 * static_cast<double>(sxc_full) * plan.cmax_x);
+      plan.pmax = std::max(1, std::min(aux.nsph, std::min(2048, static_cast<int>(p_rem / per_p_bytes))));
+    }
+  } else {
+    const double budget_x = need_p ? std::max<double>(1.0, 0.50 * static_cast<double>(total_budget))
+                                   : static_cast<double>(total_budget);
+    i64 target_sxc = std::max<i64>(1, static_cast<i64>(budget_x / std::max(1.0, 24.0 * max_aux_ncart)));
+    if (force_chunks > 1) {
+      target_sxc = std::min(target_sxc, std::max<i64>(1, sxc_full / force_chunks));
+    }
+    const bool orb_cart = (orb.nsph == orb.ncart);
+    int sh0 = 0, sph0 = 0;
+    while (sh0 < nraw) {
+      const i64 col0 = orb_h.shells[sh0].cart;
+      const i64 off0 = col0 * nco - col0 * (col0 - 1) / 2;
+      int sh1 = sh0, sph1 = sph0;
+      i64 cur_sxc = 0;
+      while (sh1 < nraw) {
+        const int l = orb_h.shells[sh1].l;
+        const i64 next_col1 = (sh1 + 1 < nraw) ? orb_h.shells[sh1 + 1].cart : nco;
+        const i64 next_off1 = next_col1 * nco - next_col1 * (next_col1 - 1) / 2;
+        const i64 next_sxc = next_off1 - off0;
+        if (sh1 > sh0 && next_sxc > target_sxc) break;
+        cur_sxc = next_sxc;
+        sph1 += orb_cart ? ncart(l) : (2 * l + 1);
+        ++sh1;
+      }
+      plan.bchunks.push_back({sh0, sh1, sph0, sph1, off0, cur_sxc});
+      plan.sxc_alloc = std::max(plan.sxc_alloc, cur_sxc);
+      sh0 = sh1;
+      sph0 = sph1;
+    }
+    plan.cmax_x = std::min(aux.ncart, std::min(2048, std::max(max_aux_ncart,
+        static_cast<int>(budget_x / std::max(1.0, 24.0 * static_cast<double>(plan.sxc_alloc))))));
+    if (!need_p) {
+      plan.pmax = std::min(aux.nsph, 2048);
+    } else {
+      const double x_bytes = 24.0 * static_cast<double>(plan.sxc_alloc) * plan.cmax_x;
+      const double p_rem = std::max(per_p_bytes, static_cast<double>(total_budget) - x_bytes);
+      plan.pmax = std::max(1, std::min(aux.nsph, std::min(2048, static_cast<int>(p_rem / per_p_bytes))));
+    }
+  }
+  if (force_pmax > 0) plan.pmax = std::max(1, std::min(plan.pmax, force_pmax));
+  return plan;
 }
 
 GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
@@ -566,7 +691,12 @@ std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const Host
 
 TripleBlocks::TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
                            const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center,
-                           double omega) {
+                           double omega)
+    : lmax_(lmax) {
+  orb_l_.reserve(orb.shells.size());
+  for (const Shell& s : orb.shells) orb_l_.push_back(s.l);
+  aux_l_.reserve(aux.shells.size());
+  for (const Shell& s : aux.shells) aux_l_.push_back(s.l);
   std::vector<Pair> kept;
   kept.reserve(sorted.size());
   std::vector<int> counts(lmax + 1);
@@ -663,6 +793,7 @@ TripleBlocks::TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& a
   }
   pairs = dev.arena().alloc<Pair>(np);
   if (np) dev.upload(pairs, kept.data(), np * sizeof(Pair));
+  kept_h_ = std::move(kept);
   offsets = dev.arena().alloc<i64>(prefix.size());
   dev.upload(offsets, prefix.data(), prefix.size() * sizeof(i64));
 }
@@ -738,6 +869,46 @@ std::pair<int, int> TripleBlocks::expand(Device& dev, int norb, int s0, int s1, 
     const i64 pos = i < off[c + 1] - off[c] ? off[c] - off[s0] + i : small + t - (off[c + 1] - off[s0]);
     tr[pos] = {ab[i].a, ab[i].b, norb + c};
   });
+  return {total, small};
+}
+
+int TripleBlocks::count_bchunk_pairs(int b_sh0, int b_sh1) const {
+  int cnt = 0;
+  for (const Pair& p : kept_h_) {
+    if (p.b >= b_sh0 && p.b < b_sh1) ++cnt;
+  }
+  return cnt;
+}
+
+std::pair<int, int> TripleBlocks::expand_bchunk(Device& dev, int norb, int s0, int s1, int b_sh0, int b_sh1,
+                                                Triple* tr) const {
+  if (!np) return {0, 0};
+  if (b_sh0 == 0 && b_sh1 == static_cast<int>(orb_l_.size())) return expand(dev, norb, s0, s1, tr);
+  std::vector<Triple> host_sm, host_lg;
+  if (erfc_screened_) {
+    for (int c = s0; c < s1; ++c) {
+      for (const Pair& p : erfc_small_[c])
+        if (p.b >= b_sh0 && p.b < b_sh1) host_sm.push_back({p.a, p.b, norb + c});
+      for (const Pair& p : erfc_large_[c])
+        if (p.b >= b_sh0 && p.b < b_sh1) host_lg.push_back({p.a, p.b, norb + c});
+    }
+  } else {
+    for (int c = s0; c < s1; ++c) {
+      const int lc = aux_l_[c];
+      for (const Pair& p : kept_h_) {
+        if (p.b < b_sh0 || p.b >= b_sh1) continue;
+        if (orb_l_[p.a] + orb_l_[p.b] + lc <= lmax_)
+          host_sm.push_back({p.a, p.b, norb + c});
+        else
+          host_lg.push_back({p.a, p.b, norb + c});
+      }
+    }
+  }
+  const int small = static_cast<int>(host_sm.size());
+  const int total = small + static_cast<int>(host_lg.size());
+  if (total == 0) return {0, 0};
+  host_sm.insert(host_sm.end(), host_lg.begin(), host_lg.end());
+  dev.upload(tr, host_sm.data(), host_sm.size() * sizeof(Triple));
   return {total, small};
 }
 
@@ -1477,7 +1648,9 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   const i64 ub = static_cast<i64>(ns) * pblk_;  // rows of one unpacked block: (m, p)
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (4 * ub))));  // half: gemm_f64 work
+  // Leave >= 50% of remaining arena free for Ozaki-I INT8 slices in gemm_f64 on weak-FP64 GPUs.
+  const i64 denom = (x == y) ? (3 * ub) : (5 * ub);
+  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / std::max<i64>(denom, 1))));
   double* bx = ar.alloc<double>(ub * cc);
   double* by = (x == y) ? bx : ar.alloc<double>(ub * cc);
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
@@ -1487,9 +1660,9 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
     for (int i0 = 0; i0 < ncol; i0 += cc) {
       const int nc = std::min(cc, ncol - i0);
       // (B X)[m + p nao, i]; as an nao x (pb nc) matrix its columns are (p, i)
-      gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, x + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
-      if (y != x) gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, y + static_cast<i64>(i0) * ns, ns, 0.0, by, rows);
-      gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+      gemm_f64(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, x + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
+      if (y != x) gemm_f64(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, y + static_cast<i64>(i0) * ns, ns, 0.0, by, rows);
+      gemm_f64(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
     }
   }
 }
@@ -1810,16 +1983,19 @@ void giao_factor(Device& dev, int ns, int nocc, int pb, const T* gt, T* gc) {
   });
 }
 
-void GiaoPanel::add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
-                    double* vj, double* vk, PhaseTimer* timer) const {
+void GiaoPanel::accumulate_fields(int p0, int pb, int c0, const double* cart, i64 component_stride, double* vj,
+                                  int b_sph0, int b_sph1, i64 pair_off, i64 pair_stride, bool do_mirror) const {
+  giao_fields(dev_, orb_, aux_, p0, pb, c0, cart, component_stride, centres_, cfit_, vj, fields_, cof_ != nullptr,
+              row_index_, b_sph0, b_sph1, pair_off, pair_stride, do_mirror);
+}
+
+void GiaoPanel::finish_k(int pb, const double* bco, double* vk, bool need_mirror, PhaseTimer* timer) const {
   const int ns = orb_.nsph, nocc = nocc_;
+  if (!nocc) return;
+  if (need_mirror) mirror_giao_fields(dev_, ns, pb, fields_, cof_ != nullptr);
   const i64 nn = i64(ns) * ns, rows = i64(ns) * pb;
   if (cof_) cast_d2f(dev_, rows * nocc, bco, bpf_);
   if (timer) timer->mark("bcp_panel");
-  giao_fields(dev_, orb_, aux_, p0, pb, c0, cart, component_stride, centres_, cfit_, vj, fields_, cof_ != nullptr,
-              row_index_);
-  if (timer) timer->mark("fields_j");
-  if (!nocc) return;
   for (int axis = 0; axis < 3; ++axis) {
     const i64 offset = axis * nn * pb;
     double* out = vk + axis * nn;
@@ -1844,6 +2020,13 @@ void GiaoPanel::add(int p0, int pb, int c0, const double* cart, i64 component_st
       if (timer) timer->mark("c_vk");
     }
   }
+}
+
+void GiaoPanel::add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
+                    double* vj, double* vk, PhaseTimer* timer) const {
+  accumulate_fields(p0, pb, c0, cart, component_stride, vj, 0, orb_.nsph, 0, 0, true);
+  if (timer) timer->mark("fields_j");
+  finish_k(pb, bco, vk, false, timer);
 }
 
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
@@ -1969,54 +2152,91 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   pt.mark("bcp");
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
-  // auxiliary blocks
+  // auxiliary blocks (AO-pair-blocked GIAO stream capped <= 384 MiB for any l_max / nao)
   const std::size_t room = ar.capacity() - ar.used();
-  const i64 sxc = cart_pairs(nco);
-  const double per_c = 8.0 * (3.0 * sxc + (do_k ? 4.0 * nn : 0.0) + 2.5 * sbc + (bch.p ? 1.0 * sbc : 0.0));
-  const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-  double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
-  double* x = ar.alloc<double>(3 * sxc * cmax);
-  GiaoPanel panel(dev_, orb_, aux_, cmax, co, do_k ? nocc : 0, rn, cfit, row_index_);
+  const char* f32_env = std::getenv("LOUPDFT_GIAO_F32");
+  const bool giao_f32 = f32_env ? std::atoi(f32_env) != 0 : kGiaoF32Default;
+  const double per_p = do_k ? ((giao_f32 ? 4.0 : 8.0) * (3.0 * nn + (nocc <= ns ? 1.0 : 2.0) * sbc) +
+                               (giao_f32 ? 4.0 * sbc : 0.0) + (bch.p ? 8.0 * sbc : 0.0))
+                            : 0.0;
+  const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
+  const bool chunked = (plan.bchunks.size() > 1);
+  double* bslot = (do_k && bch.p) ? ar.alloc<double>(sbc * plan.pmax) : nullptr;
+  double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
+  GiaoPanel panel(dev_, orb_, aux_, plan.pmax, co, do_k ? nocc : 0, rn, cfit, row_index_);
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
-  Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
+  int max_bc_pairs = triples.np;
+  if (chunked) {
+    max_bc_pairs = 0;
+    for (const auto& bc : plan.bchunks)
+      max_bc_pairs = std::max(max_bc_pairs, triples.count_bchunk_pairs(bc.b_sh0, bc.b_sh1));
+  }
+  Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(max_bc_pairs) * max_block_shells(plan.cmax_x)));
   const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
-  int s0 = 0;
+  const bool need_zero_x = omega_ < 0.0 ||
+      (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2));
+  const bool aux_cart = (aux_.nsph == aux_.ncart);
+  int s0 = 0, p0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
-    int s1 = s0, cb = 0;
-    while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
-    LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
-    const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-    const i64 sblk = sxc * cmax;
-    if (omega_ < 0.0 || (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)))
-      for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
-    pt.mark("setup");
-    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                 nsmall, omega_, triples.compact, nullptr, cache);
-    pt.mark("int3c");
-    int p0 = 0, p1 = 0;
-    for (int s = 0; s < s1; ++s) {
-      const int np = 2 * aux_h_.shells[s].l + 1;
-      if (s < s0) p0 += np;
-      p1 += np;
+    int s1 = s0, cb = 0, pb = 0;
+    while (s1 < aux_.nshell) {
+      const int l = aux_h_.shells[s1].l;
+      const int nc_s = ncart(l), np_s = aux_cart ? nc_s : (2 * l + 1);
+      if (s1 > s0 && (cb + nc_s > plan.cmax_x || (chunked && do_k && pb + np_s > plan.pmax))) break;
+      cb += nc_s;
+      pb += np_s;
+      ++s1;
     }
-    if (aux_.nsph == aux_.ncart) {
-      p0 = c0;
-      p1 = c0 + cb;
-    }
-    const int pb = p1 - p0;
-    const double* bblk = nullptr;
-    if (do_k) {
-      if (bch.p)
-        LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p0) * sbc,
-                                 static_cast<std::size_t>(sbc) * pb * sizeof(double), gpuMemcpyHostToDevice,
+    auto get_bblk = [&](int p_sub0, int qb) -> const double* {
+      if (!do_k) return nullptr;
+      if (bch.p) {
+        LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p_sub0) * sbc,
+                                 static_cast<std::size_t>(sbc) * qb * sizeof(double), gpuMemcpyHostToDevice,
                                  dev_.stream()));
-      bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
+        return bslot;
+      }
+      return bcp + static_cast<i64>(p_sub0) * sbc;
+    };
+    if (!chunked) {
+      const auto& bc = plan.bchunks[0];
+      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+      const i64 sblk = bc.sxc * cb;
+      if (need_zero_x)
+        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+      pt.mark("setup");
+      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                   nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      pt.mark("int3c");
+      for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+        const int qb = std::min(plan.pmax, pb - q0);
+        panel.accumulate_fields(p0 + q0, qb, c0, x, sblk, vj, 0, ns, 0, bc.sxc, true);
+        pt.mark("fields_j");
+        panel.finish_k(qb, get_bblk(p0 + q0, qb), vk, false, &pt);
+        pt.mark("contract");
+      }
+    } else {
+      for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+        const int qb = std::min(plan.pmax, pb - q0);
+        for (const auto& bc : plan.bchunks) {
+          const auto [nt, nsmall] = triples.expand_bchunk(dev_, nraw, s0, s1, bc.b_sh0, bc.b_sh1, d_tr);
+          const i64 sblk = bc.sxc * cb;
+          if (need_zero_x)
+            for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+          pt.mark("setup");
+          coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+          pt.mark("int3c");
+          panel.accumulate_fields(p0 + q0, qb, c0, x, sblk, vj, bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
+          pt.mark("fields_j");
+        }
+        panel.finish_k(qb, get_bblk(p0 + q0, qb), vk, true, &pt);
+        pt.mark("contract");
+      }
     }
-    panel.add(p0, pb, c0, x, sblk, bblk, vj, vk, &pt);
-    pt.mark("contract");
     s0 = s1;
+    p0 += pb;
   }
   if (!do_k) return;
   if (hybrid) return giao_potential(dev_, ns, *hybrid, vj, vk);
@@ -2041,66 +2261,96 @@ void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, c
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
   const std::size_t room = ar.capacity() - ar.used();
-  const i64 sxc = cart_pairs(nco);
-  const double per_c = 8.0 * (3.0 * sxc + 3.0 * nn + static_cast<double>(nL) * ns + 2.0 * static_cast<double>(nlr));
-  const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-  double* x = ar.alloc<double>(3 * sxc * cmax);
-  double* fields = ar.alloc<double>(3 * nn * cmax);
-  double* t1 = ar.alloc<double>(static_cast<i64>(nL) * ns * cmax);
-  double* t2 = ar.alloc<double>(nlr * cmax);
-  double* t2p = ar.alloc<double>(nlr * cmax);
+  const double per_p = 8.0 * (3.0 * nn + static_cast<double>(nL) * ns + 2.0 * static_cast<double>(nlr));
+  const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
+  const bool chunked = (plan.bchunks.size() > 1);
+  double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
+  double* fields = ar.alloc<double>(3 * nn * plan.pmax);
+  double* t1 = ar.alloc<double>(static_cast<i64>(nL) * ns * plan.pmax);
+  double* t2 = ar.alloc<double>(nlr * plan.pmax);
+  double* t2p = ar.alloc<double>(nlr * plan.pmax);
   const int nraw = orb_.nshell;
-  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
-  Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(triples.np) * max_block_shells(cmax)));
+  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
+  int max_bc_pairs = triples.np;
+  if (chunked) {
+    max_bc_pairs = 0;
+    for (const auto& bc : plan.bchunks)
+      max_bc_pairs = std::max(max_bc_pairs, triples.count_bchunk_pairs(bc.b_sh0, bc.b_sh1));
+  }
+  Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(max_bc_pairs) * max_block_shells(plan.cmax_x)));
   const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
-  int s0 = 0;
-  while (s0 < aux_.nshell) {
-    const int c0 = aux_h_.shells[s0].cart;
-    int s1 = s0, cb = 0;
-    while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
-    LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO MO)");
-    const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-    const i64 sblk = sxc * cmax;
-    if (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2))
-      for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
-    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                 nsmall, omega_, triples.compact, nullptr, cache);
-    int p0 = 0, p1 = 0;
-    for (int s = 0; s < s1; ++s) {
-      const int np = 2 * aux_h_.shells[s].l + 1;
-      if (s < s0) p0 += np;
-      p1 += np;
-    }
-    if (aux_.nsph == aux_.ncart) {
-      p0 = c0;
-      p1 = c0 + cb;
-    }
-    const int pb = p1 - p0;
-    // giao_fields computes -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x; negate below for +1/2 matching
-    // omega_mu^* omega_nu = chi_mu chi_nu + i B_x g_x.
-    giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_);
+  const bool need_zero_x = omega_ < 0.0 ||
+      (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2));
+  const bool aux_cart = (aux_.nsph == aux_.ncart);
+  auto contract_sub = [&](int p_sub0, int qb) {
     for (int xx = 0; xx < 3; ++xx) {
-      const i64 offset = static_cast<i64>(xx) * nn * pb;
+      const i64 offset = static_cast<i64>(xx) * nn * qb;
       // t1[l + nu * nL + p * (nL * ns)] = sum_mu cl[mu, l] * (+g_x[mu, nu, p])
-      gemm(dev_, 'T', 'N', nL, ns * pb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
+      gemm(dev_, 'T', 'N', nL, ns * qb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
       // t2[l + r * nL + p * nlr] = sum_nu t1[l, nu, p] * cr[nu, r]
-      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, static_cast<i64>(nL) * ns, cr, ns, 0, 0.0, t2, nL, nlr, pb);
+      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, static_cast<i64>(nL) * ns, cr, ns, 0, 0.0, t2, nL, nlr, qb);
       // t2p[(r + l * nR) + p * nlr] = t2[l + r * nL + p * nlr]
       const double* s2 = t2;
       double* d2 = t2p;
-      parallel_for(dev_, nlr * pb, [=] __device__(i64 idx) {
+      parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {
         const i64 p = idx / nlr;
         const i64 lr = idx % nlr;
         const i64 r_i = lr % nR;
         const i64 l_i = lr / nR;
         d2[idx] = s2[l_i + r_i * nL + p * nlr];
       });
-      // g_out_x[R + neff * (r + l * nR)] += sum_p W[R, p0 + p] * t2p[(r + l * nR) + p * nlr]
-      // w_ stores W^T column-major (nau x neff), so (w_ + p0)^T is W[:, p0:p0+pb] (neff x pb, lda = nau).
-      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), pb, 1.0, w_ + p0, nau, t2p, static_cast<int>(nlr), 1.0,
+      // g_out_x[R + neff * (r + l * nR)] += sum_p W[R, p_sub0 + p] * t2p[(r + l * nR) + p * nlr]
+      // w_ stores W^T column-major (nau x neff), so (w_ + p_sub0)^T is W[:, p_sub0:p_sub0+qb] (neff x qb, lda = nau).
+      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p, static_cast<int>(nlr), 1.0,
            g_out + static_cast<i64>(xx) * out_x, neff);
     }
+  };
+  int s0 = 0, p0 = 0;
+  while (s0 < aux_.nshell) {
+    const int c0 = aux_h_.shells[s0].cart;
+    int s1 = s0, cb = 0, pb = 0;
+    while (s1 < aux_.nshell) {
+      const int l = aux_h_.shells[s1].l;
+      const int nc_s = ncart(l), np_s = aux_cart ? nc_s : (2 * l + 1);
+      if (s1 > s0 && (cb + nc_s > plan.cmax_x || (chunked && pb + np_s > plan.pmax))) break;
+      cb += nc_s;
+      pb += np_s;
+      ++s1;
+    }
+    if (!chunked) {
+      const auto& bc = plan.bchunks[0];
+      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+      const i64 sblk = bc.sxc * cb;
+      if (need_zero_x)
+        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                   nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+        const int qb = std::min(plan.pmax, pb - q0);
+        // giao_fields computes -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x; negated in contract_sub.
+        giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                    0, ns, 0, bc.sxc, true);
+        contract_sub(p0 + q0, qb);
+      }
+    } else {
+      for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+        const int qb = std::min(plan.pmax, pb - q0);
+        for (const auto& bc : plan.bchunks) {
+          const auto [nt, nsmall] = triples.expand_bchunk(dev_, nraw, s0, s1, bc.b_sh0, bc.b_sh1, d_tr);
+          const i64 sblk = bc.sxc * cb;
+          if (need_zero_x)
+            for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+          coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+          giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                      bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
+        }
+        mirror_giao_fields(dev_, ns, qb, fields, false);
+        contract_sub(p0 + q0, qb);
+      }
+    }
     s0 = s1;
+    p0 += pb;
   }
 }
 
@@ -2406,11 +2656,14 @@ struct ScopedDfEmu {
 };
 
 void nmr_df_gemm(Device& dev, bool use_direct, char ta, char tb, int m, int n, int k, double alpha, const double* a,
-                 int lda, const double* b, int ldb, double beta, double* c, int ldc) {
+                 int lda, const double* b, int ldb, double beta, double* c, int ldc, int oz_slices = 0) {
   if (m <= 0 || n <= 0 || k <= 0) return;
   if (use_direct || dev.fp64_ratio() < 16) {
     gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
     return;
+  }
+  if (oz_slices >= 2 && oz_slices <= 9 && ozaki_enabled(dev) && m >= 16 && n >= 16 && k >= 16) {
+    if (dgemm_ozaki(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, oz_slices)) return;
   }
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
@@ -2435,121 +2688,215 @@ void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, dou
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
 
   // Choose column chunk nc of M so BM' [nu, dc, P] leaves ample room for Phase 1 (B unpack) & Phase 2 (GIAO 3c).
+  // AO-pair-blocked GIAO stream caps Phase 2 scratch at <= 384 MiB (+ Ozaki margin = 512 MiB) for any l_max / nao.
+  // When full BM' (nn * nau) does not fit on GPU (nc < ns) and <= 8 GiB, stage BM' once on host RAM so Phase 2
+  // executes coulomb_3c_r + giao_fields EXACTLY ONCE instead of repeating ceil(ns/nc) redundant 3c GIAO passes!
   const std::size_t avail = ar.capacity() - ar.used();
   const double per_col_bm = 8.0 * static_cast<double>(ns) * nau;
   int nc = static_cast<int>(std::min<double>(ns, std::max(1.0, (0.55 * static_cast<double>(avail)) / per_col_bm)));
-  const int max_l_cart = ncart(aux_h_.shells.empty() ? 0 : std::max_element(
-      aux_h_.shells.begin(), aux_h_.shells.end(), [](const Shell& a, const Shell& b) { return a.l < b.l; })->l);
-  const i64 sxc = cart_pairs(nco);
-  const std::size_t min_giao_bytes = static_cast<std::size_t>(
-      max_l_cart * 8.0 * (3.0 * sxc + 4.0 * nn)) + (384ULL << 20);
+  const std::size_t min_giao_bytes = 512ULL << 20;
   if (avail > min_giao_bytes) {
     const int nc_safe = static_cast<int>(std::min<double>(
         ns, std::max(1.0, static_cast<double>(avail - min_giao_bytes) / per_col_bm)));
     nc = std::min(nc, nc_safe);
   }
-  double* bcp = ar.alloc<double>(static_cast<i64>(ns) * nc * nau);
 
   const int nraw = orb_.nshell;
-  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
+  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
   const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
 
-  for (int c0_col = 0; c0_col < ns; c0_col += nc) {
-    const int len = std::min(nc, ns - c0_col);
+  // Magnetic-response Ozaki slices for giao_k_mat (default 6 -> ~1e-11 relative, < 1e-8 ppm; 1.71x faster than 8).
+  int gk_oz = 6;
+  if (const char* env_oz = std::getenv("LOUPDFT_NMR_MAG_OZ"); env_oz && *env_oz) {
+    gk_oz = std::atoi(env_oz);
+  }
+  if (gk_oz < 2 || gk_oz > 9) gk_oz = 0;
+
+  auto run_phase1_chunk = [&](int c0_col, int len, double* bcp_dst) {
     const i64 sbc = static_cast<i64>(ns) * len;
-    // Phase 1: Build BM'[nu, dc, P] = sum_R W[R, P] (B_R M[:, c0_col:c0_col+len])[nu, dc] in its own ArenaScope.
+    ArenaScope s2(ar);
+    const std::size_t r2 = ar.capacity() - ar.used();
+    const std::size_t per_p = static_cast<std::size_t>(nn + 2LL * sbc) * sizeof(double);
+    const int pstep = (nd_ >= neff)
+                          ? std::min(pblk_, std::max(1, static_cast<int>((r2 / 3) / std::max<std::size_t>(per_p, 1))))
+                          : pblk_;
+    double* u = ar.alloc<double>(static_cast<i64>(ns) * pstep * ns);
+    double* bcb = ar.alloc<double>(sbc * pstep);
+    const std::size_t r3 = ar.capacity() - ar.used();
+    int kcap = std::max(pstep, static_cast<int>(std::min<double>(kUnpackBytes, 0.35 * r3) / (8.0 * sbc)) / pstep * pstep);
+    kcap = std::min(neff, std::max(pstep, kcap));
+    double* bwb = ar.alloc<double>(sbc * kcap);
+    // Row-tile bwb @ W^T so dgemm_ozaki's M x N int32 accumulator stays <= 64 MiB and never falls back to FP64 SIMT!
+    const i64 m_tile = std::max<i64>(512, std::min<i64>(sbc, (64LL << 20) / std::max<i64>(4LL * nau, 1)));
+    int g0 = 0;
+    for (int p0 = 0; p0 < neff; p0 += pstep) {
+      const int pb = std::min(pstep, neff - p0), rows = ns * pb;
+      unpack(p0, pb, u);
+      nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, len, ns, 1.0, u, rows, dm + static_cast<i64>(c0_col) * ns, ns,
+                  0.0, bcb, rows, gk_oz);
+      const double* bcc = bcb;
+      double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
+      const i64 rws = rows;
+      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+        const i64 m = i % ns, o = (i / ns) % len, q = i / sbc;
+        bw[i] = bcc[m + q * ns + o * rws];
+      });
+      const int filled = p0 + pb - g0;
+      if (p0 + pb == neff || filled + pstep > kcap) {
+        const int nq = (w_lower_ && neff == nau) ? g0 + filled : nau;
+        for (i64 m0 = 0; m0 < sbc; m0 += m_tile) {
+          const int mb = static_cast<int>(std::min(m_tile, sbc - m0));
+          nmr_df_gemm(dev_, use_direct, 'N', 'T', mb, nq, filled, 1.0, bwb + m0, static_cast<int>(sbc),
+                      w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp_dst + m0, static_cast<int>(sbc),
+                      gk_oz);
+        }
+        if (!g0 && nq < nau) dev_.zero(bcp_dst + sbc * nq, sbc * (nau - nq) * sizeof(double));
+        g0 = p0 + pb;
+      }
+    }
+  };
+
+  auto run_phase2 = [&](int c0_col, int len, const double* bcp_dev, const double* h_bcp_full) {
+    const i64 sbc = static_cast<i64>(ns) * len;
+    ArenaScope s3(ar);
+    const std::size_t room = ar.capacity() - ar.used();
+    const double per_p = 8.0 * (3.0 * nn + (h_bcp_full ? static_cast<double>(nn) : 0.0) +
+                                (len < ns ? static_cast<double>(ns) * len : 0.0));
+    const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
+    const bool chunked = (plan.bchunks.size() > 1);
+    double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
+    double* fields = ar.alloc<double>(3 * nn * plan.pmax);
+    double* bslot = h_bcp_full ? ar.alloc<double>(nn * plan.pmax) : nullptr;
+    double* gs_sub = (len < ns) ? ar.alloc<double>(sbc * plan.pmax) : nullptr;
+    int max_bc_pairs = triples.np;
+    if (chunked) {
+      max_bc_pairs = 0;
+      for (const auto& bc : plan.bchunks)
+        max_bc_pairs = std::max(max_bc_pairs, triples.count_bchunk_pairs(bc.b_sh0, bc.b_sh1));
+    }
+    Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(max_bc_pairs) * max_block_shells(plan.cmax_x)));
+    const bool need_zero_x = omega_ < 0.0 ||
+        (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2));
+    const bool aux_cart = (aux_.nsph == aux_.ncart);
+
+    auto contract_sub = [&](int p_sub0, int qb) {
+      const double* bblk = nullptr;
+      if (h_bcp_full) {
+        LDFT_CUDA(gpuMemcpyAsync(bslot, h_bcp_full + static_cast<std::size_t>(p_sub0) * nn,
+                                 static_cast<std::size_t>(nn) * qb * sizeof(double), gpuMemcpyHostToDevice,
+                                 dev_.stream()));
+        bblk = bslot;
+      } else {
+        bblk = bcp_dev + static_cast<i64>(p_sub0) * sbc;
+      }
+      for (int xx = 0; xx < 3; ++xx) {
+        const double* gsd = fields + static_cast<i64>(xx) * nn * qb;
+        const double* g_use = gsd;
+        if (len < ns) {
+          double* gss = gs_sub;
+          parallel_for(dev_, sbc * qb, [=] __device__(i64 i) {
+            const i64 mu = i % ns;
+            const i64 dc = (i / ns) % len;
+            const i64 q = i / sbc;
+            gss[i] = gsd[mu + (c0_col + dc) * ns + q * nn];
+          });
+          g_use = gs_sub;
+        }
+        // vk_xx[mu, nu] += sum_{dc, p} gs[mu, c0_col+dc, p] * BM'[nu, dc, p_sub0+p]
+        nmr_df_gemm(dev_, use_direct, 'N', 'T', ns, ns, len * qb, 1.0, g_use, ns, bblk, ns, 1.0,
+                    vk + static_cast<i64>(xx) * nn, ns, gk_oz);
+      }
+    };
+
+    int s0 = 0, p0 = 0;
+    while (s0 < aux_.nshell) {
+      const int c0 = aux_h_.shells[s0].cart;
+      int s1 = s0, cb = 0, pb = 0;
+      while (s1 < aux_.nshell) {
+        const int l = aux_h_.shells[s1].l;
+        const int nc_s = ncart(l), np_s = aux_cart ? nc_s : (2 * l + 1);
+        if (s1 > s0 && (cb + nc_s > plan.cmax_x || (chunked && pb + np_s > plan.pmax))) break;
+        cb += nc_s;
+        pb += np_s;
+        ++s1;
+      }
+      if (!chunked) {
+        const auto& bc = plan.bchunks[0];
+        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+        const i64 sblk = bc.sxc * cb;
+        if (need_zero_x)
+          for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+        for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+          const int qb = std::min(plan.pmax, pb - q0);
+          // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x matching giao_k_mat sign.
+          giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                      0, ns, 0, bc.sxc, true);
+          contract_sub(p0 + q0, qb);
+        }
+      } else {
+        for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+          const int qb = std::min(plan.pmax, pb - q0);
+          for (const auto& bc : plan.bchunks) {
+            const auto [nt, nsmall] = triples.expand_bchunk(dev_, nraw, s0, s1, bc.b_sh0, bc.b_sh1, d_tr);
+            const i64 sblk = bc.sxc * cb;
+            if (need_zero_x)
+              for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+            coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+            giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                        bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
+          }
+          mirror_giao_fields(dev_, ns, qb, fields, false);
+          contract_sub(p0 + q0, qb);
+        }
+      }
+      s0 = s1;
+      p0 += pb;
+    }
+    if (h_bcp_full) dev_.sync();
+  };
+
+  std::vector<double> h_bcp;
+  bool use_host_stage = false;
+  const std::size_t full_bm_bytes = static_cast<std::size_t>(nn) * static_cast<std::size_t>(nau) * sizeof(double);
+  if (nc < ns && full_bm_bytes <= (8ULL << 30)) {
+    try {
+      h_bcp.resize(static_cast<std::size_t>(nn) * static_cast<std::size_t>(nau));
+      use_host_stage = true;
+    } catch (const std::bad_alloc&) {
+      h_bcp.clear();
+      use_host_stage = false;
+    }
+  }
+
+  if (use_host_stage) {
+    // Phase 1: build BM' column chunks on GPU and scatter into host h_bcp[nu + col*ns + P*nn], then free GPU bcp!
     {
-      ArenaScope s2(ar);
-      const std::size_t r2 = ar.capacity() - ar.used();
-      const std::size_t per_p = static_cast<std::size_t>(nn + 2LL * sbc) * sizeof(double);
-      const int pstep = (nd_ >= neff)
-                            ? std::min(pblk_, std::max(1, static_cast<int>((r2 / 3) / std::max<std::size_t>(per_p, 1))))
-                            : pblk_;
-      double* u = ar.alloc<double>(static_cast<i64>(ns) * pstep * ns);
-      double* bcb = ar.alloc<double>(sbc * pstep);
-      const std::size_t r3 = ar.capacity() - ar.used();
-      int kcap = std::max(pstep, static_cast<int>(std::min<double>(kUnpackBytes, 0.35 * r3) / (8.0 * sbc)) / pstep * pstep);
-      kcap = std::min(neff, std::max(pstep, kcap));
-      double* bwb = ar.alloc<double>(sbc * kcap);
-      int g0 = 0;
-      for (int p0 = 0; p0 < neff; p0 += pstep) {
-        const int pb = std::min(pstep, neff - p0), rows = ns * pb;
-        unpack(p0, pb, u);
-        nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, len, ns, 1.0, u, rows, dm + static_cast<i64>(c0_col) * ns, ns,
-                    0.0, bcb, rows);
-        const double* bcc = bcb;
-        double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
-        const i64 rws = rows;
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-          const i64 m = i % ns, o = (i / ns) % len, q = i / sbc;
-          bw[i] = bcc[m + q * ns + o * rws];
-        });
-        const int filled = p0 + pb - g0;
-        if (p0 + pb == neff || filled + pstep > kcap) {
-          const int nq = (w_lower_ && neff == nau) ? g0 + filled : nau;
-          nmr_df_gemm(dev_, use_direct, 'N', 'T', static_cast<int>(sbc), nq, filled, 1.0, bwb, static_cast<int>(sbc),
-                      w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
-          if (!g0 && nq < nau) dev_.zero(bcp + sbc * nq, sbc * (nau - nq) * sizeof(double));
-          g0 = p0 + pb;
+      ArenaScope s_p1(ar);
+      double* bcp = ar.alloc<double>(static_cast<i64>(ns) * nc * nau);
+      std::vector<double> h_chunk(static_cast<std::size_t>(ns) * static_cast<std::size_t>(nc) *
+                                  static_cast<std::size_t>(nau));
+      for (int c0_col = 0; c0_col < ns; c0_col += nc) {
+        const int len = std::min(nc, ns - c0_col);
+        const std::size_t sbc = static_cast<std::size_t>(ns) * static_cast<std::size_t>(len);
+        run_phase1_chunk(c0_col, len, bcp);
+        dev_.download(h_chunk.data(), bcp, sbc * static_cast<std::size_t>(nau) * sizeof(double));
+        for (int p = 0; p < nau; ++p) {
+          std::memcpy(h_bcp.data() + static_cast<std::size_t>(p) * nn + static_cast<std::size_t>(c0_col) * ns,
+                      h_chunk.data() + static_cast<std::size_t>(p) * sbc, sbc * sizeof(double));
         }
       }
     }
-    // Phase 2: Single coulomb_3c_r + fused giao_fields pass in its own ArenaScope (u, bcb, bwb already freed).
-    {
-      ArenaScope s3(ar);
-      const std::size_t room = ar.capacity() - ar.used();
-      const double per_c = 8.0 * (3.0 * sxc + 3.0 * nn + (len < ns ? static_cast<double>(ns) * len : 0.0));
-      const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-      double* x = ar.alloc<double>(3 * sxc * cmax);
-      double* fields = ar.alloc<double>(3 * nn * cmax);
-      double* gs_sub = (len < ns) ? ar.alloc<double>(sbc * cmax) : nullptr;
-      Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(triples.np) * max_block_shells(cmax)));
-
-      int s0 = 0;
-      while (s0 < aux_.nshell) {
-        const int c0 = aux_h_.shells[s0].cart;
-        int s1 = s0, cb = 0;
-        while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
-        LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (giao_k_mat)");
-        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-        const i64 sblk = sxc * cmax;
-        if (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2))
-          for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
-        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                     nsmall, omega_, triples.compact, nullptr, cache);
-        int p0 = 0, p1 = 0;
-        for (int s = 0; s < s1; ++s) {
-          const int np = 2 * aux_h_.shells[s].l + 1;
-          if (s < s0) p0 += np;
-          p1 += np;
-        }
-        if (aux_.nsph == aux_.ncart) {
-          p0 = c0;
-          p1 = c0 + cb;
-        }
-        const int pb = p1 - p0;
-        const double* bblk = bcp + static_cast<i64>(p0) * sbc;
-        // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x matching giao_k_mat sign.
-        giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_);
-        for (int xx = 0; xx < 3; ++xx) {
-          const double* gsd = fields + static_cast<i64>(xx) * nn * pb;
-          const double* g_use = gsd;
-          if (len < ns) {
-            double* gss = gs_sub;
-            parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-              const i64 mu = i % ns;
-              const i64 dc = (i / ns) % len;
-              const i64 q = i / sbc;
-              gss[i] = gsd[mu + (c0_col + dc) * ns + q * nn];
-            });
-            g_use = gs_sub;
-          }
-          // vk_xx[mu, nu] += sum_{dc, p} gs[mu, c0_col+dc, p] * BM'[nu, dc, p0+p]
-          nmr_df_gemm(dev_, use_direct, 'N', 'T', ns, ns, len * pb, 1.0, g_use, ns, bblk, ns, 1.0,
-                      vk + static_cast<i64>(xx) * nn, ns);
-        }
-        s0 = s1;
-      }
+    // Phase 2: SINGLE coulomb_3c_r + giao_fields pass streaming bslot from host h_bcp!
+    run_phase2(0, ns, nullptr, h_bcp.data());
+  } else {
+    double* bcp = ar.alloc<double>(static_cast<i64>(ns) * nc * nau);
+    for (int c0_col = 0; c0_col < ns; c0_col += nc) {
+      const int len = std::min(nc, ns - c0_col);
+      run_phase1_chunk(c0_col, len, bcp);
+      run_phase2(c0_col, len, bcp, nullptr);
     }
   }
   antisymmetrize_exchange(dev_, ns, 3, vk);
@@ -2723,82 +3070,112 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
     dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
 
     const std::size_t room = ar.capacity() - ar.used();
-    const i64 sxc = cart_pairs(nco);
-    const double per_c = 8.0 * (3.0 * sxc + 3.0 * nn + 2.0 * static_cast<double>(noc) * ns +
-                                2.0 * static_cast<double>(nlr));
-    const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-    double* x = ar.alloc<double>(3 * sxc * cmax);
-    double* fields = ar.alloc<double>(3 * nn * cmax);
-    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * noc * cmax);
-    double* t1 = ar.alloc<double>(static_cast<i64>(noc) * ns * cmax);
-    double* t2 = ar.alloc<double>(nlr * cmax);
-    double* t2p = ar.alloc<double>(nlr * cmax);
+    const double per_p = 8.0 * (3.0 * nn + 2.0 * static_cast<double>(noc) * ns + 2.0 * static_cast<double>(nlr));
+    const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
+    const bool chunked = (plan.bchunks.size() > 1);
+    double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
+    double* fields = ar.alloc<double>(3 * nn * plan.pmax);
+    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * noc * plan.pmax);
+    double* t1 = ar.alloc<double>(static_cast<i64>(noc) * ns * plan.pmax);
+    double* t2 = ar.alloc<double>(nlr * plan.pmax);
+    double* t2p = ar.alloc<double>(nlr * plan.pmax);
     const int nraw = orb_.nshell;
-    TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
-    Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(triples.np) * max_block_shells(cmax)));
+    TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
+    int max_bc_pairs = triples.np;
+    if (chunked) {
+      max_bc_pairs = 0;
+      for (const auto& bc : plan.bchunks)
+        max_bc_pairs = std::max(max_bc_pairs, triples.count_bchunk_pairs(bc.b_sh0, bc.b_sh1));
+    }
+    Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(max_bc_pairs) * max_block_shells(plan.cmax_x)));
     const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
+    const bool need_zero_x = omega_ < 0.0 ||
+        (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2));
+    const bool aux_cart = (aux_.nsph == aux_.ncart);
 
-    int s0 = 0;
-    while (s0 < aux_.nshell) {
-      const int c0 = aux_h_.shells[s0].cart;
-      int s1 = s0, cb = 0;
-      while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
-      LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (gamma_lagrangian_nmr)");
-      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-      const i64 sblk = sxc * cmax;
-      if (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2))
-        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
-      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                   nsmall, omega_, triples.compact, nullptr, cache);
-      int p0 = 0, p1 = 0;
-      for (int s = 0; s < s1; ++s) {
-        const int np = 2 * aux_h_.shells[s].l + 1;
-        if (s < s0) p0 += np;
-        p1 += np;
-      }
-      if (aux_.nsph == aux_.ncart) {
-        p0 = c0;
-        p1 = c0 + cb;
-      }
-      const int pb = p1 - p0;
-      // Pack q0_raw[:, p0:p1] into q_blk[(nu + p*ns) + (ns*pb)*i] once for all 3 directions xx
-      const i64 r_blk = static_cast<i64>(ns) * pb;
+    auto contract_sub = [&](int p_sub0, int qb) {
+      // Pack q0_raw[:, p_sub0:p_sub0+qb] into q_blk[(nu + p*ns) + (ns*qb)*i] once for all 3 directions xx
+      const i64 r_blk = static_cast<i64>(ns) * qb;
       {
         const double* qrp = q0_raw;
-        double* qb = q_blk;
+        double* qbp = q_blk;
         parallel_for(dev_, r_blk * noc, [=] __device__(i64 idx) {
           const i64 i = idx / r_blk;
           const i64 rem = idx - i * r_blk;
           const i64 nu = rem % ns;
           const i64 p = rem / ns;
-          qb[idx] = qrp[(nu + static_cast<i64>(ns) * i) + n_h * (p0 + p)];
+          qbp[idx] = qrp[(nu + static_cast<i64>(ns) * i) + n_h * (p_sub0 + p)];
         });
       }
-      // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x; negate via alpha = -1.0 below
-      // to match +0.5 giao_mo_tensor sign convention.
-      giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_);
       for (int xx = 0; xx < 3; ++xx) {
-        const double* gs = fields + static_cast<i64>(xx) * nn * pb;
-        // Term 2+3: H1_giao[xx] += (+G^xx) (ns x (ns*pb)) @ q_blk ((ns*pb) x noc)
+        const double* gs = fields + static_cast<i64>(xx) * nn * qb;
+        // Term 2+3: H1_giao[xx] += (+G^xx) (ns x (ns*qb)) @ q_blk ((ns*qb) x noc)
         nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, noc, static_cast<int>(r_blk), -1.0, gs, ns, q_blk,
                     static_cast<int>(r_blk), 1.0, h1_giao + xx * n_h, ns);
         // Term 1: G^xx_{P, j I}
-        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, ns * pb, ns, -1.0, co_act, ns, gs, ns, 0.0, t1, noc);
+        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, ns * qb, ns, -1.0, co_act, ns, gs, ns, 0.0, t1, noc);
         gemm_batched(dev_, 'N', 'N', noc, nocc, ns, 1.0, t1, noc, static_cast<i64>(noc) * ns, co, ns, 0, 0.0, t2, noc,
-                     nlr, pb);
+                     nlr, qb);
         const double* s2 = t2;
         double* d2 = t2p;
-        parallel_for(dev_, nlr * pb, [=] __device__(i64 idx) {
+        parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {
           const i64 p = idx / nlr;
           const i64 lr = idx - p * nlr;
           const i64 I = lr % nocc;
           const i64 j = lr / nocc;
           d2[idx] = s2[j + I * noc + p * nlr];
         });
-        nmr_df_gemm(dev_, use_direct, 'T', 'T', neff, static_cast<int>(nlr), pb, 1.0, w_ + p0, nau, t2p,
+        nmr_df_gemm(dev_, use_direct, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p,
                     static_cast<int>(nlr), 1.0, g1_oo + xx * g1_stride, neff);
       }
+    };
+
+    int s0 = 0, p0 = 0;
+    while (s0 < aux_.nshell) {
+      const int c0 = aux_h_.shells[s0].cart;
+      int s1 = s0, cb = 0, pb = 0;
+      while (s1 < aux_.nshell) {
+        const int l = aux_h_.shells[s1].l;
+        const int nc_s = ncart(l), np_s = aux_cart ? nc_s : (2 * l + 1);
+        if (s1 > s0 && (cb + nc_s > plan.cmax_x || (chunked && pb + np_s > plan.pmax))) break;
+        cb += nc_s;
+        pb += np_s;
+        ++s1;
+      }
+      if (!chunked) {
+        const auto& bc = plan.bchunks[0];
+        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+        const i64 sblk = bc.sxc * cb;
+        if (need_zero_x)
+          for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+        for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+          const int qb = std::min(plan.pmax, pb - q0);
+          // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x; negated in contract_sub.
+          giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                      0, ns, 0, bc.sxc, true);
+          contract_sub(p0 + q0, qb);
+        }
+      } else {
+        for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
+          const int qb = std::min(plan.pmax, pb - q0);
+          for (const auto& bc : plan.bchunks) {
+            const auto [nt, nsmall] = triples.expand_bchunk(dev_, nraw, s0, s1, bc.b_sh0, bc.b_sh1, d_tr);
+            const i64 sblk = bc.sxc * cb;
+            if (need_zero_x)
+              for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
+            coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+            giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+                        bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
+          }
+          mirror_giao_fields(dev_, ns, qb, fields, false);
+          contract_sub(p0 + q0, qb);
+        }
+      }
       s0 = s1;
+      p0 += pb;
     }
 
     // Add g1_oo[xx, P + neff*(I + nocc*j)] into b1_oo[xx, (j + noc*P) + (noc*neff)*I]

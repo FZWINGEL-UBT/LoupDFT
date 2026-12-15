@@ -3061,7 +3061,7 @@ int ldft_gto_v72_nmr_response(ldft_gto* g, const double* co_full, int nocc_full,
                              double* m_v_lo, double* m_v_hi, double* m_k_aux, double* out_e) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->df && !g->mgpu, "gto_v72_nmr_response: requires single-GPU dense DF fit_j");
-    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff,
+    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff || mr_mode == gto::kMrLogRpa,
                  "gto_v72_nmr_response: invalid mr_mode " << mr_mode);
     gto::V7NmrOpts opts;
     opts.omega_lo = omega_lo;
@@ -3149,8 +3149,8 @@ int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
     LDFT_REQUIRE(g->df && !g->mgpu, "gto_thc_v7_response_rks: requires single-GPU dense DF fit_j");
     LDFT_REQUIRE(thc && thc->thc, "gto_thc_v7_response_rks: null THC handle");
     LDFT_REQUIRE(thc->ordinal == g->ordinal, "gto_thc_v7_response_rks: fit_j and thc must reside on the same GPU");
-    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff,
-                 "gto_thc_v7_response_rks: unsupported mr_mode (expected 0=legacy or 3=ring_diff)");
+    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff || mr_mode == gto::kMrLogRpa,
+                 "gto_thc_v7_response_rks: unsupported mr_mode (expected 0=legacy, 3=ring_diff, or 4=log_rpa)");
     gto::V7NmrOpts opts;
     opts.omega_lo = omega_lo;
     opts.omega_hi = omega_hi;
@@ -3168,6 +3168,78 @@ int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
                              f1_vv, points, npoints, omegas, weights, nomega, opts, thc_owner, thc_vol, natm, atoms,
                              ao_atom, p0_oo, p0_vv, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, p1_oo, p1_vv, l1_ai, l1_ic,
                              m_v_lo, m_v_hi, m_k_aux, l_j_aux, grad_df_ao, grad_df_aux, grad_thc_atoms, out_e);
+  });
+}
+
+int ldft_gto_v8_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                             const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
+                             const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
+                             const double* omegas, const double* weights, int nomega, double omega_lo, double omega_hi,
+                             double c_mr_os, double sigma2, int fxc_mode, double pgg_rho_cut, int ralda_mode,
+                             int include_dyson, int include_mros, int need_mag, int ozaki_slices, int mr_mode,
+                             double* p0_oo, double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1,
+                             double* m_v_lo, double* m_v_hi, double* m_k_aux, double* out_e, double* out_e_omega,
+                             double* out_de_dw) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df && !g->mgpu, "gto_v8_nmr_response: requires single-GPU dense DF fit_j");
+    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff || mr_mode == gto::kMrLogRpa,
+                 "gto_v8_nmr_response: invalid mr_mode " << mr_mode);
+    gto::V7NmrOpts opts;
+    opts.omega_lo = omega_lo;
+    opts.omega_hi = omega_hi;
+    opts.c_mr_os = c_mr_os;
+    opts.sigma2 = sigma2;
+    opts.fxc_mode = fxc_mode;
+    opts.pgg_rho_cut = pgg_rho_cut;
+    opts.ralda_mode = ralda_mode;
+    opts.include_dyson = (include_dyson != 0);
+    opts.include_mros = (include_mros != 0);
+    opts.need_mag = (need_mag != 0);
+    opts.ozaki_slices = ozaki_slices;
+    opts.mr_mode = mr_mode;
+    gto::v7_nmr_response_rks(*g->df, co_full, nocc_full, ncore, cv, nvirt, eo_act, ev, b0_ia, b1_ia, f1_oo_act, f1_vv,
+                             points, npoints, omegas, weights, nomega, opts, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1,
+                             m_v_lo, m_v_hi, out_e, m_k_aux, out_e_omega, out_de_dw);
+  });
+}
+
+int ldft_gto_v8_thc_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
+                                 const double* cv, int nvirt, const double* eo_act, const double* ev,
+                                 const double* c1_full, const double* f1_oo_act, const double* f1_vv,
+                                 const double* points, int npoints, const double* omegas, const double* weights,
+                                 int nomega, double omega_lo, double omega_hi, double c_mr_os, double sigma2,
+                                 int fxc_mode, double pgg_rho_cut, int ralda_mode, int include_dyson, int include_mros,
+                                 int need_mag, int ozaki_slices, int mr_mode, const int* thc_owner,
+                                 const double* thc_vol, int natm, const double* atoms, const int* ao_atom,
+                                 double* p0_oo, double* p0_vv, double* l0_ai, double* l0_ic, double* x_oo_act,
+                                 double* y_ov, double* y_vv, double* p1_oo, double* p1_vv, double* l1_ai,
+                                 double* l1_ic, double* m_v_lo, double* m_v_hi, double* m_k_aux, double* l_j_aux,
+                                 double* grad_df_ao, double* grad_df_aux, double* grad_thc_atoms, double* out_e,
+                                 double* out_e_omega, double* out_de_dw) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df && !g->mgpu, "gto_v8_thc_response_rks: requires single-GPU dense DF fit_j");
+    LDFT_REQUIRE(thc && thc->thc, "gto_v8_thc_response_rks: null THC handle");
+    LDFT_REQUIRE(thc->ordinal == g->ordinal, "gto_v8_thc_response_rks: fit_j and thc must reside on the same GPU");
+    LDFT_REQUIRE(mr_mode == gto::kMrLegacy || mr_mode == gto::kMrRingDiff || mr_mode == gto::kMrLogRpa,
+                 "gto_v8_thc_response_rks: unsupported mr_mode " << mr_mode);
+    gto::V7NmrOpts opts;
+    opts.omega_lo = omega_lo;
+    opts.omega_hi = omega_hi;
+    opts.c_mr_os = c_mr_os;
+    opts.sigma2 = sigma2;
+    opts.fxc_mode = fxc_mode;
+    opts.pgg_rho_cut = pgg_rho_cut;
+    opts.ralda_mode = ralda_mode;
+    opts.include_dyson = (include_dyson != 0);
+    opts.include_mros = (include_mros != 0);
+    opts.need_mag = (need_mag != 0);
+    opts.ozaki_slices = ozaki_slices;
+    opts.mr_mode = mr_mode;
+    gto::thc_v7_response_rks(*g->df, *thc->thc, co_full, nocc_full, ncore, cv, nvirt, eo_act, ev, c1_full, f1_oo_act,
+                             f1_vv, points, npoints, omegas, weights, nomega, opts, thc_owner, thc_vol, natm, atoms,
+                             ao_atom, p0_oo, p0_vv, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, p1_oo, p1_vv, l1_ai, l1_ic,
+                             m_v_lo, m_v_hi, m_k_aux, l_j_aux, grad_df_ao, grad_df_aux, grad_thc_atoms, out_e,
+                             out_e_omega, out_de_dw);
   });
 }
 

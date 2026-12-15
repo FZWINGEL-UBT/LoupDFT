@@ -1725,3 +1725,243 @@ def test_v72_nmr_thc_pullback_parity_and_gauge(mol_name, atom, monkeypatch):
         gauge_err = float(np.max(np.abs(sig_thc - sig_thc_s)))
         assert gauge_err < 1e-6, f"THC NMR {mol_name} +100 Bohr gauge err={gauge_err:.3e} ppm"
         assert diff_iso <= 0.02, f"THC NMR {mol_name} vs dense RI iso diff={diff_iso:.5f} ppm > 0.02 ppm"
+
+
+def test_v8_nmr_analytic_quad_endpoints_and_uk_gauge(monkeypatch):
+    """3A: Analytic quadrature endpoint derivatives match 4x FD (< 1e-8) in RI & THC, and U_K + fast PGG
+    preserves < 1e-4 ppm exact parity and < 1e-6 ppm +100 Bohr gauge invariance."""
+    from loupdft.gto import ThcFit
+    from loupdft.tenxc_v7_grad import _analytic_quad_endpoint_derivs, _quad_endpoint_derivs_rks
+    from loupdft.tenxc_v7_nmr import _thc_v7_response_nmr_rks
+
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    atom = "C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587"
+    mol0 = _make_mol(atom, basis="pcSseg-1")
+    mol1 = _make_mol(atom, basis="pcSseg-1", shift_bohr=[100.0, 37.0, -53.0])
+    kw = dict(
+        grid_level=3, dyson_grid_level=1, nomega=16, lr_compress=0.0, ozaki_slices=0,
+        single_switch=None, coarse_grid_level=None, use_thc=False,
+        conv_tol=1e-13, conv_tol_grad=1e-11, for_response=True,
+    )
+    with TenXCV7.v7_2(mol0, **kw) as tx0, TenXCV7.v7_2(mol1, **kw) as tx1:
+        tx0.run_scf_only()
+        tx1.run_scf_only()
+        C = np.asarray(tx0.result.mo_coeff, dtype=np.float64)
+        e = np.asarray(tx0.result.mo_energy, dtype=np.float64)
+        nocc = mol0.nelectron // 2
+        ncore = num_core_orbitals(mol0)
+        Co, Co_act, Cv = C[:, :nocc], C[:, ncore:nocc], C[:, nocc:]
+        eo_act, ev = e[ncore:nocc], e[nocc:]
+        dmin = max(1e-4, float(ev.min() - eo_act.max()))
+        dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+        omegas, weights = imaginary_freq_quadrature(tx0.nomega, dmin, dmax)
+        b0 = np.ascontiguousarray(tx0.fit_j.mo_tensor(Co_act, Cv).transpose(2, 0, 1))
+
+        out_r = _v7_nmr_response_rks(
+            tx0.fit_j, Co, ncore, Cv, eo_act, ev, b0, None, None, None,
+            tx0._dyson_pts, omegas, weights, omega_lo=float(tx0.omega_lo), omega_hi=abs(float(tx0.omega_hi)),
+            c_mr_os=float(tx0.c_mr_os), sigma2=float(tx0.sigma2), fxc_mode=int(tx0.fxc_mode),
+            pgg_rho_cut=float(tx0.pgg_rho_cut), ralda_mode=2, include_dyson=True, include_mros=False,
+            need_mag=False, ozaki_slices=0, return_freq_derivs=True,
+        )
+        a_min_an, a_max_an = _analytic_quad_endpoint_derivs(tx0.nomega, dmin, dmax, out_r[-2], out_r[-1])
+        a_min_fd, a_max_fd = _quad_endpoint_derivs_rks(
+            tx0, Co, ncore, Cv, eo_act, ev, dmin, dmax, do_dyson=True, do_mros_ring=False, ralda_mode=2, b0_ia=b0,
+        )
+        assert abs(a_min_an - a_min_fd) < 1e-8 and abs(a_max_an - a_max_fd) < 1e-8
+
+        with ThcFit(tx0.fit_j, build_mag=True, grid_level=3, tikhonov=1e-10, theta_only=True) as thc_j:
+            z_c1 = np.zeros((3, mol0.nao, mol0.nao), dtype=np.float64)
+            z_f1o = np.zeros((3, nocc - ncore, nocc - ncore), dtype=np.float64)
+            z_f1v = np.zeros((3, mol0.nao - nocc, mol0.nao - nocc), dtype=np.float64)
+            out_t = _thc_v7_response_nmr_rks(
+                tx0.fit_j, thc_j, Co, ncore, Cv, eo_act, ev, z_c1, z_f1o, z_f1v,
+                tx0._dyson_pts, omegas, weights, omega_lo=float(tx0.omega_lo), omega_hi=abs(float(tx0.omega_hi)),
+                c_mr_os=float(tx0.c_mr_os), sigma2=float(tx0.sigma2), fxc_mode=int(tx0.fxc_mode),
+                pgg_rho_cut=float(tx0.pgg_rho_cut), ralda_mode=2, include_dyson=True, include_mros=False,
+                ozaki_slices=0, return_freq_derivs=True,
+            )
+            t_min_an, t_max_an = _analytic_quad_endpoint_derivs(tx0.nomega, dmin, dmax, out_t[-2], out_t[-1])
+            t_min_fd, t_max_fd = _quad_endpoint_derivs_rks(
+                tx0, Co, ncore, Cv, eo_act, ev, dmin, dmax, do_dyson=True, do_mros_ring=False, ralda_mode=2, thc_j=thc_j,
+            )
+            assert abs(t_min_an - t_min_fd) < 1e-8 and abs(t_max_an - t_max_fd) < 1e-8
+
+        monkeypatch.setenv("LOUPDFT_NMR_UK_THR", "0")
+        monkeypatch.setenv("LOUPDFT_PGG_NMR_OZ", "0")
+        sig_exact = giao_shielding(tx0, correlated=True, ralda_mode=2, use_thc=False, tol=1e-11)
+        monkeypatch.delenv("LOUPDFT_NMR_UK_THR", raising=False)
+        monkeypatch.delenv("LOUPDFT_PGG_NMR_OZ", raising=False)
+        sig_v8 = giao_shielding(tx0, correlated=True, ralda_mode=2, use_thc=False, tol=1e-11)
+        sig_v8_sh = giao_shielding(tx1, correlated=True, ralda_mode=2, use_thc=False, tol=1e-11)
+        assert float(np.max(np.abs(sig_v8 - sig_exact))) < 1e-4
+        assert float(np.max(np.abs(sig_v8 - sig_v8_sh))) < 1e-6
+
+
+def test_v8_nmr_giao_ao_pair_chunking_and_thc_auto(monkeypatch):
+    """3B: AO-pair-blocked GIAO stream matches unchunked to < 1e-9 ppm on pcSseg-2 (f/g shells),
+    and use_thc='auto' switches cleanly at LOUPDFT_NMR_THC_AUTO_NAO."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    mol = _make_mol("C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587", basis="pcSseg-2")
+    kw = dict(
+        grid_level=3, dyson_grid_level=1, nomega=16, lr_compress=0.0, ozaki_slices=0,
+        single_switch=None, coarse_grid_level=None, use_thc="off",
+        conv_tol=1e-12, conv_tol_grad=1e-10, for_response=True,
+    )
+    with TenXCV7.v7_2(mol, **kw) as tx:
+        tx.run_scf_only()
+        monkeypatch.delenv("LOUPDFT_GIAO_FORCE_CHUNK", raising=False)
+        monkeypatch.delenv("LOUPDFT_GIAO_FORCE_PMAX", raising=False)
+        sig_ref = giao_shielding(tx, correlated=True, ralda_mode=2, use_thc=False, tol=1e-10)
+        monkeypatch.setenv("LOUPDFT_GIAO_FORCE_CHUNK", "4")
+        monkeypatch.setenv("LOUPDFT_GIAO_FORCE_PMAX", "3")
+        sig_chk = giao_shielding(tx, correlated=True, ralda_mode=2, use_thc=False, tol=1e-10)
+        assert float(np.max(np.abs(sig_chk - sig_ref))) < 1e-9
+
+    mol_s = _make_mol("H 0 0 0; F 0 0 0.917", basis="pcSseg-1")
+    with TenXCV7.v7_2(mol_s, lr_compress=0.0, ozaki_slices=0, use_thc="auto", for_response=True) as tx_s:
+        tx_s.run_scf_only()
+        monkeypatch.setenv("LOUPDFT_NMR_THC_AUTO_NAO", str(mol_s.nao + 10))
+        _, p_ri = giao_shielding(tx_s, correlated=True, ralda_mode=2, use_thc="auto", return_parts=True)
+        assert p_ri["used_thc"] is False
+        monkeypatch.setenv("LOUPDFT_NMR_THC_AUTO_NAO", str(mol_s.nao))
+        _, p_thc = giao_shielding(tx_s, correlated=True, ralda_mode=2, use_thc="auto", return_parts=True)
+        assert p_thc["used_thc"] is True
+
+
+def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
+    """3C: Exact Log-RPA OS-MR (kMrLogRpa=4) GIAO NMR: < 1e-6 ppm +100 Bohr gauge invariance (RI & THC),
+    < 0.05 ppm RI-vs-THC isotropic parity, and < 1e-4 ppm vs independent 4-pt total-energy complex FF."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    atom = "C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587"
+    mol0 = _make_mol(atom, basis="pcSseg-1")
+    mol1 = _make_mol(atom, basis="pcSseg-1", shift_bohr=[100.0, -37.0, 53.0])
+    kw = dict(
+        grid_level=3, dyson_grid_level=1, nomega=16, lr_compress=0.0, ozaki_slices=0,
+        single_switch=None, coarse_grid_level=None, conv_tol=1e-13, conv_tol_grad=1e-11, for_response=True,
+    )
+    sigs = {}
+    for use_thc in (False, True):
+        with TenXCV7.v7_2(mol0, use_thc=("on" if use_thc else "off"), **kw) as tx0, TenXCV7.v7_2(
+            mol1, use_thc=("on" if use_thc else "off"), **kw
+        ) as tx1:
+            for t in (tx0, tx1):
+                t.mr_mode = "log_rpa"
+                t.mr_beta = 0.65
+                t.c_mr_os = 1.0
+                t.run_scf_only()
+            s0 = giao_shielding(tx0, correlated=True, ralda_mode=2, use_thc=use_thc, tol=1e-11)
+            s1 = giao_shielding(tx1, correlated=True, ralda_mode=2, use_thc=use_thc, tol=1e-11)
+            sigs[use_thc] = s0
+            assert float(np.max(np.abs(s0 - s1))) < 1e-6, f"Log-RPA thc={use_thc} +100B gauge failed"
+    iso_diff = float(np.max(np.abs(np.einsum("aii->a", sigs[False] - sigs[True]) / 3.0)))
+    assert iso_diff < 0.05, f"Log-RPA RI vs THC iso diff={iso_diff:.4f} ppm"
+
+    # Independent 4-pt total-energy complex finite-field verification on HF (beta=0.65)
+    mol_hf = _make_mol("H 0 0 0; F 0 0 0.917", basis="6-31g")
+    beta = 0.65
+    with TenXCV7.v7_2(mol_hf, lr_compress=0.0, ozaki_slices=0, use_thc="off", for_response=True) as tx:
+        tx.mr_mode = "log_rpa"
+        tx.mr_beta = beta
+        tx.c_mr_os = 1.0
+        tx.conv_tol = 1e-13
+        tx.nomega = 12
+        tx.run_scf_only()
+        _, parts = giao_shielding(
+            tx, correlated=True, include_dyson=False, include_mros=True,
+            current_mgga=False, ralda_mode=2, tol=1e-11, return_parts=True,
+        )
+        precomp = _prepare_complex_ff(tx)
+        gl_x, gl_w = np.polynomial.legendre.leggauss(32)
+        gl_lam, gl_wt = 0.5 * (gl_x + 1.0), 0.5 * gl_w
+        s_log = 0.5 * beta
+        v_lo, v_hi = precomp["v_lo"], precomp["v_hi"]
+        eye_p = np.eye(v_lo.shape[0])
+
+        def eval_log_rpa_bm(ia, b_ax, m_ax, bv, mv):
+            s_mat = 0.5 * ((precomp["s0"] + 1j * bv * precomp["s1"][b_ax]) + (precomp["s0"] + 1j * bv * precomp["s1"][b_ax]).conj().T)
+            h_mat = (
+                precomp["h0"] + 1j * bv * precomp["h1"][b_ax] - 1j * mv * precomp["h01"][ia, m_ax]
+                + (bv * mv) * precomp["h11"][ia, b_ax, m_ax]
+            )
+            h_mat = 0.5 * (h_mat + h_mat.conj().T)
+            bj = precomp["b0_ao"] + 1j * bv * precomp["g1_ao"][b_ax]
+            bx = precomp["b0_x_ao"] + 1j * bv * precomp["g1_x_ao"][b_ax]
+            nocc = mol_hf.nelectron // 2
+            ncore = num_core_orbitals(mol_hf) if tx.frozen_core else 0
+            a_sr, w_klr = float(tx.a_sr), 1.0 - float(tx.a_sr)
+            xc_kw = _xc_kw_for_tx(tx)
+            c_cur = np.asarray(tx.result.mo_coeff, dtype=np.complex128).copy()
+            eps = np.asarray(tx.result.mo_energy, dtype=np.float64).copy()
+            diis_f, diis_e, e_prev = [], [], 0.0
+            for _ in range(80):
+                co = c_cur[:, :nocc]
+                dm = 2.0 * (co @ co.conj().T)
+                dm_r = np.ascontiguousarray(np.real(dm), dtype=np.float64)
+                dm_i = np.ascontiguousarray(np.imag(dm), dtype=np.float64)
+                wr, vr = np.linalg.eigh(0.5 * (dm_r + dm_r.T))
+                xr = vr[:, wr > 1e-14] * np.sqrt(wr[wr > 1e-14])[None, :]
+                cj = np.einsum("puv,vu->p", bj, dm, optimize=True)
+                vj = 0.5 * (np.einsum("p,puv->uv", cj, bj, optimize=True) + np.einsum("p,puv->uv", cj, bj, optimize=True).conj().T)
+                vk = a_sr * np.einsum("pul,ls,psv->uv", bj, dm, bj, optimize=True) + w_klr * np.einsum("pul,ls,psv->uv", bx, dm, bx, optimize=True)
+                vk = 0.5 * (vk + vk.conj().T)
+                vxc0, exc0, _ = _vxc_v7_rks(tx.fit_j, xr, **xc_kw)
+                vxc1 = _v7_vxc_giao(tx.fit_j, xr, **xc_kw)[b_ax]
+                vsym = 0.5 * bv * (np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True) + np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True).T)
+                f_mat = h_mat + vj - 0.5 * vk + (vxc0 + vsym) + 1j * bv * vxc1
+                f_mat = 0.5 * (f_mat + f_mat.conj().T)
+                e_scf = float(tx._enuc + np.real(np.sum(dm * h_mat.T)) + 0.5 * np.real(np.sum(dm * vj.T)) - 0.25 * np.real(np.sum(dm * vk.T)) + exc0 + bv * float(np.sum(dm_i * vxc1)))
+                grad = f_mat @ dm @ s_mat - s_mat @ dm @ f_mat
+                if abs(e_scf - e_prev) < 1e-14 and float(np.max(np.abs(grad))) < 1e-13:
+                    break
+                e_prev = e_scf
+                diis_f.append(f_mat); diis_e.append(grad.reshape(-1))
+                if len(diis_f) > 8:
+                    diis_f.pop(0); diis_e.pop(0)
+                f_use = f_mat
+                if len(diis_f) >= 2:
+                    nd = len(diis_f)
+                    bd = np.empty((nd + 1, nd + 1), dtype=np.float64)
+                    bd[:nd, :nd] = [[float(np.real(np.vdot(diis_e[p], diis_e[q]))) for q in range(nd)] for p in range(nd)]
+                    bd[:nd, nd] = bd[nd, :nd] = -1.0; bd[nd, nd] = 0.0
+                    rh = np.zeros(nd + 1); rh[nd] = -1.0
+                    try:
+                        cw = np.linalg.solve(bd, rh)[:nd]
+                        f_use = sum(cw[p] * diis_f[p] for p in range(nd))
+                        f_use = 0.5 * (f_use + f_use.conj().T)
+                    except np.linalg.LinAlgError:
+                        pass
+                eps, c_cur = eigh(f_use, s_mat)
+            co_act, cv = c_cur[:, ncore:nocc], c_cur[:, nocc:]
+            eo_act, ev = eps[ncore:nocc], eps[nocc:]
+            b2 = np.einsum("ui,puv,va->pia", co_act.conj(), bj, cv, optimize=True).reshape(v_lo.shape[0], -1)
+            d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+            dmin = max(1e-4, float(ev.min() - eo_act.max()))
+            dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+            om, wt = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
+            ec_mr = 0.0
+            for wv, wtv in zip(om, wt):
+                gp = 1.0 / (d_ia + 1j * wv)
+                pc = 2.0 * ((b2 * gp[None, :]) @ b2.conj().T)
+                pi = np.real(pc + pc.conj())
+                for sgn, vm in ((+1.0, v_hi), (-1.0, v_lo)):
+                    am = s_log * (pi @ vm)
+                    a2 = am @ am
+                    ew = -sum((wl * lam) * float(np.trace(np.linalg.solve(eye_p + lam * am, a2))) for lam, wl in zip(gl_lam, gl_wt))
+                    ec_mr += (wtv / (2.0 * np.pi)) * sgn * (0.5 / (s_log * s_log)) * ew
+            return ec_mr
+
+        ppm = ALPHA ** 2 * 1e6
+        hb = 1.0e-4
+        for ia, b_ax, m_ax in [(0, 0, 0), (1, 0, 0)]:
+            hm = 1.0e-4 if float(mol_hf.atom_charge(ia)) <= 2.0 else 2.0e-5
+            epp = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, +hm)
+            epm = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, -hm)
+            emp = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, +hm)
+            emm = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, -hm)
+            ff_val = ((epp - epm - emp + emm) / (4.0 * hb * hm)) * ppm
+            ana_val = float(parts["corr"][ia, b_ax, m_ax])
+            assert abs(ana_val - ff_val) < 1e-4, f"Log-RPA 4-pt FF atom={ia}: ana={ana_val} ff={ff_val}"

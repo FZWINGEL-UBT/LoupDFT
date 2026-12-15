@@ -225,9 +225,11 @@ def _v7_nmr_response_rks(
     return_mv: bool = False,
     return_mk: bool = False,
     mr_mode_int: int = 0,
+    return_freq_derivs: bool = False,
 ):
-    """Call native GPU ldft_gto_v7_nmr_response(_ex) / ldft_gto_v72_nmr_response on fit_j (single J-metric pass)."""
+    """Call native GPU ldft_gto_v8_nmr_response / ldft_gto_v7[2]_nmr_response on fit_j (single J-metric pass)."""
     c_lib = _bind_v7_nmr_api(_raw_lib())
+    fn_v8 = getattr(c_lib, "ldft_gto_v8_nmr_response", None) if return_freq_derivs else None
     fn_ex = getattr(c_lib, "ldft_gto_v7_nmr_response_ex", None)
     use_ex = (fn_ex is not None) and (return_mk or ralda_mode == 2)
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -260,8 +262,55 @@ def _v7_nmr_response_rks(
     m_v_hi = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
     m_k_aux = np.zeros((naux, naux), dtype=np.float64) if return_mk else None
     out_e = np.zeros(4, dtype=np.float64)
+    e_omega = np.zeros(nomega, dtype=np.float64) if (fn_v8 is not None and nomega > 0) else None
+    de_dw = np.zeros(nomega, dtype=np.float64) if (fn_v8 is not None and nomega > 0) else None
 
-    if int(mr_mode_int) != 0:
+    if fn_v8 is not None:
+        rc = fn_v8(
+            fit_j._h,
+            _opt_ptr(co_f),
+            nocc_full,
+            ncore,
+            _opt_ptr(cv_f),
+            nv,
+            _opt_ptr(eo),
+            _opt_ptr(ev_c),
+            _opt_ptr(b0_c),
+            _opt_ptr(b1_c),
+            _opt_ptr(f1o_c),
+            _opt_ptr(f1v_c),
+            _opt_ptr(pts_c),
+            npoints,
+            _opt_ptr(om_c),
+            _opt_ptr(wt_c),
+            nomega,
+            float(omega_lo),
+            float(omega_hi),
+            float(c_mr_os),
+            float(sigma2),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(ralda_mode),
+            1 if include_dyson else 0,
+            1 if include_mros else 0,
+            1 if need_mag else 0,
+            int(ozaki_slices),
+            int(mr_mode_int),
+            _opt_ptr(p0_oo),
+            _opt_ptr(p0_vv),
+            _opt_ptr(gam0),
+            _opt_ptr(p1_oo),
+            _opt_ptr(p1_vv),
+            _opt_ptr(gam1),
+            _opt_ptr(m_v_lo),
+            _opt_ptr(m_v_hi),
+            _opt_ptr(m_k_aux),
+            _ptr(out_e),
+            _opt_ptr(e_omega),
+            _opt_ptr(de_dw),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
+    elif int(mr_mode_int) != 0:
         fn_v72 = getattr(c_lib, "ldft_gto_v72_nmr_response", None)
         if fn_v72 is None:
             raise NotImplementedError("ldft_gto_v72_nmr_response is not compiled in this libloupdft.so")
@@ -356,12 +405,14 @@ def _v7_nmr_response_rks(
             rc = c_lib.ldft_gto_v7_nmr_response(*args)
             _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
     if return_mv and return_mk:
-        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, m_k_aux, out_e
-    if return_mv:
-        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, out_e
-    if return_mk:
-        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e
-    return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e
+        base_ret = (p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, m_k_aux, out_e)
+    elif return_mv:
+        base_ret = (p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, out_e)
+    elif return_mk:
+        base_ret = (p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e)
+    else:
+        base_ret = (p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e)
+    return base_ret + (e_omega, de_dw) if return_freq_derivs else base_ret
 
 
 def _thc_v7_response_nmr_rks(
@@ -391,10 +442,12 @@ def _thc_v7_response_nmr_rks(
     ozaki_slices: int = 0,
     mr_mode_int: int = 0,
     return_mk: bool = False,
+    return_freq_derivs: bool = False,
 ):
     """Strict O(N^3)-time, O(N^2)-VRAM Theorem-3 AO-LS-THC TenXC v7 GIAO NMR pullback."""
     c_lib = _bind_v7_api(_raw_lib())
-    fn = getattr(c_lib, "ldft_gto_thc_v7_response_rks", None)
+    fn_v8 = getattr(c_lib, "ldft_gto_v8_thc_response_rks", None) if return_freq_derivs else None
+    fn = fn_v8 if fn_v8 is not None else getattr(c_lib, "ldft_gto_thc_v7_response_rks", None)
     if fn is None:
         raise NotImplementedError(
             "ldft_gto_thc_v7_response_rks is not compiled in this libloupdft.so; rebuild with THC v7 response support"
@@ -429,8 +482,10 @@ def _thc_v7_response_nmr_rks(
     l1_ic = np.zeros((3, noc, ncore), dtype=np.float64) if ncore > 0 else None
     m_k_aux = np.zeros((naux, naux), dtype=np.float64) if return_mk else None
     out_e = np.zeros(4, dtype=np.float64)
+    e_omega = np.zeros(nomega, dtype=np.float64) if (fn_v8 is not None and nomega > 0) else None
+    de_dw = np.zeros(nomega, dtype=np.float64) if (fn_v8 is not None and nomega > 0) else None
 
-    rc = fn(
+    call_args = [
         fit_j._h,
         thc_j._require_handle(),
         _opt_ptr(co_f),
@@ -484,12 +539,17 @@ def _thc_v7_response_nmr_rks(
         None,
         None,
         _ptr(out_e),
-    )
-    _check_v7(rc, c_lib, "ldft_gto_thc_v7_response_rks")
+    ]
+    if fn_v8 is not None:
+        call_args.append(_opt_ptr(e_omega))
+        call_args.append(_opt_ptr(de_dw))
+    rc = fn(*call_args)
+    _check_v7(rc, c_lib, "ldft_gto_v8_thc_response_rks" if fn_v8 is not None else "ldft_gto_thc_v7_response_rks")
     if l0_ic is None:
         l0_ic = np.zeros((noc, 0), dtype=np.float64)
         l1_ic = np.zeros((3, noc, 0), dtype=np.float64)
-    return p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e
+    base_ret = (p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e)
+    return base_ret + (e_omega, de_dw) if return_freq_derivs else base_ret
 
 
 def _v7_pgg_nmr_rks(
@@ -628,7 +688,7 @@ def giao_shielding(
     ralda_mode: int = 2,
     include_pgg_deriv: bool | None = None,
     include_quad_deriv: bool | None = None,
-    use_thc: bool = False,
+    use_thc: bool | str = "auto",
     thc_grid_level: int | None = None,
     thc_tikhonov: float = 1e-10,
     tol: float = 1e-9,
@@ -661,10 +721,11 @@ def giao_shielding(
     include_quad_deriv : bool | None
         Include exact adaptive frequency-quadrature endpoint derivatives (a_min, a_max).
         Defaults to True for ralda_mode == 2 and False for legacy ralda_mode in (0, 1).
-    use_thc : bool
-        If True, evaluate the post-SCF correlated NMR response via the smooth C^inf AO-LS-THC
-        pullback (Theorem 3, Song & Martinez, J. Chem. Phys. 147, 161723 (2017)), avoiding
-        O(N_aux * N_occ * N_vir) magnetic 3-index storage.
+    use_thc : bool or str
+        ``"auto"`` (default): use exact dense RI for ``nao < 380`` and smooth C^inf AO-LS-THC
+        (Theorem 3, Song & Martinez, J. Chem. Phys. 147, 161723 (2017)) at ``thc_grid_level=3``
+        (with ``theta_only=True``) for ``nao >= 380`` (overridable via ``LOUPDFT_NMR_THC_AUTO_NAO``).
+        ``True`` / ``"on"`` forces AO-LS-THC; ``False`` / ``"off"`` forces exact dense RI.
     thc_grid_level : int | None
         AO-LS-THC quadrature grid level (0..3). Defaults to 3 (tight-core NMR grid) when None
         so pcSseg-n NMR basis functions achieve <= 0.02 ppm parity vs dense RI.
@@ -685,6 +746,8 @@ def giao_shielding(
         raise RuntimeError("Run TenXCV7.kernel() before giao_shielding()")
     if hasattr(tx, "_validate_sigma2_consistency"):
         tx._validate_sigma2_consistency()
+    if hasattr(tx, "_validate_mr_beta_consistency"):
+        tx._validate_mr_beta_consistency()
     if tx.unrestricted or tx.mol.spin != 0:
         raise NotImplementedError("Analytic GIAO-TenXCV7 NMR currently supports closed-shell RKS only")
     if hasattr(tx, "_ensure_fit_x"):
@@ -722,15 +785,20 @@ def giao_shielding(
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
     mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
-    if mr_mode not in ("diff", "ring", "ring_diff", "none"):
-        raise ValueError(f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', or 'none'")
+    if mr_mode not in ("diff", "ring", "ring_diff", "log_rpa", "none"):
+        raise ValueError(
+            f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', 'log_rpa', or 'none'"
+        )
     alpha_mr_ring = float(getattr(tx, "alpha_mr_ring", 1.0))
+    mr_beta = float(getattr(tx, "mr_beta", 1.0))
+    if mr_mode == "log_rpa" and not (mr_beta > 0.0):
+        raise ValueError(f"TenXCV7 mr_mode='log_rpa' requires mr_beta > 0, got {mr_beta!r}")
     omega_hi_abs = abs(float(tx.omega_hi))
-    mr_mode_int = 3 if mr_mode == "ring_diff" else 0
+    mr_mode_int = 4 if mr_mode == "log_rpa" else (3 if mr_mode == "ring_diff" else 0)
     if mr_mode == "ring":
         omega_hi_xc = -omega_hi_abs if omega_hi_abs > float(tx.omega_lo) else 0.0
         c_mr_os_xc = alpha_mr_ring
-    elif mr_mode == "ring_diff":
+    elif mr_mode in ("ring_diff", "log_rpa"):
         omega_hi_xc = omega_hi_abs if (omega_hi_abs > float(tx.omega_lo) and float(tx.c_mr_os) != 0.0) else 0.0
         c_mr_os_xc = float(tx.c_mr_os) if omega_hi_xc > 0.0 else 0.0
     elif mr_mode == "none":
@@ -882,6 +950,18 @@ def giao_shielding(
         )
         sigma2_resp = 0.0
         c_mr_os_resp = float(tx.c_mr_os)
+    elif mr_mode == "log_rpa":
+        do_mros = bool(
+            correlated
+            and include_mros
+            and float(tx.c_mr_os) != 0.0
+            and omega_hi_abs > float(tx.omega_lo)
+            and mr_beta > 0.0
+            and noc > 0
+            and nv > 0
+        )
+        sigma2_resp = mr_beta
+        c_mr_os_resp = float(tx.c_mr_os)
     elif mr_mode == "none":
         do_mros = False
         sigma2_resp = 0.0
@@ -948,7 +1028,7 @@ def giao_shielding(
     want_pgg = (int(ralda_mode) == 2) if include_pgg_deriv is None else bool(include_pgg_deriv)
     want_quad = (int(ralda_mode) == 2) if include_quad_deriv is None else bool(include_quad_deriv)
     do_pgg_deriv = want_pgg and do_dyson and int(tx.fxc_mode) in (0, 1) and nocc >= 2
-    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff"))
+    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff", "log_rpa"))
 
     def _apply_nmr_quad_endpoints(a_min_val, a_max_val):
         # Use 1e-4 Ha degeneracy cluster tolerance so numerically split degenerate HOMOs/LUMOs
@@ -992,15 +1072,31 @@ def giao_shielding(
             _add_endpoint_weight(topv_mask, +a_max_val, ev, f1_vv, p0_vv, p1_vv)
             _add_endpoint_weight(core_mask, -a_max_val, eo_act, f1_oo_act, p0_oo, p1_oo)
 
-    if use_thc:
+    if isinstance(use_thc, bool):
+        use_thc_eff = use_thc
+    else:
+        key_thc = str(use_thc).strip().lower()
+        if key_thc == "auto":
+            nmr_thc_auto = int(os.environ.get("LOUPDFT_NMR_THC_AUTO_NAO", "380") or "380")
+            use_thc_eff = (nao >= nmr_thc_auto)
+        elif key_thc in ("on", "true", "1", "yes"):
+            use_thc_eff = True
+        elif key_thc in ("off", "false", "0", "no"):
+            use_thc_eff = False
+        else:
+            raise ValueError(f"use_thc must be 'auto', True/'on', or False/'off', got {use_thc!r}")
+
+    if use_thc_eff:
         nmr_thc_lvl = 3 if thc_grid_level is None else int(thc_grid_level)
         with ThcFit(
             fit_j,
             build_mag=True,
             grid_level=nmr_thc_lvl,
             tikhonov=float(thc_tikhonov),
+            theta_only=True,
         ) as thc_j:
-            p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e = _thc_v7_response_nmr_rks(
+            need_q_thc = want_quad and (do_dyson or do_mros_ring)
+            res_thc = _thc_v7_response_nmr_rks(
                 fit_j,
                 thc_j,
                 Co,
@@ -1026,29 +1122,52 @@ def giao_shielding(
                 ozaki_slices=nmr_ozaki,
                 mr_mode_int=mr_mode_int,
                 return_mk=do_pgg_deriv,
+                return_freq_derivs=need_q_thc,
             )
-            if want_quad and (do_dyson or do_mros_ring):
-                from .tenxc_v7_grad import _quad_endpoint_derivs_rks
+            if need_q_thc:
+                (
+                    p0_oo,
+                    p0_vv,
+                    p1_oo,
+                    p1_vv,
+                    l0_ai,
+                    l1_ai,
+                    l0_ic,
+                    l1_ic,
+                    m_k_aux,
+                    out_e,
+                    e_omega,
+                    de_dw,
+                ) = res_thc
+            else:
+                p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e = res_thc
+                e_omega = de_dw = None
+            if need_q_thc:
+                from .tenxc_v7_grad import _analytic_quad_endpoint_derivs, _quad_endpoint_derivs_rks
 
-                a_min, a_max = _quad_endpoint_derivs_rks(
-                    tx,
-                    Co,
-                    ncore,
-                    Cv,
-                    eo_act,
-                    ev,
-                    dmin,
-                    dmax,
-                    do_dyson=do_dyson,
-                    do_mros_ring=do_mros_ring,
-                    ralda_mode=int(ralda_mode),
-                    thc_j=thc_j,
-                )
+                if e_omega is not None and de_dw is not None:
+                    a_min, a_max = _analytic_quad_endpoint_derivs(tx.nomega, dmin, dmax, e_omega, de_dw)
+                else:
+                    a_min, a_max = _quad_endpoint_derivs_rks(
+                        tx,
+                        Co,
+                        ncore,
+                        Cv,
+                        eo_act,
+                        ev,
+                        dmin,
+                        dmax,
+                        do_dyson=do_dyson,
+                        do_mros_ring=do_mros_ring,
+                        ralda_mode=int(ralda_mode),
+                        thc_j=thc_j,
+                    )
                 _apply_nmr_quad_endpoints(a_min, a_max)
     else:
         b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
+        need_q = want_quad and (do_dyson or do_mros_ring)
         if do_pgg_deriv:
-            p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e = _v7_nmr_response_rks(
+            res_r = _v7_nmr_response_rks(
                 fit_j,
                 Co,
                 ncore,
@@ -1075,10 +1194,16 @@ def giao_shielding(
                 ozaki_slices=nmr_ozaki,
                 return_mk=True,
                 mr_mode_int=mr_mode_int,
+                return_freq_derivs=need_q,
             )
+            if need_q:
+                p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e, e_omega, de_dw = res_r
+            else:
+                p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e = res_r
+                e_omega = de_dw = None
         else:
             m_k_aux = None
-            p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e = _v7_nmr_response_rks(
+            res_r = _v7_nmr_response_rks(
                 fit_j,
                 Co,
                 ncore,
@@ -1104,25 +1229,34 @@ def giao_shielding(
                 need_mag=True,
                 ozaki_slices=nmr_ozaki,
                 mr_mode_int=mr_mode_int,
+                return_freq_derivs=need_q,
             )
+            if need_q:
+                p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e, e_omega, de_dw = res_r
+            else:
+                p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e = res_r
+                e_omega = de_dw = None
 
-        if want_quad and (do_dyson or do_mros_ring):
-            from .tenxc_v7_grad import _quad_endpoint_derivs_rks
+        if need_q:
+            from .tenxc_v7_grad import _analytic_quad_endpoint_derivs, _quad_endpoint_derivs_rks
 
-            a_min, a_max = _quad_endpoint_derivs_rks(
-                tx,
-                Co,
-                ncore,
-                Cv,
-                eo_act,
-                ev,
-                dmin,
-                dmax,
-                do_dyson=do_dyson,
-                do_mros_ring=do_mros_ring,
-                ralda_mode=int(ralda_mode),
-                b0_ia=b0_j,
-            )
+            if e_omega is not None and de_dw is not None:
+                a_min, a_max = _analytic_quad_endpoint_derivs(tx.nomega, dmin, dmax, e_omega, de_dw)
+            else:
+                a_min, a_max = _quad_endpoint_derivs_rks(
+                    tx,
+                    Co,
+                    ncore,
+                    Cv,
+                    eo_act,
+                    ev,
+                    dmin,
+                    dmax,
+                    do_dyson=do_dyson,
+                    do_mros_ring=do_mros_ring,
+                    ralda_mode=int(ralda_mode),
+                    b0_ia=b0_j,
+                )
             _apply_nmr_quad_endpoints(a_min, a_max)
 
         del b0_j, b1_j
@@ -1377,6 +1511,7 @@ def giao_shielding(
             ec_mr_os=float(out_e[1]),
             ec_os_hi=float(out_e[2]),
             ec_os_lo=float(out_e[3]),
+            used_thc=bool(use_thc_eff),
             timings=timings,
         )
     return sig_tot

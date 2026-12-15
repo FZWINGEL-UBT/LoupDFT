@@ -72,6 +72,7 @@ struct Outs {
   double* p[3];
   int first = 0;
   double* scalar = nullptr;
+  i64 pair_off = 0;
 };
 
 struct CachedOuts : Outs {
@@ -116,7 +117,7 @@ __device__ inline void store_3c(Outs out, i64 a, i64 b, i64 c, i64 sa, i64 sb, i
     // both halves of a diagonal shell for the scalar spherical transform.
     if (out.scalar) out.scalar[a + sb * (b + sb * (c - out.first))] = acc[0][i];
     if (a < b) return;  // within a diagonal shell
-    const i64 pair = a + b * sb - b * (b + 1) / 2;
+    const i64 pair = a + b * sb - b * (b + 1) / 2 - out.pair_off;
 #pragma unroll
     for (int d = 0; d < 3; ++d)
       out.p[d][pair + (c - out.first) * sc] = acc[d + 1][i] + B.center[d] * acc[0][i];
@@ -1511,10 +1512,11 @@ static void launch_coulomb_3c_r_mode(Device& dev, const Shell* shells, const dou
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact, double* scalar, ProductCache cache) {
+                  int nsmall, double omega, bool compact, double* scalar, ProductCache cache, i64 pair_off,
+                  i64 pair_stride) {
   if (ntriples <= 0) return;
-  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar};
-  const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
+  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar, pair_off};
+  const i64 sa = 1, sb = nc, sc = (pair_stride > 0) ? pair_stride : cart_pairs(nc);
   const double omega2 = omega * omega;
   if (omega > 0.0)
     launch_coulomb_3c_r_mode<1>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, nsmall, omega2,
