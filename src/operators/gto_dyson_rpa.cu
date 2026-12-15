@@ -6237,7 +6237,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
       static_cast<std::size_t>(static_cast<double>(npoints) * 0.55) * static_cast<std::size_t>(nocc_full) * elem_b_est;
   const std::size_t pgg_want =
       is_drpa ? (2ULL * ne2_d_b + persist_extra + (256ULL << 20))
-              : (static_cast<std::size_t>(static_cast<double>(npoints) * 0.45 * 0.40) *
+              : (static_cast<std::size_t>(static_cast<double>(npoints) * 0.45 * 0.46) *
                      static_cast<std::size_t>(512 + ne) * elem_b_est +
                  phi_pgg_b + 2ULL * ne2_d_b + persist_extra + (448ULL << 20));
   const std::size_t fused_want =

@@ -1882,77 +1882,81 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
         eye_p = np.eye(v_lo.shape[0])
 
         def eval_log_rpa_bm(ia, b_ax, m_ax, bv, mv):
-            s_mat = 0.5 * ((precomp["s0"] + 1j * bv * precomp["s1"][b_ax]) + (precomp["s0"] + 1j * bv * precomp["s1"][b_ax]).conj().T)
-            h_mat = (
-                precomp["h0"] + 1j * bv * precomp["h1"][b_ax] - 1j * mv * precomp["h01"][ia, m_ax]
-                + (bv * mv) * precomp["h11"][ia, b_ax, m_ax]
-            )
-            h_mat = 0.5 * (h_mat + h_mat.conj().T)
-            bj = precomp["b0_ao"] + 1j * bv * precomp["g1_ao"][b_ax]
-            bx = precomp["b0_x_ao"] + 1j * bv * precomp["g1_x_ao"][b_ax]
-            nocc = mol_hf.nelectron // 2
-            ncore = num_core_orbitals(mol_hf) if tx.frozen_core else 0
-            a_sr, w_klr = float(tx.a_sr), 1.0 - float(tx.a_sr)
-            xc_kw = _xc_kw_for_tx(tx)
-            c_cur = np.asarray(tx.result.mo_coeff, dtype=np.complex128).copy()
-            eps = np.asarray(tx.result.mo_energy, dtype=np.float64).copy()
-            diis_f, diis_e, e_prev = [], [], 0.0
-            for _ in range(80):
-                co = c_cur[:, :nocc]
-                dm = 2.0 * (co @ co.conj().T)
-                dm_r = np.ascontiguousarray(np.real(dm), dtype=np.float64)
-                dm_i = np.ascontiguousarray(np.imag(dm), dtype=np.float64)
-                wr, vr = np.linalg.eigh(0.5 * (dm_r + dm_r.T))
-                xr = vr[:, wr > 1e-14] * np.sqrt(wr[wr > 1e-14])[None, :]
-                cj = np.einsum("puv,vu->p", bj, dm, optimize=True)
-                vj = 0.5 * (np.einsum("p,puv->uv", cj, bj, optimize=True) + np.einsum("p,puv->uv", cj, bj, optimize=True).conj().T)
-                vk = a_sr * np.einsum("pul,ls,psv->uv", bj, dm, bj, optimize=True) + w_klr * np.einsum("pul,ls,psv->uv", bx, dm, bx, optimize=True)
-                vk = 0.5 * (vk + vk.conj().T)
-                vxc0, exc0, _ = _vxc_v7_rks(tx.fit_j, xr, **xc_kw)
-                vxc1 = _v7_vxc_giao(tx.fit_j, xr, **xc_kw)[b_ax]
-                vsym = 0.5 * bv * (np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True) + np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True).T)
-                f_mat = h_mat + vj - 0.5 * vk + (vxc0 + vsym) + 1j * bv * vxc1
-                f_mat = 0.5 * (f_mat + f_mat.conj().T)
-                e_scf = float(tx._enuc + np.real(np.sum(dm * h_mat.T)) + 0.5 * np.real(np.sum(dm * vj.T)) - 0.25 * np.real(np.sum(dm * vk.T)) + exc0 + bv * float(np.sum(dm_i * vxc1)))
-                grad = f_mat @ dm @ s_mat - s_mat @ dm @ f_mat
-                if abs(e_scf - e_prev) < 1e-14 and float(np.max(np.abs(grad))) < 1e-13:
-                    break
-                e_prev = e_scf
-                diis_f.append(f_mat); diis_e.append(grad.reshape(-1))
-                if len(diis_f) > 8:
-                    diis_f.pop(0); diis_e.pop(0)
-                f_use = f_mat
-                if len(diis_f) >= 2:
-                    nd = len(diis_f)
-                    bd = np.empty((nd + 1, nd + 1), dtype=np.float64)
-                    bd[:nd, :nd] = [[float(np.real(np.vdot(diis_e[p], diis_e[q]))) for q in range(nd)] for p in range(nd)]
-                    bd[:nd, nd] = bd[nd, :nd] = -1.0; bd[nd, nd] = 0.0
-                    rh = np.zeros(nd + 1); rh[nd] = -1.0
-                    try:
-                        cw = np.linalg.solve(bd, rh)[:nd]
-                        f_use = sum(cw[p] * diis_f[p] for p in range(nd))
-                        f_use = 0.5 * (f_use + f_use.conj().T)
-                    except np.linalg.LinAlgError:
-                        pass
-                eps, c_cur = eigh(f_use, s_mat)
-            co_act, cv = c_cur[:, ncore:nocc], c_cur[:, nocc:]
-            eo_act, ev = eps[ncore:nocc], eps[nocc:]
-            b2 = np.einsum("ui,puv,va->pia", co_act.conj(), bj, cv, optimize=True).reshape(v_lo.shape[0], -1)
-            d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
-            dmin = max(1e-4, float(ev.min() - eo_act.max()))
-            dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
-            om, wt = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
-            ec_mr = 0.0
-            for wv, wtv in zip(om, wt):
-                gp = 1.0 / (d_ia + 1j * wv)
-                pc = 2.0 * ((b2 * gp[None, :]) @ b2.conj().T)
-                pi = np.real(pc + pc.conj())
-                for sgn, vm in ((+1.0, v_hi), (-1.0, v_lo)):
-                    am = s_log * (pi @ vm)
-                    a2 = am @ am
-                    ew = -sum((wl * lam) * float(np.trace(np.linalg.solve(eye_p + lam * am, a2))) for lam, wl in zip(gl_lam, gl_wt))
-                    ec_mr += (wtv / (2.0 * np.pi)) * sgn * (0.5 / (s_log * s_log)) * ew
-            return ec_mr
+            tx._sync_v72_xc(tx.fit_j)
+            try:
+                s_mat = 0.5 * ((precomp["s0"] + 1j * bv * precomp["s1"][b_ax]) + (precomp["s0"] + 1j * bv * precomp["s1"][b_ax]).conj().T)
+                h_mat = (
+                    precomp["h0"] + 1j * bv * precomp["h1"][b_ax] - 1j * mv * precomp["h01"][ia, m_ax]
+                    + (bv * mv) * precomp["h11"][ia, b_ax, m_ax]
+                )
+                h_mat = 0.5 * (h_mat + h_mat.conj().T)
+                bj = precomp["b0_ao"] + 1j * bv * precomp["g1_ao"][b_ax]
+                bx = precomp["b0_x_ao"] + 1j * bv * precomp["g1_x_ao"][b_ax]
+                nocc = mol_hf.nelectron // 2
+                ncore = num_core_orbitals(mol_hf) if tx.frozen_core else 0
+                a_sr, w_klr = float(tx.a_sr), 1.0 - float(tx.a_sr)
+                xc_kw = _xc_kw_for_tx(tx)
+                c_cur = np.asarray(tx.result.mo_coeff, dtype=np.complex128).copy()
+                eps = np.asarray(tx.result.mo_energy, dtype=np.float64).copy()
+                diis_f, diis_e, e_prev = [], [], 0.0
+                for _ in range(80):
+                    co = c_cur[:, :nocc]
+                    dm = 2.0 * (co @ co.conj().T)
+                    dm_r = np.ascontiguousarray(np.real(dm), dtype=np.float64)
+                    dm_i = np.ascontiguousarray(np.imag(dm), dtype=np.float64)
+                    wr, vr = np.linalg.eigh(0.5 * (dm_r + dm_r.T))
+                    xr = vr[:, wr > 1e-14] * np.sqrt(wr[wr > 1e-14])[None, :]
+                    cj = np.einsum("puv,vu->p", bj, dm, optimize=True)
+                    vj = 0.5 * (np.einsum("p,puv->uv", cj, bj, optimize=True) + np.einsum("p,puv->uv", cj, bj, optimize=True).conj().T)
+                    vk = a_sr * np.einsum("pul,ls,psv->uv", bj, dm, bj, optimize=True) + w_klr * np.einsum("pul,ls,psv->uv", bx, dm, bx, optimize=True)
+                    vk = 0.5 * (vk + vk.conj().T)
+                    vxc0, exc0, _ = _vxc_v7_rks(tx.fit_j, xr, **xc_kw)
+                    vxc1 = _v7_vxc_giao(tx.fit_j, xr, **xc_kw)[b_ax]
+                    vsym = 0.5 * bv * (np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True) + np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True).T)
+                    f_mat = h_mat + vj - 0.5 * vk + (vxc0 + vsym) + 1j * bv * vxc1
+                    f_mat = 0.5 * (f_mat + f_mat.conj().T)
+                    e_scf = float(tx._enuc + np.real(np.sum(dm * h_mat.T)) + 0.5 * np.real(np.sum(dm * vj.T)) - 0.25 * np.real(np.sum(dm * vk.T)) + exc0 + bv * float(np.sum(dm_i * vxc1)))
+                    grad = f_mat @ dm @ s_mat - s_mat @ dm @ f_mat
+                    if abs(e_scf - e_prev) < 1e-14 and float(np.max(np.abs(grad))) < 1e-13:
+                        break
+                    e_prev = e_scf
+                    diis_f.append(f_mat); diis_e.append(grad.reshape(-1))
+                    if len(diis_f) > 8:
+                        diis_f.pop(0); diis_e.pop(0)
+                    f_use = f_mat
+                    if len(diis_f) >= 2:
+                        nd = len(diis_f)
+                        bd = np.empty((nd + 1, nd + 1), dtype=np.float64)
+                        bd[:nd, :nd] = [[float(np.real(np.vdot(diis_e[p], diis_e[q]))) for q in range(nd)] for p in range(nd)]
+                        bd[:nd, nd] = bd[nd, :nd] = -1.0; bd[nd, nd] = 0.0
+                        rh = np.zeros(nd + 1); rh[nd] = -1.0
+                        try:
+                            cw = np.linalg.solve(bd, rh)[:nd]
+                            f_use = sum(cw[p] * diis_f[p] for p in range(nd))
+                            f_use = 0.5 * (f_use + f_use.conj().T)
+                        except np.linalg.LinAlgError:
+                            pass
+                    eps, c_cur = eigh(f_use, s_mat)
+                co_act, cv = c_cur[:, ncore:nocc], c_cur[:, nocc:]
+                eo_act, ev = eps[ncore:nocc], eps[nocc:]
+                b2 = np.einsum("ui,puv,va->pia", co_act.conj(), bj, cv, optimize=True).reshape(v_lo.shape[0], -1)
+                d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+                dmin = max(1e-4, float(ev.min() - eo_act.max()))
+                dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+                om, wt = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
+                ec_mr = 0.0
+                for wv, wtv in zip(om, wt):
+                    gp = 1.0 / (d_ia + 1j * wv)
+                    pc = 2.0 * ((b2 * gp[None, :]) @ b2.conj().T)
+                    pi = np.real(pc + pc.conj())
+                    for sgn, vm in ((+1.0, v_hi), (-1.0, v_lo)):
+                        am = s_log * (pi @ vm)
+                        a2 = am @ am
+                        ew = -sum((wl * lam) * float(np.trace(np.linalg.solve(eye_p + lam * am, a2))) for lam, wl in zip(gl_lam, gl_wt))
+                        ec_mr += (wtv / (2.0 * np.pi)) * sgn * (0.5 / (s_log * s_log)) * ew
+                return ec_mr
+            finally:
+                tx.fit_j.set_v72_xc(0.0, 0.0, 0)
 
         ppm = ALPHA ** 2 * 1e6
         hb = 1.0e-4

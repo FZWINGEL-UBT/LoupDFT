@@ -78,12 +78,12 @@ inline void v7_gemm(Device& dev, char ta, char tb, int m, int n, int k, double a
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
-// 6-slice Ozaki-I (~1e-11-1e-12 accuracy, 21 vs 36 INT8 GEMMs -> 1.71x faster) for well-conditioned
+// 7-slice Ozaki-I (~1e-13 accuracy, 28 vs 36 INT8 GEMMs -> 1.29x faster) for well-conditioned
 // 1st-order magnetic response contractions while keeping ground-state energies at full 8-slice precision.
 inline int nmr_mag_oz(Device& dev, int oz) {
   if (oz != 0 || !ozaki_enabled(dev)) return oz;
   if (const char* env = std::getenv("LOUPDFT_NMR_MAG_OZ"); env && *env) return std::atoi(env);
-  return 6;
+  return 7;
 }
 
 // Split-complex real-GEMM dispatch: C = beta * C + alpha * op(A) * op(B) (where ai/bi may be nullptr when real).

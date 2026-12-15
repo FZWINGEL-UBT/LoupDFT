@@ -2738,7 +2738,11 @@ class TenXCV7:
                 exact_thr = max(self.conv_tol_grad, 2.0e-5)
                 eff_single_switch = (
                     min(self.single_switch, 2.5 * self.conv_tol_grad)
-                    if (self.single_switch is not None and self.single_switch <= 2.0e-4)
+                    if (
+                        self.single_switch is not None
+                        and self.single_switch <= 2.0e-4
+                        and self.conv_tol_grad >= 1.0e-6
+                    )
                     else self.single_switch
                 )
 
@@ -2803,6 +2807,7 @@ class TenXCV7:
                     var_cert_ok = False
                     if (
                         (exact_now or ref_build_now)
+                        and (not self.for_response)
                         and e_prev is None
                         and gmax < self.conv_tol_grad
                         and self.conv_tol >= 1.0e-9
@@ -2820,6 +2825,12 @@ class TenXCV7:
                         ((exact_now or ref_build_now or tight_delta_ok) and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad)
                         or var_cert_ok
                     ):
+                        if var_cert_ok:
+                            # Update orbitals & eigenvalues from the exact FP64 Fock matrix (zero extra Fock build)
+                            # so post-SCF correlation and response never inherit stale FP32 eigenpairs.
+                            t_e1 = time.perf_counter()
+                            eps, c = self._eigh(f)
+                            self._scf_profile["t_eigh"] += time.perf_counter() - t_e1
                         converged = True
                         break
 
@@ -2886,12 +2897,14 @@ class TenXCV7:
                             self.fit_x.set_k_single(False)
                             if self.fit_xf is not None:
                                 self.fit_xf.set_k_single(False)
-                            # Always build the first FP64 iteration as a reusable exact reference
-                            # so tiny final polish steps (max|dC| <= 5e-4) avoid a second 9s FP64 rebuild.
-                            self._vref_pending = True
-                            self._kref_j_pending = self.a_sr != 0.0
-                            self._kref_x_pending = (1.0 - self.a_sr) != 0.0
-                            self._kref_xf_pending = self._two_scale_active
+                            # Build the first FP64 iteration as a reusable exact reference at standard
+                            # tolerances so tiny final polish steps (max|dC| <= 5e-4) avoid a second 9s
+                            # FP64 rebuild. Ultra-tight tolerances (<1e-9 Ha / <1e-6 grad) stay pure FP64.
+                            use_inc_ref = (self.conv_tol >= 1.0e-9) and (self.conv_tol_grad >= 1.0e-6)
+                            self._vref_pending = use_inc_ref
+                            self._kref_j_pending = use_inc_ref and (self.a_sr != 0.0)
+                            self._kref_x_pending = use_inc_ref and ((1.0 - self.a_sr) != 0.0)
+                            self._kref_xf_pending = use_inc_ref and self._two_scale_active
                             if gmax > max(2.0e-4, exact_thr):
                                 keep_subspace = False
                         if to_exact:

@@ -2094,7 +2094,6 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
   const bool need_isdf = (opt.sex_mode > 0) || (opt.lr_mode == 1) || (opt.mr_mode == 1) || (opt.use_isdf_pi == 1);
   PeriodicIsdfV7 isdf_obj{};
   PeriodicBzSymmetryV7 bz_sym{};
-  std::unique_ptr<BlochUnfolderV7> unfolder;
   std::vector<double> eps_full, occ_full, dos_full;
 
   double gap_sex_1shot = gap_r2scan;
@@ -2118,8 +2117,9 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
   double e_c_rse = 0.0;
 
   {
-    // scf_scope owns TenXcV7LocalOperator, hpsi, and SEX/Pulay scratch — popped BEFORE dynamic periodic_dyson_v7!
+    // scf_scope owns TenXcV7LocalOperator, BlochUnfolderV7, hpsi, and SEX/Pulay scratch — popped BEFORE dynamic periodic_dyson_v7!
     ArenaScope scf_scope(ar);
+    std::unique_ptr<BlochUnfolderV7> unfolder;
     TenXcV7LocalOperator local(s);
 
     // Compute parent valence fields on fine grid (needed for IBZ verification, ISDF CVT, and SEX W_0)
