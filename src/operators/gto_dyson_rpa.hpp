@@ -23,6 +23,11 @@ enum DysonFxcMode : int {
   kDysonIsoPggUegCs1 = 3,   // Iso-PGG + gradient-damped f_xc^{LR-UEG} / (1 + s^2)^2
 };
 
+enum MrCorrMode : int {
+  kMrLegacy = 0,     // Legacy signed-sigma2 dispatch (>0: sigma^2-OS-MP2 diff, <0: R_OS(alpha*(V_hi - V_lo)), 0: none)
+  kMrRingDiff = 3,   // TenXC v8 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
+};
+
 struct DysonV7Result {
   double ec_drpa = 0.0;    // Long-range dRPA correlation energy at omega_lo (Eh)
   double ec_dyson = 0.0;   // Analytic-Nlam=0 Dyson LR-RPA + F_xc correlation energy at omega_lo (Eh)
@@ -63,7 +68,8 @@ void build_v7_dyson_kernel_rks(const GtoDf& df_j, const double* d_co_full, int n
 DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full, int ncore, const double* cv,
                          int nvirt, const double* eps_o_act, const double* eps_v, const double* points, int npoints,
                          double omega_lo, double omega_hi, double sigma2, const double* omegas, const double* weights,
-                         int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
+                         int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6,
+                         int mr_mode = kMrLegacy);
 
 // Unrestricted spin-polarized UKS fused TenXC v7 post-SCF correlation (either spin channel may have 0 occupieds,
 // e.g. 1-electron H / H2+ has noccb_full == 0 and gives exact 0.0 for both ec_dyson and ec_mr_os).
@@ -73,7 +79,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                              const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg,
-                             double pgg_rho_cut = 1e-6);
+                             double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
 
 // Strict O(N^3), O(N^2)-VRAM AO-LS-THC TenXC v7 post-SCF correlation (RKS & UKS) reusing thc_j built on fit_j:
 //   - Never allocates the O(N^3) B^J_{P, ia} tensor.
@@ -84,7 +90,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
                           const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
                           const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                           const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
-                          int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
+                          int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
 
 DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const double* co_a_full, int nocca_full,
                               int ncore_a, const double* cv_a, int nvirta, const double* eps_oa_act,
@@ -92,6 +98,6 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
                               const double* cv_b, int nvirtb, const double* eps_ob_act, const double* eps_vb,
                               const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                               const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
-                              int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
+                              int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
 
 }  // namespace ldft::gto

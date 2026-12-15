@@ -249,6 +249,13 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             pc2 += PC[x] * PC[x];
           }
           const double rho = p * q / (p + q);
+          if constexpr (kMode == 2) {
+            // Exact erfc(|omega| r)/r primitive screen (Henderson et al., JCP 128, 194105 (2008);
+            // Ahlrichs, PCCP 8, 3072 (2006)): multipoles cancel between 1/r and erf(|omega| r)/r, leaving
+            // O(exp(-theta_sr * rho * |P-C|^2)); at T > 50, exp(-50) < 2e-22 and avoids cancellation noise.
+            const double theta_sr = omega2 / (rho + omega2);
+            if (rho * theta_sr * pc2 > 50.0) continue;
+          }
           const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
           for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
             const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
@@ -379,6 +386,10 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
           pc2 += PC[x] * PC[x];
         }
         const double rho = p * q / (p + q);
+        if constexpr (kMode == 2) {
+          const double theta_sr = omega2 / (rho + omega2);
+          if (rho * theta_sr * pc2 > 50.0) continue;
+        }
         const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
         for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
           const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
@@ -509,6 +520,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_ip_kernel(const Shell*
             pc2 += PC[x] * PC[x];
           }
           const double rho = p * q / (p + q);
+          if constexpr (kMode == 2) {
+            const double theta_sr = omega2 / (rho + omega2);
+            if (rho * theta_sr * pc2 > 50.0) continue;
+          }
           const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
           for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
             const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
@@ -1272,6 +1287,10 @@ __global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* s
           pc2 += PC[x] * PC[x];
         }
         const double rho = p * q / (p + q);
+        if constexpr (kMode == 2) {
+          const double theta_sr = omega2 / (rho + omega2);
+          if (rho * theta_sr * pc2 > 50.0) continue;
+        }
         const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
         for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
           const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);

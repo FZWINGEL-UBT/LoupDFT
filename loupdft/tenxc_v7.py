@@ -36,6 +36,10 @@ from .gto import DensityFit, ThcFit, _opt_ptr, _ptr
 from .tenxc import imaginary_freq_quadrature, num_core_orbitals, prune_auxmol_lr
 
 _GIB = 1 << 30
+# Locked sigma^2 value matched by the v7-diff UEG complement in src/operators/xc_sr_v7.hpp (Shee et al., JPCL 12, 12084 (2021)).
+V7_DIFF_SIGMA2 = 4.0
+_V8_MR_MODE_LEGACY = 0
+_V8_MR_MODE_RING_DIFF = 3
 
 
 @contextlib.contextmanager
@@ -119,6 +123,31 @@ def _bind_v7_api(c_lib):
             [
                 vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
                 cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_set_v8_xc": ([vp, cd, cd, ci], ci),
+        "ldft_gto_v8_corr": (
+            [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
+            ci,
+        ),
+        "ldft_gto_v8_corr_uks": (
+            [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
+            ci,
+        ),
+        "ldft_gto_thc_v8_corr": (
+            [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
+            ci,
+        ),
+        "ldft_gto_thc_v8_corr_uks": (
+            [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
+            ci,
+        ),
+        "ldft_gto_v8_nmr_response": (
+            [
+                vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
                 dp, dp, dp, dp, dp, dp, dp, dp, dp,
             ],
             ci,
@@ -296,7 +325,7 @@ def _resolve_fxc_mode(mode) -> int:
     return _FXC_MODE_MAP[key]
 
 
-_MR_MODE_SET = ("diff", "ring", "none")
+_MR_MODE_SET = ("diff", "ring", "ring_diff", "none")
 
 
 def _resolve_mr_mode(mode: str) -> str:
@@ -304,6 +333,10 @@ def _resolve_mr_mode(mode: str) -> str:
     if key not in _MR_MODE_SET:
         raise ValueError(f"Invalid mr_mode={mode!r}; expected one of {_MR_MODE_SET}")
     return key
+
+
+def _mr_mode_to_c_int(mr_mode: str) -> int:
+    return _V8_MR_MODE_RING_DIFF if mr_mode == "ring_diff" else _V8_MR_MODE_LEGACY
 
 
 def _resolve_use_thc(use_thc) -> str:
@@ -350,6 +383,7 @@ def _v7_corr_rks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
+    mr_mode_int: int = _V8_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -361,6 +395,36 @@ def _v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_v8_corr", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_v8_corr is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            _ptr(co_f),
+            int(co_f.shape[1]),
+            int(ncore),
+            _ptr(cv_f),
+            int(cv_f.shape[1]),
+            _ptr(eo),
+            _ptr(ev),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_corr")
+        return _pack_corr_out(out_e, out_t)
     rc = c_lib.ldft_gto_v7_corr_ex(
         fit_j._h,
         _ptr(co_f),
@@ -409,6 +473,7 @@ def _v7_corr_uks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
+    mr_mode_int: int = _V8_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -424,6 +489,43 @@ def _v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_v8_corr_uks", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_v8_corr_uks is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            _opt_ptr(coa_f),
+            int(coa_f.shape[1]),
+            int(ncore_a),
+            _opt_ptr(cva_f),
+            int(cva_f.shape[1]),
+            _opt_ptr(eoa),
+            _opt_ptr(eva),
+            _opt_ptr(cob_f),
+            int(cob_f.shape[1]),
+            int(ncore_b),
+            _opt_ptr(cvb_f),
+            int(cvb_f.shape[1]),
+            _opt_ptr(eob),
+            _opt_ptr(evb),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_corr_uks")
+        return _pack_corr_out(out_e, out_t)
     rc = c_lib.ldft_gto_v7_corr_uks_ex(
         fit_j._h,
         _opt_ptr(coa_f),
@@ -475,11 +577,9 @@ def _thc_v7_corr_rks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
+    mr_mode_int: int = _V8_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
-    fn = getattr(c_lib, "ldft_gto_thc_v7_corr", None)
-    if fn is None:
-        raise NotImplementedError("ldft_gto_thc_v7_corr is not compiled in this libloupdft.so")
     co_f = np.asfortranarray(co_full, dtype=np.float64)
     cv_f = np.asfortranarray(cv, dtype=np.float64)
     eo = np.ascontiguousarray(eps_o_act, dtype=np.float64)
@@ -489,6 +589,40 @@ def _thc_v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_thc_v8_corr", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_thc_v8_corr is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            thc_j._require_handle(),
+            _ptr(co_f),
+            int(co_f.shape[1]),
+            int(ncore),
+            _ptr(cv_f),
+            int(cv_f.shape[1]),
+            _ptr(eo),
+            _ptr(ev),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_thc_v8_corr")
+        return _pack_corr_out(out_e, out_t)
+    fn = getattr(c_lib, "ldft_gto_thc_v7_corr", None)
+    if fn is None:
+        raise NotImplementedError("ldft_gto_thc_v7_corr is not compiled in this libloupdft.so")
     rc = fn(
         fit_j._h,
         thc_j._require_handle(),
@@ -539,11 +673,9 @@ def _thc_v7_corr_uks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
+    mr_mode_int: int = _V8_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
-    fn = getattr(c_lib, "ldft_gto_thc_v7_corr_uks", None)
-    if fn is None:
-        raise NotImplementedError("ldft_gto_thc_v7_corr_uks is not compiled in this libloupdft.so")
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
     cva_f = np.asfortranarray(cv_a, dtype=np.float64)
     eoa = np.ascontiguousarray(eps_oa_act, dtype=np.float64)
@@ -557,6 +689,47 @@ def _thc_v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_thc_v8_corr_uks", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_thc_v8_corr_uks is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            thc_j._require_handle(),
+            _opt_ptr(coa_f),
+            int(coa_f.shape[1]),
+            int(ncore_a),
+            _opt_ptr(cva_f),
+            int(cva_f.shape[1]),
+            _opt_ptr(eoa),
+            _opt_ptr(eva),
+            _opt_ptr(cob_f),
+            int(cob_f.shape[1]),
+            int(ncore_b),
+            _opt_ptr(cvb_f),
+            int(cvb_f.shape[1]),
+            _opt_ptr(eob),
+            _opt_ptr(evb),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_thc_v8_corr_uks")
+        return _pack_corr_out(out_e, out_t)
+    fn = getattr(c_lib, "ldft_gto_thc_v7_corr_uks", None)
+    if fn is None:
+        raise NotImplementedError("ldft_gto_thc_v7_corr_uks is not compiled in this libloupdft.so")
     rc = fn(
         fit_j._h,
         thc_j._require_handle(),
@@ -684,6 +857,9 @@ class TenXCV7:
         single_switch: float | None = 1e-4,
         use_thc: str | bool = "auto",
         unrestricted: bool | None = None,
+        delta_srx: float = 0.0,
+        omega_f: float = 0.0,
+        srx_fit_mode: str = "direct",
     ):
         self.mol = mol
         self.a_sr = float(a_sr)
@@ -698,6 +874,17 @@ class TenXCV7:
         self.alpha_mr_ring = float(alpha_mr_ring)
         if not np.isfinite(self.alpha_mr_ring) or self.alpha_mr_ring < 0.0:
             raise ValueError(f"alpha_mr_ring must be finite and >= 0.0, got {alpha_mr_ring!r}")
+        self.delta_srx = float(delta_srx)
+        self.omega_f = float(omega_f)
+        if not np.isfinite(self.delta_srx) or not np.isfinite(self.omega_f):
+            raise ValueError(f"delta_srx and omega_f must be finite, got {delta_srx!r}, {omega_f!r}")
+        if self.delta_srx != 0.0 and self.omega_f <= 0.0:
+            raise ValueError(f"Two-scale SR exchange (delta_srx={delta_srx!r}) requires omega_f > 0, got {omega_f!r}")
+        srx_mode = str(srx_fit_mode).strip().lower()
+        if srx_mode not in ("direct", "dense"):
+            raise ValueError(f"srx_fit_mode must be 'direct' or 'dense', got {srx_fit_mode!r}")
+        self.srx_fit_mode = srx_mode
+        self._validate_sigma2_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
         self.auxbasis = auxbasis
@@ -724,6 +911,7 @@ class TenXCV7:
         self.auxmol_x = None
         self.fit_j: DensityFit | None = None
         self.fit_x: DensityFit | None = None
+        self.fit_xf: DensityFit | None = None
         self._scf_grids = None
         self.grids = None
         self._coarse_grids = None
@@ -741,13 +929,16 @@ class TenXCV7:
         self._fit_j_response_ready: bool = False
         self._fit_x_arena_bytes: int = 0
         self._fit_x_response_ready: bool = False
+        self._fit_xf_response_ready: bool = False
 
         # Incremental SCF caches (reset on every SCF run)
         self._kref_j = None
         self._kref_x = None
+        self._kref_xf = None
         self._vref = None
         self._kref_j_pending = False
         self._kref_x_pending = False
+        self._kref_xf_pending = False
         self._vref_pending = False
         self._kref_uks = None
         self._vref_uks = None
@@ -812,26 +1003,66 @@ class TenXCV7:
         defaults.update(kwargs)
         return cls(mol, **defaults)
 
+    def _validate_sigma2_consistency(self) -> None:
+        """Lock sigma2 == 4.0 when v7-diff MR complement is active so SCF, post-SCF, grad, and NMR never diverge."""
+        if (
+            self.mr_mode == "diff"
+            and self.c_mr_os != 0.0
+            and self.omega_hi > self.omega_lo
+            and abs(self.sigma2 - V7_DIFF_SIGMA2) > 1e-12
+        ):
+            raise ValueError(
+                f"TenXCV7 mr_mode='diff' UEG complement in xc_sr_v7.hpp is matched exclusively to "
+                f"sigma2={V7_DIFF_SIGMA2} (Shee et al., JPCL 12, 12084 (2021)), got sigma2={self.sigma2!r}. "
+                f"Use sigma2={V7_DIFF_SIGMA2}, mr_mode='none', or mr_mode='ring'/'ring_diff'."
+            )
+
+    @property
+    def _two_scale_active(self) -> bool:
+        return self.delta_srx != 0.0 and self.omega_f > 0.0
+
     @property
     def _mr_ring_active(self) -> bool:
         return self.mr_mode == "ring" and self.alpha_mr_ring > 0.0 and self.omega_hi > self.omega_lo
 
     @property
+    def _mr_ring_diff_active(self) -> bool:
+        return self.mr_mode == "ring_diff" and self.c_mr_os != 0.0 and self.omega_hi > self.omega_lo
+
+    @property
+    def _v8_mr_mode_int(self) -> int:
+        return _V8_MR_MODE_RING_DIFF if self.mr_mode == "ring_diff" else _V8_MR_MODE_LEGACY
+
+    def _sync_v8_xc(self, fit: DensityFit | None = None) -> None:
+        """Apply opt-in TenXC v8 XC state (two-scale SR exchange + ring_diff complement) on `fit`."""
+        target = self.fit_j if fit is None else fit
+        if target is None:
+            return
+        dx = self.delta_srx if self._two_scale_active else 0.0
+        omf = self.omega_f if self._two_scale_active else 0.0
+        mr_i = self._v8_mr_mode_int if self._mr_ring_diff_active else _V8_MR_MODE_LEGACY
+        target.set_v8_xc(dx, omf, mr_i)
+
+    @property
     def _xc_omega_hi(self) -> float:
-        """Signed omega_c_hi passed to xc_sr_v7 kernels (>0 diff, <0 MR-OS-Ring, 0 none)."""
+        """Signed omega_c_hi passed to xc_sr_v7 kernels (>0 diff/ring_diff, <0 MR-OS-Ring, 0 none)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return -abs(self.omega_hi) if self._mr_ring_active else 0.0
+        if self.mr_mode == "ring_diff":
+            return abs(self.omega_hi) if self._mr_ring_diff_active else 0.0
         return abs(self.omega_hi)
 
     @property
     def _xc_c_mr_os(self) -> float:
-        """Coupling parameter passed as c_mr_os to xc_sr_v7 kernels (c_mr_os for diff, alpha for ring, 0 for none)."""
+        """Coupling parameter passed as c_mr_os to xc_sr_v7 kernels (c_mr_os for diff/ring_diff, alpha for ring)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return self.alpha_mr_ring if self._mr_ring_active else 0.0
+        if self.mr_mode == "ring_diff":
+            return self.c_mr_os if self._mr_ring_diff_active else 0.0
         return self.c_mr_os
 
     @property
@@ -841,25 +1072,32 @@ class TenXCV7:
             return 0.0
         if self.mr_mode == "ring":
             return abs(self.omega_hi) if self._mr_ring_active else 0.0
+        if self.mr_mode == "ring_diff":
+            return abs(self.omega_hi) if self._mr_ring_diff_active else 0.0
         return abs(self.omega_hi)
 
     @property
     def _corr_sigma2(self) -> float:
-        """Signed sigma2 passed to post-SCF RI/THC/NMR correlation kernels (>0 diff, -alpha for MR-OS-Ring)."""
+        """Signed sigma2 passed to post-SCF RI/THC/NMR correlation kernels (>0 diff, -alpha ring, 0 ring_diff/none)."""
         if self._mr_ring_active:
             return -abs(self.alpha_mr_ring)
+        if self.mr_mode == "ring_diff" or self.mr_mode == "none":
+            return 0.0
         return self.sigma2
 
     @property
     def _corr_mr_weight(self) -> float:
-        """Weight multiplying corr['ec_mr_os'] in e_tot (c_mr_os for diff, 1.0 for MR-OS-Ring, 0.0 for none)."""
+        """Weight multiplying corr['ec_mr_os'] in e_tot (c_mr_os for diff/ring_diff, 1.0 for ring, 0.0 for none)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return 1.0 if self._mr_ring_active else 0.0
+        if self.mr_mode == "ring_diff":
+            return self.c_mr_os if self._mr_ring_diff_active else 0.0
         return self.c_mr_os
 
     def close(self):
+        self._release_fit_xf(drain_pool=False)
         self._release_fit_x(drain_pool=False)
         if self.fit_j is not None:
             try:
@@ -870,6 +1108,86 @@ class TenXCV7:
         self._fit_j_arena_bytes = 0
         self._fit_j_response_ready = False
         self._on_grid = None
+
+    def _release_fit_xf(self, *, drain_pool: bool = True) -> None:
+        """Close two-scale short-range exchange handle `fit_xf` (omega=-omega_f)."""
+        if self.fit_xf is not None:
+            try:
+                self.fit_xf.close()
+            except Exception:
+                pass
+            self.fit_xf = None
+            self._fit_xf_response_ready = False
+            if drain_pool:
+                from ._lib import release_cached_devices
+
+                release_cached_devices()
+
+    def _build_fit_xf(self, *, for_response: bool = False) -> None:
+        """Build screened short-range erfc(omega_f r)/r exchange handle (direct mode: zero 3rd stored fit resident)."""
+        self._release_fit_xf(drain_pool=False)
+        if not self._two_scale_active:
+            return
+        use_direct = (self.srx_fit_mode == "direct")
+        n = int(self.mol.nao)
+        ncart = int(self.mol.nao_cart())
+        aux = int(self.auxmol_j.nao)
+        occ = max(1, max(self.mol.nelec) if self.unrestricted else self.mol.nelectron // 2)
+        nshell = int(self.mol.nbas)
+        npairs_ub = nshell * (nshell + 1) // 2
+        max_aux_l = max((int(self.auxmol_j.bas_angular(i)) for i in range(self.auxmol_j.nbas)), default=0)
+        max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
+        w_bytes = 8 * aux * aux
+        # Match gto_df.cu direct_exchange (0.4*room for arr -> 0.6*room left for cartesian_blocks 0.45*room)
+        # so high-L 3d-TM aux shells (g/h/i) always fit cmax >= max_aux_ncart.
+        per_c_scf = 8 * (ncart * ncart + n * n + n * occ) + 16 * npairs_ub
+        direct_blk = max(
+            64 << 20,
+            int(4.5 * max(max_aux_ncart, 15) * per_c_scf) + 2 * 8 * n * occ * aux + (64 << 20),
+        )
+        panel_scr = max(48 << 20, 4 * 8 * (ncart * ncart + n * occ) * max_aux_ncart + 16 * n * n + (48 << 20))
+        want_resp = bool(for_response) or (self.lr_compress == 0.0) or (n <= 400)
+        if want_resp:
+            # Match gto_df.cu giao_jk (bcp = n*occ*aux plus 0.45*room >= max_aux_ncart * per_c_giao).
+            sxc = ncart * (ncart + 1) // 2
+            sbc = n * occ
+            per_c_giao = 8 * (3 * sxc + 4 * n * n + 4 * sbc)
+            giao_blk = 2 * 8 * sbc * aux + int(2.8 * max(max_aux_ncart, 15) * per_c_giao) + 48 * n * n + (64 << 20)
+            panel_scr = max(panel_scr, giao_blk)
+        if use_direct:
+            arena_xf = w_bytes + max(direct_blk, panel_scr)
+        else:
+            col = 8 * (n * (n + 1) // 2)
+            arena_xf = col * aux + w_bytes + panel_scr + min(256 << 20, 8 * n * n * max(1, min(aux, 64)))
+        arena_gib_xf = max(0.0625, arena_xf / _GIB)
+
+        env_xf = {"LOUPDFT_GTO_DIRECT": "1" if use_direct else "0"}
+        if use_direct:
+            env_xf["LOUPDFT_GTO_UNPACK_MB"] = "32"
+        with _scoped_env(env_xf):
+            self.fit_xf = DensityFit(
+                self.mol,
+                self.auxmol_j,
+                arena_gib=arena_gib_xf,
+                fit_method="dense",
+                omega=-abs(self.omega_f),
+                grid_gib=0.0,
+                _require_stored=not use_direct,
+            )
+        self._fit_xf_response_ready = bool(want_resp)
+
+    def _ensure_fit_xf(self, *, for_response: bool = True) -> None:
+        """Lazily build two-scale `fit_xf` when needed (no-op when delta_srx == 0)."""
+        if not self._two_scale_active:
+            return
+        if self.fit_xf is not None and (not for_response or self._fit_xf_response_ready):
+            return
+        if self.auxmol_j is None:
+            from pyscf import df as pyscf_df
+
+            auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
+            self.auxmol_j = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
+        self._build_fit_xf(for_response=for_response)
 
     def _release_fit_x(self, *, drain_pool: bool = True) -> None:
         """Close fit_x (and optionally drain pooled transient devices) to reclaim GPU VRAM."""
@@ -1204,6 +1522,8 @@ class TenXCV7:
 
         self._build_fit_j()
         self._build_fit_x(for_response=False)
+        if self._two_scale_active:
+            self._build_fit_xf(for_response=False)
         self._on_grid = None
         self._use_grid(self._coarse_grids or self._scf_grids)
 
@@ -1275,8 +1595,11 @@ class TenXCV7:
 
     def _k_rks_of(self, fit: DensityFit, co: np.ndarray, which: str) -> np.ndarray:
         """Exact exchange K[co co^T] with optional polar-aligned incremental FP32 updates."""
-        pending_attr = "_kref_j_pending" if which == "j" else "_kref_x_pending"
-        ref_attr = "_kref_j" if which == "j" else "_kref_x"
+        if getattr(fit, "direct", False):
+            # Direct mode runs 1 symmetric integral pass in FP64 (half the cost of 2-pass incremental).
+            return self._get_k_factors_chunked(fit, co)
+        pending_attr = f"_kref_{which}_pending"
+        ref_attr = f"_kref_{which}"
         if getattr(self, pending_attr) and co.shape[1] == self.mol.nelectron // 2:
             setattr(self, pending_attr, False)
             fit.set_k_single(False)
@@ -1306,7 +1629,7 @@ class TenXCV7:
         """Spin-polarized exact exchange (K_a, K_b) with optional polar-aligned incremental FP32 updates."""
         nao = self.mol.nao
         na, nb = coa.shape[1], cob.shape[1]
-        if not self._kref_uks_pending and self._kref_uks is None:
+        if getattr(fit, "direct", False) or (not self._kref_uks_pending and self._kref_uks is None):
             ka = self._get_k_factors_chunked(fit, coa) if na > 0 else np.zeros((nao, nao), dtype=np.float64)
             kb = self._get_k_factors_chunked(fit, cob) if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
             return ka, kb
@@ -1352,6 +1675,8 @@ class TenXCV7:
             k_eff += self.a_sr * self._k_rks_of(self.fit_j, co, "j")
         if 1.0 - self.a_sr != 0.0:
             k_eff += (1.0 - self.a_sr) * self._k_rks_of(self.fit_x, co, "x")
+        if self._two_scale_active:
+            k_eff -= self.delta_srx * self._k_rks_of(self.fit_xf, co, "xf")
 
         x_rks = np.sqrt(2.0) * co
         vref_mode = 0
@@ -1364,6 +1689,7 @@ class TenXCV7:
             ca = x_rks @ (w_p @ vt_p)
             vref_mode = 3
             v_arg = (ca - cr, ca + cr)
+        self._sync_v8_xc()
         self.fit_j.set_xc_mode(vref_mode)
         try:
             vxc, e_xc, _ = _vxc_v7_rks(
@@ -1378,6 +1704,7 @@ class TenXCV7:
             )
         finally:
             self.fit_j.set_xc_mode(0)
+            self.fit_j.set_v8_xc(0.0, 0.0, 0)
         if vref_mode == 1:
             self._vref = (vxc.copy(), x_rks.copy())
             self._vref_pending = False
@@ -1413,6 +1740,10 @@ class TenXCV7:
             kax, kbx = self._k_uks_pair(self.fit_x, "x", coa, cob)
             ka_eff += (1.0 - self.a_sr) * kax
             kb_eff += (1.0 - self.a_sr) * kbx
+        if self._two_scale_active:
+            kaxf, kbxf = self._k_uks_pair(self.fit_xf, "xf", coa, cob)
+            ka_eff -= self.delta_srx * kaxf
+            kb_eff -= self.delta_srx * kbxf
         if self._kref_uks_pending:
             self._kref_uks_pending = False
 
@@ -1436,6 +1767,7 @@ class TenXCV7:
                 cbb = cob @ (wb @ vtb)
                 fb_arg = (cbb - crb, cbb + crb)
             vref_mode = 3
+        self._sync_v8_xc()
         self.fit_j.set_xc_mode(vref_mode)
         try:
             va_xc, vb_xc, e_xc, _ = _vxc_v7_uks(
@@ -1451,6 +1783,7 @@ class TenXCV7:
             )
         finally:
             self.fit_j.set_xc_mode(0)
+            self.fit_j.set_v8_xc(0.0, 0.0, 0)
         if vref_mode == 1:
             self._vref_uks = (va_xc.copy(), vb_xc.copy(), coa.copy(), cob.copy())
             self._vref_uks_pending = False
@@ -1486,13 +1819,15 @@ class TenXCV7:
             else:
                 raise ValueError(f"Expected RKS dm0 shape {(nao, nao)}, got {dm0_arr.shape}")
 
-        self._kref_j = self._kref_x = self._vref = None
-        self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
+        self._kref_j = self._kref_x = self._kref_xf = self._vref = None
+        self._kref_j_pending = self._kref_x_pending = self._kref_xf_pending = self._vref_pending = False
 
         single = self.single_switch is not None
         self._use_grid(self._coarse_grids or self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
+        if self.fit_xf is not None:
+            self.fit_xf.set_k_single(single)
         self.fit_j.set_xc_mode(0)
 
         converged = False
@@ -1528,6 +1863,8 @@ class TenXCV7:
                     and (not self._kref_j_pending)
                     and (self._kref_x is None)
                     and (not self._kref_x_pending)
+                    and (self._kref_xf is None)
+                    and (not self._kref_xf_pending)
                 )
                 f, e_scf, e_xc, dm = self._fock_rks(co)
                 fds = f @ (dm @ self._ovlp)
@@ -1552,7 +1889,7 @@ class TenXCV7:
                 to_exact = (
                     (not single)
                     and (self._on_grid is self._scf_grids)
-                    and (self._vref is not None or self._kref_j is not None or self._kref_x is not None)
+                    and (self._vref is not None or self._kref_j is not None or self._kref_x is not None or self._kref_xf is not None)
                     and (gmax < exact_thr)
                 )
 
@@ -1594,19 +1931,24 @@ class TenXCV7:
                         single = False
                         self.fit_j.set_k_single(False)
                         self.fit_x.set_k_single(False)
+                        if self.fit_xf is not None:
+                            self.fit_xf.set_k_single(False)
                         if gmax > max(2.0e-4, exact_thr):
                             self._vref_pending = True
                             self._kref_j_pending = self.a_sr != 0.0
                             self._kref_x_pending = (1.0 - self.a_sr) != 0.0
+                            self._kref_xf_pending = self._two_scale_active
                             keep_subspace = False
                         else:
-                            self._vref = self._kref_j = self._kref_x = None
-                            self._vref_pending = self._kref_j_pending = self._kref_x_pending = False
+                            self._vref = self._kref_j = self._kref_x = self._kref_xf = None
+                            self._vref_pending = self._kref_j_pending = self._kref_x_pending = self._kref_xf_pending = False
                     if to_exact:
-                        self._vref = self._kref_j = self._kref_x = None
-                        self._vref_pending = self._kref_j_pending = self._kref_x_pending = False
+                        self._vref = self._kref_j = self._kref_x = self._kref_xf = None
+                        self._vref_pending = self._kref_j_pending = self._kref_x_pending = self._kref_xf_pending = False
                         self.fit_j.set_k_single(False)
                         self.fit_x.set_k_single(False)
+                        if self.fit_xf is not None:
+                            self.fit_xf.set_k_single(False)
                     if keep_subspace:
                         diis_f = diis_f[-3:]
                         diis_e = diis_e[-3:]
@@ -1622,9 +1964,11 @@ class TenXCV7:
         finally:
             self.fit_j.set_k_single(False)
             self.fit_x.set_k_single(False)
+            if self.fit_xf is not None:
+                self.fit_xf.set_k_single(False)
             self.fit_j.set_xc_mode(0)
-            self._kref_j = self._kref_x = self._vref = None
-            self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
+            self._kref_j = self._kref_x = self._kref_xf = self._vref = None
+            self._kref_j_pending = self._kref_x_pending = self._kref_xf_pending = self._vref_pending = False
             self._use_grid(self._scf_grids)
 
         # Canonicalize occupied and virtual blocks of exact FP64 F[D_final] without changing D_final.
@@ -1677,6 +2021,8 @@ class TenXCV7:
         self._use_grid(self._coarse_grids or self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
+        if self.fit_xf is not None:
+            self.fit_xf.set_k_single(single)
         self.fit_j.set_xc_mode(0)
 
         converged = False
@@ -1784,6 +2130,8 @@ class TenXCV7:
                         single = False
                         self.fit_j.set_k_single(False)
                         self.fit_x.set_k_single(False)
+                        if self.fit_xf is not None:
+                            self.fit_xf.set_k_single(False)
                         if gmax > max(2.0e-4, exact_thr):
                             self._vref_uks_pending = True
                             self._kref_uks_pending = True
@@ -1796,6 +2144,8 @@ class TenXCV7:
                         self._vref_uks_pending = self._kref_uks_pending = False
                         self.fit_j.set_k_single(False)
                         self.fit_x.set_k_single(False)
+                        if self.fit_xf is not None:
+                            self.fit_xf.set_k_single(False)
                     if keep_subspace:
                         diis_f = diis_f[-3:]
                         diis_e = diis_e[-3:]
@@ -1811,6 +2161,8 @@ class TenXCV7:
         finally:
             self.fit_j.set_k_single(False)
             self.fit_x.set_k_single(False)
+            if self.fit_xf is not None:
+                self.fit_xf.set_k_single(False)
             self.fit_j.set_xc_mode(0)
             self._kref_uks = self._vref_uks = None
             self._kref_uks_pending = self._vref_uks_pending = False
@@ -1954,10 +2306,14 @@ class TenXCV7:
 
     def run_scf_only(self, dm0=None) -> float:
         """Run only Tier-1 TenXC v7 GKS-SCF (skipping post-SCF correlation) and return `e_scf`."""
+        self._validate_sigma2_consistency()
         if self.fit_j is None:
             self.build()
-        elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+        else:
+            if self.fit_x is None:
+                self._ensure_fit_x(for_response=False)
+            if self._two_scale_active and self.fit_xf is None:
+                self._ensure_fit_xf(for_response=False)
         t0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
@@ -1988,16 +2344,21 @@ class TenXCV7:
         return e_scf
 
     def kernel(self, dm0=None) -> TenXCV7Result:
+        self._validate_sigma2_consistency()
         if self.fit_j is None:
             self.build()
-        elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+        else:
+            if self.fit_x is None:
+                self._ensure_fit_x(for_response=False)
+            if self._two_scale_active and self.fit_xf is None:
+                self._ensure_fit_xf(for_response=False)
         self.used_thc = False
         t_scf0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
+            # Reclaim fit_x / fit_xf VRAM immediately after SCF; v7/v8 post-SCF correlation uses ONLY fit_j.
+            self._release_fit_xf(drain_pool=False)
             self._release_fit_x(drain_pool=True)
 
             nocc = self.mol.nelectron // 2
@@ -2034,6 +2395,7 @@ class TenXCV7:
                             ozaki_slices=self.ozaki_slices,
                             fxc_mode=self.fxc_mode,
                             pgg_rho_cut=self.pgg_rho_cut,
+                            mr_mode_int=self._v8_mr_mode_int,
                         )
                 else:
                     corr = _v7_corr_rks(
@@ -2052,6 +2414,7 @@ class TenXCV7:
                         ozaki_slices=self.ozaki_slices,
                         fxc_mode=self.fxc_mode,
                         pgg_rho_cut=self.pgg_rho_cut,
+                        mr_mode_int=self._v8_mr_mode_int,
                     )
             else:
                 corr = dict(
@@ -2070,7 +2433,8 @@ class TenXCV7:
         else:
             e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
+            # Reclaim fit_x / fit_xf VRAM immediately after SCF; v7/v8 post-SCF correlation uses ONLY fit_j.
+            self._release_fit_xf(drain_pool=False)
             self._release_fit_x(drain_pool=True)
 
             na, nb = self.mol.nelec
@@ -2122,6 +2486,7 @@ class TenXCV7:
                             ozaki_slices=self.ozaki_slices,
                             fxc_mode=self.fxc_mode,
                             pgg_rho_cut=self.pgg_rho_cut,
+                            mr_mode_int=self._v8_mr_mode_int,
                         )
                 else:
                     corr = _v7_corr_uks(
@@ -2145,6 +2510,7 @@ class TenXCV7:
                         ozaki_slices=self.ozaki_slices,
                         fxc_mode=self.fxc_mode,
                         pgg_rho_cut=self.pgg_rho_cut,
+                        mr_mode_int=self._v8_mr_mode_int,
                     )
             else:
                 corr = dict(

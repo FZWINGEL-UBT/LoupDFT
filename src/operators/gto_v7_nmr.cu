@@ -789,13 +789,14 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
                       int npoints, int naux, int noc, int nv, const double* d_eo, const double* d_ev,
                       const double* d_b0, const double* d_b1, const double* d_f1_oo_row, const double* d_f1_vv_row,
                       const double* omegas, const double* weights, int nomega, const V7NmrOpts& opts, bool do_dyson,
-                      bool do_mr_ring, const double* d_v_lo, const double* d_v_hi, double* d_p0_oo, double* d_p0_vv,
-                      double* d_gam0, double* d_p1_oo, double* d_p1_vv, double* d_gam1, double* d_m_v_lo,
-                      double* d_m_v_hi, double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss) {
+                      bool do_mr_ring, bool do_mr_ring_diff, const double* d_v_lo, const double* d_v_hi,
+                      double* d_p0_oo, double* d_p0_vv, double* d_gam0, double* d_p1_oo, double* d_p1_vv,
+                      double* d_gam1, double* d_m_v_lo, double* d_m_v_hi, double& ec_dyson, double& ec_mr_ring_tot,
+                      double& ec_mr_ring_ss) {
   ec_dyson = 0.0;
   ec_mr_ring_tot = 0.0;
   ec_mr_ring_ss = 0.0;
-  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring)) return;
+  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff)) return;
 
   const i64 naux64 = naux, noc64 = noc, nv64 = nv;
   const i64 nn = naux64 * naux64;
@@ -808,6 +809,7 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
   const int ralda_mode = opts.ralda_mode;
   const int oz = opts.ozaki_slices;
   const double alpha_mr = do_mr_ring ? (-opts.sigma2) : 0.0;
+  const double c_rd = do_mr_ring_diff ? opts.c_mr_os : 0.0;
   constexpr double kSpinFactor = 2.0;
 
   ArenaScope sc_a(dev.arena());
@@ -881,17 +883,14 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       }
     }
   }
-  if (!run_dyson && !do_mr_ring) return;
+  if (!run_dyson && !do_mr_ring && !do_mr_ring_diff) return;
 
-  // Precompute V_mr^{1/2} = (V_hi - V_lo)^{1/2} once for zero-sigma^2 MR-OS-Ring (strictly PSD for omega_hi > omega_lo)
-  double* d_vmr_half = nullptr;
-  if (do_mr_ring) {
-    d_vmr_half = ar.alloc<double>(nn);
-    ArenaScope sc_mr(ar);
+  auto build_psd_sqrt = [&](const double* d_src, double* d_dst) {
+    ArenaScope sc_sq(ar);
     double* d_uv = ar.alloc<double>(nn);
     double* d_wv = ar.alloc<double>(naux);
     double* d_tmpv = ar.alloc<double>(nn);
-    parallel_for(dev, nn, [=] __device__(i64 idx) { d_uv[idx] = d_v_hi[idx] - d_v_lo[idx]; });
+    dev.copy(d_uv, d_src, static_cast<std::size_t>(nn) * sizeof(double));
     std::vector<double> h_wv;
     sym_eigh(dev, naux, d_uv, d_wv, h_wv);
     parallel_for(dev, nn, [=] __device__(i64 idx) {
@@ -899,8 +898,29 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       const double wv = d_wv[col];
       d_tmpv[idx] = d_uv[idx] * ((wv > 0.0) ? sqrt(wv) : 0.0);
     });
-    v7_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpv, naux, d_uv, naux, 0.0, d_vmr_half, naux, oz);
-    symmetrize_cm(dev, naux, d_vmr_half);
+    v7_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpv, naux, d_uv, naux, 0.0, d_dst, naux, oz);
+    symmetrize_cm(dev, naux, d_dst);
+  };
+
+  // Precompute V_mr^{1/2} = (V_hi - V_lo)^{1/2} (ring) or V_hi^{1/2}, V_lo^{1/2} (v8 ring_diff).
+  double* d_vmr_half = nullptr;
+  double* d_vhi_half = nullptr;
+  double* d_vlo_half_rd = nullptr;
+  if (do_mr_ring) {
+    d_vmr_half = ar.alloc<double>(nn);
+    ArenaScope sc_mr(ar);
+    double* d_diff = ar.alloc<double>(nn);
+    parallel_for(dev, nn, [=] __device__(i64 idx) { d_diff[idx] = d_v_hi[idx] - d_v_lo[idx]; });
+    build_psd_sqrt(d_diff, d_vmr_half);
+  } else if (do_mr_ring_diff) {
+    d_vhi_half = ar.alloc<double>(nn);
+    build_psd_sqrt(d_v_hi, d_vhi_half);
+    if (d_v_half != nullptr) {
+      d_vlo_half_rd = d_v_half;
+    } else {
+      d_vlo_half_rd = ar.alloc<double>(nn);
+      build_psd_sqrt(d_v_lo, d_vlo_half_rd);
+    }
   }
 
   // Shared per-frequency workspace
@@ -932,7 +952,7 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
   double* d_acc = ar.alloc<double>(1);
 
   // Mode-specific 2-index workspace
-  double* d_wtilde = ((run_dyson && is_drpa) || do_mr_ring) ? ar.alloc<double>(nn) : nullptr;
+  double* d_wtilde = ((run_dyson && is_drpa) || do_mr_ring || do_mr_ring_diff) ? ar.alloc<double>(nn) : nullptr;
   const bool use_ralda0 = run_dyson && !is_drpa && (ralda_mode == 0);
   const bool use_ralda1 = run_dyson && !is_drpa && (ralda_mode == 1);
   const i64 r64 = use_ralda0 ? static_cast<i64>(r_k) : 1;
@@ -1427,11 +1447,12 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       }
     }
 
-    // 3b) Fused zero-sigma^2 MR-OS-Ring = dRPA(alpha * V_mr, Pi_tot) - 2 * dRPA(0.5 * alpha * V_mr, Pi_tot),
-    //     where V_mr = V_hi - V_lo (strictly PSD), reusing Pi0, Pi1, and ONE sym_eigh(Y_mr) per frequency!
-    if (do_mr_ring) {
-      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vmr_half, naux, d_pi0, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vmr_half, naux, 0.0, d_tmpp2, naux, oz);
+    // 3b) Fused MR-OS-Ring (do_mr_ring) or v8 Design B ring_diff = c*[R_OS(V_hi) - R_OS(V_lo)] (do_mr_ring_diff),
+    //     reusing Pi0 and Pi1 in the same frequency loop!
+    auto accum_os_ring_term = [&](const double* d_vh, double alpha_s, double w_ring, double* d_mv_pos, double* d_mv_neg,
+                                  double& e_tot_acc, double& e_ss_acc) {
+      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_pi0, naux, 0.0, d_tmpp, naux, oz);
+      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 0.0, d_tmpp2, naux, oz);
       double* d_mu = d_tmpp3;  // reuse first naux entries of d_tmpp3 (d_tmpp2 holds eigenvectors U)
       sym_eigh(dev, naux, d_tmpp2, d_mu, h_eig);
 
@@ -1445,54 +1466,55 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       double ew_tot = 0.0, ew_ss = 0.0;
       for (double mu : h_eig) {
         if (mu > 0.0) {
-          const double x1 = alpha_mr * mu;
+          const double x1 = alpha_s * mu;
           ew_tot += f_rpa_eig(x1);
           ew_ss += 2.0 * f_rpa_eig(0.5 * x1);
         }
       }
-      ec_mr_ring_tot += scale * ew_tot;
-      ec_mr_ring_ss += scale * ew_ss;
+      e_tot_acc += scale * ew_tot;
+      e_ss_acc += scale * ew_ss;
 
-      // Ground-state Wc0 += V_mr^{1/2} U diag(-0.5 * alpha^2 * mu / ((1 + alpha*mu)(1 + 0.5*alpha*mu))) U^T V_mr^{1/2}
-      const double neg_half_a2 = -0.5 * alpha_mr * alpha_mr;
+      if (w_ring == 0.0) return;
+
+      // Ground-state Wc0 += w_ring * V^{1/2} U diag(-0.5*a^2*mu / ((1+a*mu)(1+0.5*a*mu))) U^T V^{1/2}
+      const double neg_half_a2 = -0.5 * alpha_s * alpha_s;
       parallel_for(dev, nn, [=] __device__(i64 idx) {
         const i64 col = idx / naux64;
         const double mu = fmax(d_mu[col], 0.0);
-        const double x1 = alpha_mr * mu;
-        const double coef = (neg_half_a2 * mu) / ((1.0 + x1) * (1.0 + 0.5 * x1));
+        const double x1 = alpha_s * mu;
+        const double coef = (w_ring * neg_half_a2 * mu) / ((1.0 + x1) * (1.0 + 0.5 * x1));
         d_tmpp[idx] = d_tmpp2[idx] * coef;
       });
       v7_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
-      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vmr_half, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vmr_half, naux, 1.0, d_wc0, naux, oz);
+      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
+      v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 1.0, d_wc0, naux, oz);
       symmetrize_cm(dev, naux, d_wc0);
 
-      // Exact cancellation-free dE_mr_ring / dV_mr = scale * Pi0 S_mr Pi0 (+m_v_hi, -m_v_lo),
-      // where S_mr = V_mr^{1/2} U diag(-0.5 * alpha^2 / ((1 + alpha*mu)(1 + 0.5*alpha*mu))) U^T V_mr^{1/2}.
-      if (d_m_v_hi || d_m_v_lo) {
+      // Exact cancellation-free d(w_ring * R_OS(alpha*V))/dV = w_ring * scale * Pi0 S Pi0
+      if (d_mv_pos || d_mv_neg) {
         parallel_for(dev, nn, [=] __device__(i64 idx) {
           const i64 col = idx / naux64;
           const double mu = fmax(d_mu[col], 0.0);
-          const double x1 = alpha_mr * mu;
-          const double coef = neg_half_a2 / ((1.0 + x1) * (1.0 + 0.5 * x1));
+          const double x1 = alpha_s * mu;
+          const double coef = (w_ring * neg_half_a2) / ((1.0 + x1) * (1.0 + 0.5 * x1));
           d_tmpp[idx] = d_tmpp2[idx] * coef;
         });
         v7_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
-        v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vmr_half, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
-        v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vmr_half, naux, 0.0, d_wtilde, naux, oz);
+        v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 0.0, d_wtilde, naux, oz);
         v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_wtilde, naux, 0.0, d_tmpp, naux, oz);
-        if (d_m_v_hi) {
-          v7_gemm(dev, 'N', 'N', naux, naux, naux, +scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_hi, naux, oz);
+        if (d_mv_pos) {
+          v7_gemm(dev, 'N', 'N', naux, naux, naux, +scale, d_tmpp, naux, d_pi0, naux, 1.0, d_mv_pos, naux, oz);
         }
-        if (d_m_v_lo) {
-          v7_gemm(dev, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_lo, naux, oz);
+        if (d_mv_neg) {
+          v7_gemm(dev, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_mv_neg, naux, oz);
         }
       }
 
-      // Magnetic Wc1 += -W_tilde(alpha) Pi1 W_tilde(alpha) + 2 * W_tilde(0.5*alpha) Pi1 W_tilde(0.5*alpha)
+      // Magnetic Wc1 += w_ring * (-W_tilde(a) Pi1 W_tilde(a) + 2 * W_tilde(0.5*a) Pi1 W_tilde(0.5*a))
       if (need_mag) {
-        const double s_list[2] = {alpha_mr, 0.5 * alpha_mr};
-        const double w_sign[2] = {-1.0, +2.0};
+        const double s_list[2] = {alpha_s, 0.5 * alpha_s};
+        const double w_sign[2] = {-w_ring, +2.0 * w_ring};
         for (int pass = 0; pass < 2; ++pass) {
           const double s_cur = s_list[pass];
           const double w_cur = w_sign[pass];
@@ -1502,8 +1524,8 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
             d_tmpp[idx] = d_tmpp2[idx] * (s_cur / (1.0 + s_cur * mu));
           });
           v7_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
-          v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vmr_half, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
-          v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vmr_half, naux, 0.0, d_wtilde, naux, oz);
+          v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
+          v7_gemm(dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 0.0, d_wtilde, naux, oz);
           symmetrize_cm(dev, naux, d_wtilde);
           for (int x = 0; x < 3; ++x) {
             const double* pi1x = d_pi1 + x * nn;
@@ -1514,6 +1536,16 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
           }
         }
       }
+    };
+
+    if (do_mr_ring) {
+      accum_os_ring_term(d_vmr_half, alpha_mr, 1.0, d_m_v_hi, d_m_v_lo, ec_mr_ring_tot, ec_mr_ring_ss);
+    } else if (do_mr_ring_diff) {
+      double e_tot_hi = 0.0, e_ss_hi = 0.0, e_tot_lo = 0.0, e_ss_lo = 0.0;
+      accum_os_ring_term(d_vhi_half, 1.0, +c_rd, d_m_v_hi, nullptr, e_tot_hi, e_ss_hi);
+      accum_os_ring_term(d_vlo_half_rd, 1.0, -c_rd, d_m_v_lo, nullptr, e_tot_lo, e_ss_lo);
+      ec_mr_ring_tot += (e_tot_hi - e_ss_hi);  // stores R_OS(V_hi)
+      ec_mr_ring_ss += (e_tot_lo - e_ss_lo);   // stores R_OS(V_lo)
     }
 
     // 4) Exact Casida/ACFD (complex_rpa_mode=1) contractions of (Wc0, Wc1) into (p0, gam0, p1, gam1)
@@ -2150,9 +2182,13 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   if (noc <= 0 || nv <= 0 || naux <= 0) return;
 
   const bool do_dyson = opts.include_dyson && (nomega > 0) && (opts.omega_lo > 0.0);
-  const bool do_mros_laplace = opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
-  const bool do_mros_ring = opts.include_mros && (nomega > 0) && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
-  if (!do_dyson && !do_mros_laplace && !do_mros_ring) return;
+  const bool do_mros_ring_diff =
+      opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrRingDiff) && (opts.omega_hi > opts.omega_lo);
+  const bool do_mros_laplace =
+      !do_mros_ring_diff && opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
+  const bool do_mros_ring =
+      !do_mros_ring_diff && opts.include_mros && (nomega > 0) && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
+  if (!do_dyson && !do_mros_laplace && !do_mros_ring && !do_mros_ring_diff) return;
 
   if (opts.need_mag) {
     LDFT_REQUIRE(b1_ia != nullptr && f1_oo_act != nullptr && f1_vv != nullptr,
@@ -2233,7 +2269,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   double* d_v_lo = ar.alloc<double>(nn);
   build_v7_v_aux(dev, df_j, opts.omega_lo, d_v_lo);
   double* d_v_hi = nullptr;
-  if (do_mros_laplace || do_mros_ring) {
+  if (do_mros_laplace || do_mros_ring || do_mros_ring_diff) {
     d_v_hi = ar.alloc<double>(nn);
     build_v7_v_aux(dev, df_j, opts.omega_hi, d_v_hi);
   }
@@ -2250,11 +2286,11 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
 
   double ec_dyson = 0.0, ec_os_hi = 0.0, ec_os_lo = 0.0, ec_mr_ring_tot = 0.0, ec_mr_ring_ss = 0.0;
 
-  if (do_dyson || do_mros_ring) {
+  if (do_dyson || do_mros_ring || do_mros_ring_diff) {
     v7_nmr_detail::run_part_a_dyson(dev, df_j, d_co_full, nocc_full, points, npoints, naux, noc, nv, d_eo, d_ev, d_b0,
                                     d_b1, d_f1_oo_row, d_f1_vv_row, omegas, weights, nomega, opts, do_dyson,
-                                    do_mros_ring, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv, d_gam0, d_p1_oo, d_p1_vv, d_gam1,
-                                    d_m_v_lo, d_m_v_hi, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss);
+                                    do_mros_ring, do_mros_ring_diff, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv, d_gam0, d_p1_oo,
+                                    d_p1_vv, d_gam1, d_m_v_lo, d_m_v_hi, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss);
   }
 
   if (do_mros_laplace) {
@@ -2280,7 +2316,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   if (m_v_hi) dev.download(m_v_hi, d_m_v_hi, static_cast<std::size_t>(nn) * sizeof(double));
   if (out_e) {
     out_e[0] = ec_dyson;
-    if (do_mros_ring) {
+    if (do_mros_ring || do_mros_ring_diff) {
       out_e[1] = ec_mr_ring_tot - ec_mr_ring_ss;
       out_e[2] = ec_mr_ring_tot;
       out_e[3] = ec_mr_ring_ss;

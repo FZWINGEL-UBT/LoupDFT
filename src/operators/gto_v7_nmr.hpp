@@ -35,6 +35,7 @@ struct V7NmrOpts {
   bool include_mros = true;
   bool need_mag = true;
   int ozaki_slices = 0;
+  int mr_mode = kMrLegacy;  // kMrLegacy (0): legacy sigma2 convention; kMrRingDiff (3): v8 c*[R_OS(V_hi) - R_OS(V_lo)]
 };
 
 // Exact closed-shell RKS GPU TenXC v7 post-SCF response using ONLY the existing Coulomb-metric fit_j (omega == 0):

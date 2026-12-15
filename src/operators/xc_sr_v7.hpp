@@ -9,7 +9,9 @@
 // References:
 // - Perdew & Wang, Phys. Rev. B 45, 13244 (1992) (PW92 QMC UEG correlation).
 // - Gill, Adamson & Pople, Mol. Phys. 88, 1005 (1996) (short-range UEG exchange attenuation).
+// - Toulouse, Colonna & Savin, Phys. Rev. A 70, 062505 (2004) (long-range/short-range UEG separation).
 // - Paziani, Moroni, Gori-Giorgi & Bachelet, Phys. Rev. B 73, 155111 (2006) (LR-UEG QMC correlation).
+// - Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008) (two-scale SR/MR/LR exchange).
 // - Olsen & Thygesen, Phys. Rev. B 86, 081103(R) (2012) (rALDA kernel floor).
 // - Shee, Loipersberger, Rettig, Lee & Head-Gordon, JPCL 12, 12084 (2021) (sigma^2-MP2).
 // - Petersilka, Gossmann & Gross, Phys. Rev. Lett. 76, 1212 (1996) (PGG exchange kernel).
@@ -21,6 +23,17 @@
 #include "operators/xc_sr.hpp"
 
 namespace ldft::gto {
+
+// Locked sigma^2 value matched by the v7-diff short-range UEG complement (Shee et al., JPCL 12, 12084 (2021)).
+// Python TenXCV7 validates sigma2 == kV7DiffSigma2 whenever mr_mode=="diff" has active mid-range coupling.
+constexpr double kV7DiffSigma2 = 4.0;
+
+// Mid-range correlation dispatch modes for TenXC v7/v8 XC complement and post-SCF kernels.
+// 0 preserves the legacy v7 signed omega_hi / sigma2 conventions; 3 selects v8 ring_diff.
+enum V8MrMode : int {
+  kV8MrLegacy = 0,
+  kV8MrRingDiff = 3,
+};
 
 // 2nd-order forward-mode jet {v, d1, d2} for exact analytical d^2/dn^2 of LR-UEG energy density.
 struct Jet2 {
@@ -577,12 +590,178 @@ LDFT_HD inline void ueg_mr_os_ring(double rs, double z, double alpha, double ome
 }
 
 // Unpolarized TenXC v7/v7.1 short-range meta-GGA r2SCAN correlation with exact analytical (d_rho, d_sigma, d_tau):
-// Zero-ABI-change sign convention on omega_hi:
-//   - omega_hi > 0.0: v7-diff (eta = 1 - g_LR - c_mr_os * ec_mr_os_mp2_diff(omega_lo, omega_hi, sigma2=4) / ec_PW92)
-//   - omega_hi < 0.0: MR-OS-Ring (oh = -omega_hi, alpha = c_mr_os; eta = 1 - g_LR - ec_mr_os_ring(alpha, ol, oh) / ec_PW92)
-//   - omega_hi == 0.0: pure LR-only (eta = 1 - g_LR).
+// Exact 3D UEG opposite-spin ring correlation energy per electron for a single range-separated interaction
+// V(omega) = erf(omega * r) / r:
+//   e_c^{OS-Ring}(rs, zeta; omega) = e_c^{dRPA}(V(omega), Pi_a + Pi_b) - e_c^{dRPA}(V(omega), Pi_a)
+//                                  - e_c^{dRPA}(V(omega), Pi_b),
+// fitted over rs in [0.1, 30], zeta in [0, 0.96], omega in [0.20, 6.00] + omega -> inf (exact spin-scaling
+// Lindhard integration, 54 parameters, diff RMSE = 0.046 mHa/el, unseen RMSE = 0.072 mHa/el, 0 monotonicity
+// violations, exact 0 with finite smooth derivative at |zeta| = 1 via PW92 f(zeta)).
+// References: Perdew & Wang, Phys. Rev. B 45, 13244 (1992); Toulouse, Colonna & Savin, Phys. Rev. A 70, 062505 (2004).
+LDFT_HD inline void ueg_os_ring_single(double rs, double z, double omega, double& ec, double& dec_drs, double& dec_dz) {
+  ec = dec_drs = dec_dz = 0.0;
+  if (omega <= 0.0) return;
+
+  constexpr double kAlpha = 0.52106176119784808;   // (4 / (9 pi))^(1/3)
+  constexpr double kFden = 0.5198420997897463295;  // 2^(4/3) - 2
+  constexpr double kSlope = 2.313196673365698;
+  constexpr double kQ0[3] = {0.024044480920709002, -0.054437493418597965, 0.030199327409764092};
+  constexpr double kQ1[3] = {-0.03501892494223066, 0.08402260763564215, 0.04280805821821409};
+  constexpr double kQ2[2] = {0.909871979486957, -1.089126127396502};
+  constexpr double kC0[5][4] = {
+      {6.723548030731104, -28.822425953310233, 80.79895495108804, -89.3064360241615},
+      {-14.287370811931039, 101.07198569830943, -409.71650232158885, 526.1384742064118},
+      {12.581633502721271, -133.41081557919114, 769.2773727666009, -1150.9907189898308},
+      {-3.9966954414397295, 46.13547216475011, -576.6563302049627, 1070.2997273592423},
+      {-1.8767317307037932, 19.77523961492472, 123.16349618000963, -352.0480911370131},
+  };
+  constexpr double kC1[4][4] = {
+      {-0.4783028114789836, 0.2467939628510329, 17.339904728469044, -21.33608292238578},
+      {7.100459737596408, -32.65791229773882, -4.0366524437183555, 71.29536083769422},
+      {-17.335784436825257, 104.93678227311382, -123.26122754673115, -39.02577398433999},
+      {14.047346646617749, -91.67560859742493, 143.20705171843414, -29.088989566769882},
+  };
+  constexpr double kC2[3][3] = {
+      {0.2706701026776022, 1.404145022662352, -9.511003976446553},
+      {-1.8954658795503199, 9.479962374536042, 0.5505747174248851},
+      {2.2862753659634976, -11.758656968902967, 11.349700357253589},
+  };
+
+  const double rs_c = (rs > 1e-12) ? rs : 1e-12;
+  const double drs_c = (rs > 1e-12) ? 1.0 : 0.0;
+  const double zc = fmin(fmax(z, -1.0 + 1e-15), 1.0 - 1e-15);
+  const double dz_c = (fabs(z) < 1.0 - 1e-15) ? 1.0 : 0.0;
+  const double opz = 1.0 + zc;
+  const double omz = 1.0 - zc;
+  const double opz13 = cbrt(opz);
+  const double omz13 = cbrt(omz);
+  const double fz = (opz * opz13 + omz * omz13 - 2.0) / kFden;
+  const double dfz_dz = ((4.0 / 3.0) * (opz13 - omz13) / kFden) * dz_c;
+  const double fz2 = fz * fz;
+  const double omf = fmax(0.0, 1.0 - fz);
+
+  // Unpolarized full-range opposite-spin dRPA anchor: e_c^RPA(rs, 0) - 0.5 * e_c^RPA(0.5*rs, 0).
+  double e_full = 0.0, de_full = 0.0, e_half = 0.0, de_half = 0.0;
+  pw92_g(rs_c, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, e_full, de_full);
+  pw92_g(0.5 * rs_c, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, e_half, de_half);
+  const double ec0 = e_full - 0.5 * e_half;
+  const double dec0_drs = (de_full - 0.25 * de_half) * drs_c;
+
+  const double sq = sqrt(rs_c);
+  const double inv1s = 1.0 / (1.0 + sq);
+  const double u = sq * inv1s;
+  const double du_drs = (0.5 / sq) * inv1s * inv1s * drs_c;
+
+  const double y = kAlpha * rs_c * omega;
+  const double dy_drs = kAlpha * omega * drs_c;
+  const double inv1y = 1.0 / (1.0 + y);
+  const double v = y * inv1y;
+  const double dv_drs = dy_drs * inv1y * inv1y;
+
+  const double up[5] = {1.0, u, u * u, u * u * u, u * u * u * u};
+  const double vp[4] = {1.0, v, v * v, v * v * v};
+
+  const double q0v = kQ0[0] + kQ0[1] * u + kQ0[2] * up[2];
+  const double q1v = kQ1[0] + kQ1[1] * u + kQ1[2] * up[2];
+  const double q2v = kQ2[0] + kQ2[1] * u;
+  const double dq0_du = kQ0[1] + 2.0 * kQ0[2] * u;
+  const double dq1_du = kQ1[1] + 2.0 * kQ1[2] * u;
+  const double dq2_du = kQ2[1];
+  const double q_raw = q0v + fz * q1v + fz2 * q2v;
+  const double qc = fmin(fmax(q_raw, -20.0), 20.0);
+  const double in_q = (q_raw > -20.0 && q_raw < 20.0) ? 1.0 : 0.0;
+  const double exp_q = exp(qc);
+  const double dq_drs = in_q * (dq0_du + fz * dq1_du + fz2 * dq2_du) * du_drs;
+  const double dq_dz = in_q * (q1v + 2.0 * fz * q2v) * dfz_dz;
+
+  const double amp_base = ec0 * exp_q;
+  const double amp = omf * amp_base;
+  const double damp_drs = omf * (dec0_drs * exp_q + amp_base * dq_drs);
+  const double damp_dz = -dfz_dz * amp_base + amp * dq_dz;
+
+  double p0 = 0.0, dp0_du = 0.0, dp0_dv = 0.0;
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const double c = kC0[i][j];
+      p0 += c * up[i] * vp[j];
+      if (i > 0) dp0_du += c * static_cast<double>(i) * up[i - 1] * vp[j];
+      if (j > 0) dp0_dv += c * static_cast<double>(j) * up[i] * vp[j - 1];
+    }
+  }
+  double p1 = 0.0, dp1_du = 0.0, dp1_dv = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const double c = kC1[i][j];
+      p1 += c * up[i] * vp[j];
+      if (i > 0) dp1_du += c * static_cast<double>(i) * up[i - 1] * vp[j];
+      if (j > 0) dp1_dv += c * static_cast<double>(j) * up[i] * vp[j - 1];
+    }
+  }
+  double p2 = 0.0, dp2_du = 0.0, dp2_dv = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      const double c = kC2[i][j];
+      p2 += c * up[i] * vp[j];
+      if (i > 0) dp2_du += c * static_cast<double>(i) * up[i - 1] * vp[j];
+      if (j > 0) dp2_dv += c * static_cast<double>(j) * up[i] * vp[j - 1];
+    }
+  }
+
+  const double y_safe = (y > 1e-30) ? y : 1e-30;
+  const double d_lny_drs = (y > 1e-30) ? (dy_drs / y) : 0.0;
+  const double L = kSlope * log(y_safe) + p0 + fz * p1 + fz2 * p2;
+  const double dL_drs =
+      kSlope * d_lny_drs + (dp0_du + fz * dp1_du + fz2 * dp2_du) * du_drs + (dp0_dv + fz * dp1_dv + fz2 * dp2_dv) * dv_drs;
+  const double dL_dz = (p1 + 2.0 * fz * p2) * dfz_dz;
+
+  double g = 0.0, dg_dL = 0.0;
+  if (L >= 60.0) {
+    g = 1.0;
+  } else if (L > -60.0) {
+    if (L >= 0.0) {
+      g = 1.0 / (1.0 + exp(-L));
+    } else {
+      const double eL = exp(L);
+      g = eL / (1.0 + eL);
+    }
+    dg_dL = g * (1.0 - g);
+  }
+  const double dg_drs = dg_dL * dL_drs;
+  const double dg_dz = dg_dL * dL_dz;
+
+  ec = amp * g;
+  dec_drs = damp_drs * g + amp * dg_drs;
+  dec_dz = damp_dz * g + amp * dg_dz;
+}
+
+// TenXC v8 Design B: UEG difference of resummed opposite-spin rings
+//   e_c^{ring_diff}(rs, zeta; omega_lo, omega_hi) = e_c^{OS-Ring}(rs, zeta; omega_hi) - e_c^{OS-Ring}(rs, zeta; omega_lo).
+// Strictly negative for omega_hi > omega_lo, |zeta| < 1; exact 0 at |zeta| = 1 or omega_hi <= omega_lo.
+LDFT_HD inline void ueg_mr_os_ring_diff(double rs, double z, double omega_lo, double omega_hi, double& ec,
+                                        double& dec_drs, double& dec_dz) {
+  ec = dec_drs = dec_dz = 0.0;
+  if (omega_hi <= omega_lo) return;
+  double e_hi = 0.0, drs_hi = 0.0, dz_hi = 0.0;
+  double e_lo = 0.0, drs_lo = 0.0, dz_lo = 0.0;
+  ueg_os_ring_single(rs, z, omega_hi, e_hi, drs_hi, dz_hi);
+  if (omega_lo > 0.0) ueg_os_ring_single(rs, z, omega_lo, e_lo, drs_lo, dz_lo);
+  ec = e_hi - e_lo;
+  dec_drs = drs_hi - drs_lo;
+  dec_dz = dz_hi - dz_lo;
+}
+
+// Unpolarized TenXC v7/v7.1/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives:
+//   e_c^{SR-v7}(rho, sigma, tau; omega_lo, omega_hi, c_mr_os) = e_c^{r2SCAN}(rho, sigma, tau) * eta(rs; ...)
+// Mode dispatch (mr_mode_xc):
+//   - mr_mode_xc == kV8MrLegacy (0): zero-ABI-change sign convention on omega_hi:
+//       * omega_hi > 0.0: v7-diff (eta = 1 - g_LR - c_mr_os * ec_mr_os_mp2_diff(omega_lo, omega_hi, kV7DiffSigma2) / ec_PW92)
+//       * omega_hi < 0.0: MR-OS-Ring (oh = -omega_hi, alpha = c_mr_os; eta = 1 - g_LR - ec_mr_os_ring(alpha, ol, oh) / ec_PW92)
+//       * omega_hi == 0.0: pure LR-only (eta = 1 - g_LR).
+//   - mr_mode_xc == kV8MrRingDiff (3): v8 Design B ring_diff
+//       (oh = |omega_hi|; eta = 1 - g_LR - c_mr_os * ec_mr_os_ring_diff(ol, oh) / ec_PW92).
 LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, double omega_lo, double omega_hi,
-                                       double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau) {
+                                       double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau,
+                                       int mr_mode_xc = kV8MrLegacy) {
   e = d_rho = d_sigma = d_tau = 0.0;
   if (rho <= 1e-20) return;
   constexpr double kRsC = 0.62035049089940001667;
@@ -597,8 +776,9 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
   r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
-  const bool is_ring = (omega_hi < 0.0);
-  const double oh_eff = is_ring ? -omega_hi : omega_hi;
+  const bool is_ring_diff = (mr_mode_xc == kV8MrRingDiff);
+  const bool is_ring = (!is_ring_diff) && (omega_hi < 0.0);
+  const double oh_eff = (is_ring || is_ring_diff) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);
   if (omega_lo <= 0.0 && !has_mr) {
     e = ec;
@@ -618,10 +798,12 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   if (has_mr) {
     double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
     const double mr_scale = is_ring ? 1.0 : c_mr_os;
-    if (is_ring) {
+    if (is_ring_diff) {
+      ueg_mr_os_ring_diff(rs, 0.0, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
+    } else if (is_ring) {
       ueg_mr_os_ring(rs, 0.0, c_mr_os, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
     } else {
-      ueg_mr_os_mp2_diff(rs, 0.0, omega_lo, oh_eff, 4.0, ec_mr, dmr_drs, dmr_dz);
+      ueg_mr_os_mp2_diff(rs, 0.0, omega_lo, oh_eff, kV7DiffSigma2, ec_mr, dmr_drs, dmr_dz);
     }
     double ec_pw = 0.0, dec_pw = 0.0;
     pw92_g(rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, 1.0, ec_pw, dec_pw);
@@ -643,12 +825,12 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   d_tau = dt * eta;
 }
 
-// Spin-polarized TenXC v7/v7.1 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
-// Zero-ABI-change sign convention on omega_hi (>0: v7-diff, <0: MR-OS-Ring with alpha=c_mr_os, ==0: pure LR-only).
+// Spin-polarized TenXC v7/v7.1/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
+// Supports mr_mode_xc == kV8MrLegacy (0: >0 diff with kV7DiffSigma2, <0 ring, ==0 none) and kV8MrRingDiff (3).
 // Exact 1-electron self-correlation freedom (ec == 0 for |zeta|=1, tau == tau_W); matches RKS identically at ra == rb.
 LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, double tau, double omega_lo,
                                            double omega_hi, double c_mr_os, double& e, double& d_ra, double& d_rb,
-                                           double& d_sigma, double& d_tau) {
+                                           double& d_sigma, double& d_tau, int mr_mode_xc = kV8MrLegacy) {
   e = d_ra = d_rb = d_sigma = d_tau = 0.0;
   const double rt = ra + rb;
   if (rt <= 1e-20) return;
@@ -671,8 +853,9 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   r2scan_clipped_derivatives(n, sigma, sig_eff, tau, tau_w, dn, ds, dt);
   const double da_c = dn + (1.0 - z) * (dz / n);
   const double db_c = dn - (1.0 + z) * (dz / n);
-  const bool is_ring = (omega_hi < 0.0);
-  const double oh_eff = is_ring ? -omega_hi : omega_hi;
+  const bool is_ring_diff = (mr_mode_xc == kV8MrRingDiff);
+  const bool is_ring = (!is_ring_diff) && (omega_hi < 0.0);
+  const double oh_eff = (is_ring || is_ring_diff) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);
   if (omega_lo <= 0.0 && !has_mr) {
     e = ec;
@@ -694,10 +877,12 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   if (has_mr) {
     double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
     const double mr_scale = is_ring ? 1.0 : c_mr_os;
-    if (is_ring) {
+    if (is_ring_diff) {
+      ueg_mr_os_ring_diff(rs, z, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
+    } else if (is_ring) {
       ueg_mr_os_ring(rs, z, c_mr_os, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
     } else {
-      ueg_mr_os_mp2_diff(rs, z, omega_lo, oh_eff, 4.0, ec_mr, dmr_drs, dmr_dz);
+      ueg_mr_os_mp2_diff(rs, z, omega_lo, oh_eff, kV7DiffSigma2, ec_mr, dmr_drs, dmr_dz);
     }
     double ec_pw = 0.0, dpw_drs = 0.0, dpw_dz = 0.0;
     pw92_spin(rs, z, false, ec_pw, dpw_drs, dpw_dz);

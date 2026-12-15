@@ -48,6 +48,10 @@ from .tenxc_v7 import _bind_v7_api, _check_v7, _v7_corr_rks
 def _validate_v7_grad(tx) -> None:
     if getattr(tx, "mo_coeff", None) is None or getattr(tx, "mo_energy", None) is None:
         raise RuntimeError("Run TenXCV7.kernel() (or run_scf_only()) before computing nuclear gradients")
+    if hasattr(tx, "_validate_sigma2_consistency"):
+        tx._validate_sigma2_consistency()
+    if bool(getattr(tx, "_two_scale_active", False)):
+        raise NotImplementedError("Analytic nuclear gradients for two-scale SR exchange (delta_srx != 0) are not yet wired")
     if float(getattr(tx, "lr_compress", 0.0)) > 0.0:
         raise ValueError(
             f"Analytic nuclear gradients require uncompressed DF (lr_compress=0.0), got lr_compress={tx.lr_compress!r}"
@@ -246,13 +250,9 @@ def _v7_nmr_response_grad_rks(
     include_dyson: bool,
     include_mros: bool,
     ozaki_slices: int = 0,
+    mr_mode_int: int = 0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
-    fn = getattr(c_lib, "ldft_gto_v7_nmr_response", None)
-    if fn is None:
-        raise NotImplementedError(
-            "ldft_gto_v7_nmr_response is not compiled in this libloupdft.so; rebuild with gto_v7_nmr support"
-        )
     co_f = np.asfortranarray(co_full, dtype=np.float64)
     cv_f = np.asfortranarray(cv, dtype=np.float64)
     eo = np.ascontiguousarray(eo_act, dtype=np.float64)
@@ -270,46 +270,97 @@ def _v7_nmr_response_grad_rks(
     m_v_hi = np.zeros((naux, naux), dtype=np.float64)
     out_e = np.zeros(4, dtype=np.float64)
 
-    rc = fn(
-        fit_j._h,
-        _opt_ptr(co_f),
-        int(co_f.shape[1]),
-        int(ncore),
-        _opt_ptr(cv_f),
-        int(nv),
-        _opt_ptr(eo),
-        _opt_ptr(evc),
-        _opt_ptr(b0),
-        None,
-        None,
-        None,
-        _opt_ptr(p),
-        int(p.shape[0]),
-        _opt_ptr(om),
-        _opt_ptr(wt),
-        int(om.size),
-        float(omega_lo),
-        float(omega_hi),
-        float(c_mr_os),
-        float(sigma2),
-        int(fxc_mode),
-        float(pgg_rho_cut),
-        int(ralda_mode),
-        1 if include_dyson else 0,
-        1 if include_mros else 0,
-        0,  # need_mag = 0
-        int(ozaki_slices),
-        _opt_ptr(p0_oo),
-        _opt_ptr(p0_vv),
-        _opt_ptr(gam0),
-        None,
-        None,
-        None,
-        _opt_ptr(m_v_lo),
-        _opt_ptr(m_v_hi),
-        _ptr(out_e),
-    )
-    _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
+    if int(mr_mode_int) != 0:
+        fn = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_v8_nmr_response is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            _opt_ptr(co_f),
+            int(co_f.shape[1]),
+            int(ncore),
+            _opt_ptr(cv_f),
+            int(nv),
+            _opt_ptr(eo),
+            _opt_ptr(evc),
+            _opt_ptr(b0),
+            None,
+            None,
+            None,
+            _opt_ptr(p),
+            int(p.shape[0]),
+            _opt_ptr(om),
+            _opt_ptr(wt),
+            int(om.size),
+            float(omega_lo),
+            float(omega_hi),
+            float(c_mr_os),
+            float(sigma2),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(ralda_mode),
+            1 if include_dyson else 0,
+            1 if include_mros else 0,
+            0,  # need_mag = 0
+            int(ozaki_slices),
+            int(mr_mode_int),
+            _opt_ptr(p0_oo),
+            _opt_ptr(p0_vv),
+            _opt_ptr(gam0),
+            None,
+            None,
+            None,
+            _opt_ptr(m_v_lo),
+            _opt_ptr(m_v_hi),
+            _ptr(out_e),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
+    else:
+        fn = getattr(c_lib, "ldft_gto_v7_nmr_response", None)
+        if fn is None:
+            raise NotImplementedError(
+                "ldft_gto_v7_nmr_response is not compiled in this libloupdft.so; rebuild with gto_v7_nmr support"
+            )
+        rc = fn(
+            fit_j._h,
+            _opt_ptr(co_f),
+            int(co_f.shape[1]),
+            int(ncore),
+            _opt_ptr(cv_f),
+            int(nv),
+            _opt_ptr(eo),
+            _opt_ptr(evc),
+            _opt_ptr(b0),
+            None,
+            None,
+            None,
+            _opt_ptr(p),
+            int(p.shape[0]),
+            _opt_ptr(om),
+            _opt_ptr(wt),
+            int(om.size),
+            float(omega_lo),
+            float(omega_hi),
+            float(c_mr_os),
+            float(sigma2),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(ralda_mode),
+            1 if include_dyson else 0,
+            1 if include_mros else 0,
+            0,  # need_mag = 0
+            int(ozaki_slices),
+            _opt_ptr(p0_oo),
+            _opt_ptr(p0_vv),
+            _opt_ptr(gam0),
+            None,
+            None,
+            None,
+            _opt_ptr(m_v_lo),
+            _opt_ptr(m_v_hi),
+            _ptr(out_e),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
     return p0_oo, p0_vv, gam0, m_v_lo, m_v_hi, out_e
 
 
@@ -369,6 +420,7 @@ def _quad_endpoint_derivs_rks(
     corr_omega_hi = float(getattr(tx, "_corr_omega_hi", tx.omega_hi))
     corr_sigma2 = float(getattr(tx, "_corr_sigma2", tx.sigma2))
     corr_mr_weight = float(getattr(tx, "_corr_mr_weight", tx.c_mr_os))
+    mr_mode_int = int(getattr(tx, "_v8_mr_mode_int", 0))
     use_fast_corr = (not do_dyson) or (tx.fxc_mode == -1) or (ralda_mode == 1)
 
     def _eval(lo, hi):
@@ -390,6 +442,7 @@ def _quad_endpoint_derivs_rks(
                 ozaki_slices=0,
                 fxc_mode=tx.fxc_mode if do_dyson else -1,
                 pgg_rho_cut=tx.pgg_rho_cut,
+                mr_mode_int=mr_mode_int if do_mros_ring else 0,
             )
             e_val = float(res["ec_dyson"]) if do_dyson else 0.0
             if do_mros_ring:
@@ -417,6 +470,7 @@ def _quad_endpoint_derivs_rks(
             include_dyson=do_dyson,
             include_mros=do_mros_ring,
             ozaki_slices=0,
+            mr_mode_int=mr_mode_int if do_mros_ring else 0,
         )
         e_val = float(out_e[0]) if do_dyson else 0.0
         if do_mros_ring:
@@ -447,6 +501,8 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
     tx.fit_j.set_k_single(False)
     tx.fit_x.set_k_single(False)
     tx.fit_j.set_xc_mode(0)
+    if hasattr(tx, "_sync_v8_xc"):
+        tx._sync_v8_xc(tx.fit_j)
     g = tx._scf_grids
     coords = mol.atom_coords()
     radii = becke_radii_table(g)
@@ -535,6 +591,7 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
         de += gxc
         t3 = time.perf_counter()
 
+    tx.fit_j.set_v8_xc(0.0, 0.0, 0)
     if timings is not None:
         timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=t3 - t0)
     return de
@@ -599,7 +656,8 @@ def nuc_grad_correlated(
 
     do_dyson = bool(include_dyson)
     do_mros = bool(include_mros) and (corr_mr_weight != 0.0) and (corr_omega_hi > 0.0)
-    do_mros_ring = do_mros and (mr_mode == "ring")
+    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff"))
+    mr_mode_int = int(getattr(tx, "_v8_mr_mode_int", 0))
     if (not do_dyson and not do_mros) or noc <= 0 or nv <= 0:
         g = nuc_grad_scf(tx, timings=timings)
         return (g, {"g_scf": g, "g_corr": np.zeros_like(g)}) if return_parts else g
@@ -618,6 +676,8 @@ def nuc_grad_correlated(
     fit_j.set_k_single(False)
     fit_x.set_k_single(False)
     fit_j.set_xc_mode(0)
+    if hasattr(tx, "_sync_v8_xc"):
+        tx._sync_v8_xc(fit_j)
 
     co = c[:, :nocc]
     cv = c[:, nocc:]
@@ -668,6 +728,7 @@ def nuc_grad_correlated(
         include_dyson=do_dyson,
         include_mros=do_mros,
         ozaki_slices=0,
+        mr_mode_int=mr_mode_int if do_mros else 0,
     )
 
     if do_dyson or do_mros_ring:
@@ -880,6 +941,7 @@ def nuc_grad_correlated(
         radii_a=becke_radii_table(g),
     )
     de += gxc + de_corr_df + de_2c
+    fit_j.set_v8_xc(0.0, 0.0, 0)
     t5 = time.perf_counter()
 
     if timings is not None:
