@@ -41,7 +41,7 @@ from .gto import DensityFit, ThcFit, _opt_ptr, _ptr
 from .molecular_nmr import ALPHA, _atom_terms, _cphf_refined, _field_integrals, _pcg
 from .tenxc import imaginary_freq_quadrature, num_core_orbitals
 from .tenxc_nmr import _build_b0_b1, _giao_k_sym, _k_anti, _k_sym
-from .tenxc_v7 import _bind_v7_api, _check_v7
+from .tenxc_v7 import _bind_v7_api, _check_v7, _scoped_env
 
 
 def _bind_v7_nmr_api(c_lib):
@@ -726,6 +726,9 @@ def giao_shielding(
         (Theorem 3, Song & Martinez, J. Chem. Phys. 147, 161723 (2017)) at ``thc_grid_level=3``
         (with ``theta_only=True``) for ``nao >= 380`` (overridable via ``LOUPDFT_NMR_THC_AUTO_NAO``).
         ``True`` / ``"on"`` forces AO-LS-THC; ``False`` / ``"off"`` forces exact dense RI.
+        On 3d transition-metal nuclei (e.g. ``53Cr`` in ``Cr(CO)6/pcSseg-2``), ``level=3`` THC matches
+        dense RI to ``<= 0.01 ppm`` on ``13C``/``17O`` and ``~0.90 ppm`` on ``53Cr`` (~0.02% of the
+        ``53Cr`` chemical-shift span); pass ``use_thc=False`` when sub-0.01 ppm heavy-metal parity is needed.
     thc_grid_level : int | None
         AO-LS-THC quadrature grid level (0..3). Defaults to 3 (tight-core NMR grid) when None
         so pcSseg-n NMR basis functions achieve <= 0.02 ppm parity vs dense RI.
@@ -832,11 +835,14 @@ def giao_shielding(
     t0 = time.perf_counter()
     h1_1e, s1 = _one_electron_giao_fields(mol, fit_j)
     X_rks = np.sqrt(2.0) * Co
-    vxc1 = _v7_vxc_giao(fit_j, X_rks, **xc_kw)
+    ao_cap_env = {"LOUPDFT_GTO_AOCACHE_GIB": "0.5"} if not os.environ.get("LOUPDFT_GTO_AOCACHE_GIB") else {}
+    with _scoped_env(ao_cap_env):
+        vxc1 = _v7_vxc_giao(fit_j, X_rks, **xc_kw)
     s1oo = Co.T @ s1 @ Co
     if current_mgga:
         l_oo = [-0.5 * X_rks @ s1oo[x] for x in range(3)]
-        vxc1 = vxc1 + _v7_vxc_giao_current_rhs(fit_j, X_rks, l_oo, **xc_kw)
+        with _scoped_env(ao_cap_env):
+            vxc1 = vxc1 + _v7_vxc_giao_current_rhs(fit_j, X_rks, l_oo, **xc_kw)
 
     vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, need_j=True, need_k=(a_sr != 0.0))
     h1 = h1_1e + vxc1 + vj1

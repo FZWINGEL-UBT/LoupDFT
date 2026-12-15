@@ -2858,10 +2858,24 @@ void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, dou
     if (h_bcp_full) dev_.sync();
   };
 
+  auto host_mem_avail = []() -> std::size_t {
+    std::ifstream in("/proc/meminfo");
+    std::string key;
+    std::size_t kb = 0;
+    while (in >> key >> kb) {
+      if (key == "MemAvailable:") return kb * 1024ULL;
+      in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return 0;
+  };
   std::vector<double> h_bcp;
   bool use_host_stage = false;
   const std::size_t full_bm_bytes = static_cast<std::size_t>(nn) * static_cast<std::size_t>(nau) * sizeof(double);
-  if (nc < ns && full_bm_bytes <= (8ULL << 30)) {
+  std::size_t host_cap = 8ULL << 30;
+  if (const std::size_t avail_ram = host_mem_avail(); avail_ram > 0) {
+    host_cap = std::min(host_cap, static_cast<std::size_t>(0.50 * static_cast<double>(avail_ram)));
+  }
+  if (nc < ns && full_bm_bytes <= host_cap) {
     try {
       h_bcp.resize(static_cast<std::size_t>(nn) * static_cast<std::size_t>(nau));
       use_host_stage = true;
@@ -2872,21 +2886,20 @@ void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, dou
   }
 
   if (use_host_stage) {
-    // Phase 1: build BM' column chunks on GPU and scatter into host h_bcp[nu + col*ns + P*nn], then free GPU bcp!
+    // Phase 1: build BM' column chunks on GPU and 2D-download directly into host h_bcp[nu + col*ns + P*nn]
+    // (zero extra host staging buffer), then free GPU bcp before Phase 2!
     {
       ArenaScope s_p1(ar);
       double* bcp = ar.alloc<double>(static_cast<i64>(ns) * nc * nau);
-      std::vector<double> h_chunk(static_cast<std::size_t>(ns) * static_cast<std::size_t>(nc) *
-                                  static_cast<std::size_t>(nau));
       for (int c0_col = 0; c0_col < ns; c0_col += nc) {
         const int len = std::min(nc, ns - c0_col);
         const std::size_t sbc = static_cast<std::size_t>(ns) * static_cast<std::size_t>(len);
         run_phase1_chunk(c0_col, len, bcp);
-        dev_.download(h_chunk.data(), bcp, sbc * static_cast<std::size_t>(nau) * sizeof(double));
-        for (int p = 0; p < nau; ++p) {
-          std::memcpy(h_bcp.data() + static_cast<std::size_t>(p) * nn + static_cast<std::size_t>(c0_col) * ns,
-                      h_chunk.data() + static_cast<std::size_t>(p) * sbc, sbc * sizeof(double));
-        }
+        LDFT_CUDA(gpuMemcpy2DAsync(h_bcp.data() + static_cast<std::size_t>(c0_col) * ns,
+                                   static_cast<std::size_t>(nn) * sizeof(double), bcp, sbc * sizeof(double),
+                                   sbc * sizeof(double), static_cast<std::size_t>(nau), gpuMemcpyDeviceToHost,
+                                   dev_.stream()));
+        dev_.sync();
       }
     }
     // Phase 2: SINGLE coulomb_3c_r + giao_fields pass streaming bslot from host h_bcp!

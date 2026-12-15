@@ -2914,6 +2914,12 @@ class TenXCV7:
         dmb = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
         return np.array([dma, dmb], dtype=np.float64)
 
+    def _ao_cache_env(self) -> dict[str, str]:
+        """Cap GtoGrid external AO cache at 512 MiB ONLY in response mode (zero impact on energy SCF)."""
+        if self.for_response and not os.environ.get("LOUPDFT_GTO_AOCACHE_GIB"):
+            return {"LOUPDFT_GTO_AOCACHE_GIB": "0.5"}
+        return {}
+
     def run_scf_only(self, dm0=None) -> float:
         """Run only Tier-1 TenXC v7 GKS-SCF (skipping post-SCF correlation) and return `e_scf`."""
         self._validate_sigma2_consistency()
@@ -2925,12 +2931,13 @@ class TenXCV7:
             if self._two_scale_active and self.fit_xf is None:
                 self._ensure_fit_xf(for_response=self.for_response)
         t0 = time.perf_counter()
-        if not self.unrestricted:
-            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
-            mo_e, mo_c = eps, c
-        else:
-            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
-            mo_e, mo_c = (eps_a, eps_b), (ca, cb)
+        with _scoped_env(self._ao_cache_env()):
+            if not self.unrestricted:
+                e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
+                mo_e, mo_c = eps, c
+            else:
+                e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
+                mo_e, mo_c = (eps_a, eps_b), (ca, cb)
         t_scf = time.perf_counter() - t0
         self.e_scf = e_scf
         self.e_tot = e_scf
@@ -2968,12 +2975,13 @@ class TenXCV7:
         self.corr_backend = "none"
 
         t_scf0 = time.perf_counter()
-        if not self.unrestricted:
-            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
-            mo_e, mo_c = eps, c
-        else:
-            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
-            mo_e, mo_c = (eps_a, eps_b), (ca, cb)
+        with _scoped_env(self._ao_cache_env()):
+            if not self.unrestricted:
+                e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
+                mo_e, mo_c = eps, c
+            else:
+                e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
+                mo_e, mo_c = (eps_a, eps_b), (ca, cb)
         t_scf = time.perf_counter() - t_scf0
 
         # Capture SCF arena peaks before releasing fit_x (retain fit_x when for_response=True).

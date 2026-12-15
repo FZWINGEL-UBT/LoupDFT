@@ -1079,12 +1079,8 @@ const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace, std::siz
       }
       const auto bytes = sizeof(double) * static_cast<std::size_t>(total);
       const char* cap = std::getenv("LOUPDFT_GTO_AOCACHE_GIB");
-      // Cap external AO-grid cache at 512 MiB when a large (>= 2 GiB) response/post-SCF arena is already
-      // resident (overridable via LOUPDFT_GTO_AOCACHE_GIB) so peak VRAM does not jump by +1.8-2.0 GiB.
-      const std::size_t default_cap =
-          (ar.capacity() >= (2ULL << 30)) ? (512ULL << 20) : ~std::size_t(0);
       const std::size_t cap_bytes =
-          (cap && *cap) ? static_cast<std::size_t>(std::atof(cap) * (1ULL << 30)) : default_cap;
+          (cap && *cap) ? static_cast<std::size_t>(std::atof(cap) * (1ULL << 30)) : ~std::size_t(0);
       auto chunk_count = [&](int end) -> long long { return end == nch ? total : phi_off_[end]; };
       auto try_external = [&](int end) -> bool {
         if (end <= 0) return false;
