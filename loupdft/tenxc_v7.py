@@ -1101,8 +1101,8 @@ class TenXCV7:
         if not np.isfinite(self.alpha_mr_ring) or self.alpha_mr_ring < 0.0:
             raise ValueError(f"alpha_mr_ring must be finite and >= 0.0, got {alpha_mr_ring!r}")
         self.mr_beta = float(mr_beta)
-        self.sosex_mode = _resolve_sosex_mode(unpaired_sosex)
-        self.unpaired_sosex = "vh_res_w2" if self.sosex_mode == 1 else "none"
+        _sosex_id = _resolve_sosex_mode(unpaired_sosex)
+        self.unpaired_sosex = "vh_res_w2" if _sosex_id == 1 else "none"
         self.delta_srx = float(delta_srx)
         self.omega_f = float(omega_f)
         if not np.isfinite(self.delta_srx) or not np.isfinite(self.omega_f):
@@ -1339,6 +1339,11 @@ class TenXCV7:
         if self.mr_mode == "log_rpa":
             if not np.isfinite(self.mr_beta) or self.mr_beta <= 0.0:
                 raise ValueError(f"TenXCV7 mr_mode='log_rpa' requires finite mr_beta > 0.0, got {self.mr_beta!r}")
+
+    @property
+    def sosex_mode(self) -> int:
+        """Resolved C-API integer enum for unpaired_sosex (re-validated dynamically on post-init mutation)."""
+        return _resolve_sosex_mode(self.unpaired_sosex)
 
     @property
     def _two_scale_active(self) -> bool:

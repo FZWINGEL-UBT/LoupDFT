@@ -129,9 +129,18 @@ def test_v8_presets_and_mr_beta_validation():
     with pytest.raises(ValueError, match="mr_beta"):
         tx.kernel()
 
-    # Reject unknown unpaired_sosex string
+    # Reject unknown unpaired_sosex string and verify dynamic sosex_mode resolution on post-init mutation
     with pytest.raises(ValueError, match="unpaired_sosex"):
         TenXCV7.v8(mol, unpaired_sosex="invalid_mode")
+    tx_mut = TenXCV7.v8(mol)
+    assert tx_mut.sosex_mode == 1
+    tx_mut.unpaired_sosex = "none"
+    assert tx_mut.sosex_mode == 0
+    tx_mut.unpaired_sosex = "vh_res_w2"
+    assert tx_mut.sosex_mode == 1
+    tx_mut.unpaired_sosex = "invalid_mode"
+    with pytest.raises(ValueError, match="unpaired_sosex"):
+        _ = tx_mut.sosex_mode
 
     # Conservative PES guardrail: fail closed on UKS correlated grad when unpaired_sosex is active
     mol_rad = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="def2-svp", spin=1, verbose=0)
