@@ -1766,8 +1766,30 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
   const double smearing_width = s.params.scf.width;
   const double fixed_moment = s.params.scf.fixed_moment;
 
-  std::vector<double> occ = r0.occupations;
-  std::vector<double> eps = r0.eigenvalues;
+  // Optional empty-band polish: parent SCF weights residuals by band occupation (and shrinks
+  // empty bands on insulators), leaving unoccupied KS orbitals partially unconverged. When
+  // polish_bands is requested (e.g. smooth PES / FD force & stress comparisons), converge all nb
+  // bands on the converged KS Hamiltonian.
+  if (opt.polish_bands && s.davidson && s.scf_driver && s.scf_driver->veff() &&
+      !s.comm && !s.kwindows) {
+    const double polish_tol = std::clamp(0.1 * s.params.scf.rtol, 1.0e-11, 1.0e-8);
+    s.scf_ham().set_potential(s.scf_driver->veff(), s.scf_driver->vtau());
+    EigenOptions eopt;
+    eopt.max_iter = 40;
+    eopt.tol = polish_tol;
+    eopt.nconv = 0;  // all nb bands
+    eopt.weights = nullptr;
+    eopt.shrink = false;
+    eopt.precond_eta = 0.25;
+    for (int rep = 0; rep < 25; ++rep) {
+      const EigenResult eres = s.davidson->solve(eopt);
+      if (eres.converged || eres.max_residual <= polish_tol) break;
+    }
+    s.last_scf.eigenvalues = s.davidson->eigenvalues();
+  }
+
+  std::vector<double> occ = s.last_scf.occupations;
+  std::vector<double> eps = s.last_scf.eigenvalues;
   std::vector<double> dos_weight(occ.size(), 0.0);
   double smearing_term = r0.smearing_term;
   LDFT_REQUIRE(occ.size() == static_cast<std::size_t>(b.nks) * b.nb && eps.size() == occ.size(),
@@ -1849,7 +1871,8 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
     if (need_isdf) {
       // Keep cached Bloch-ISDF Fourier table strictly at LR cutoff (~4.05 + q_bz_max bohr^-1) and stream
       // higher MR reciprocal shells (~16.5 bohr^-1) directly into compact V_mr_q when mr_mode == 1.
-      const Mat3 B = s.basis->lattice().b();
+      const Lattice sphere_lat_v7 = s.have_basis_cell ? Lattice(s.basis_cell) : s.basis->lattice();
+      const Mat3 B = sphere_lat_v7.b();
       double q_bz_max = 0.0;
       for (int d = 0; d < 3; ++d) {
         const Vec3 brow{{B.m[d][0], B.m[d][1], B.m[d][2]}};
@@ -1859,12 +1882,14 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
       const bool build_mr_v = (opt.mr_mode == 1 && opt.omega_hi > opt.omega_lo + 1.0e-6);
       ArenaScope isdf_sc(ar);
       const c64* psi_full_0 = s.gamma_real ? s.expand_gamma(parent, b.nb) : parent;
+      const std::vector<int>* fixed_ptr = opt.fixed_isdf_idx.empty() ? nullptr : &opt.fixed_isdf_idx;
       isdf_obj = build_periodic_isdf_v7(s, psi_full_0, occ.data(), d_rho_fine, mesh, opt.n_mu,
-                                        pcut_lr_cache, build_mr_v, opt.omega_lo, opt.omega_hi);
+                                        pcut_lr_cache, build_mr_v, opt.omega_lo, opt.omega_hi, fixed_ptr);
 
       // Residual-checked Bloch-ISDF rank adequacy check against exact-FFT q-points
       // (Yeh & Morales, JCTC 19, 6197 (2023), arXiv:2306.04880): escalate auto rank once if residual > 2%.
-      bool do_rank_check = isdf_obj.built && (opt.lr_mode == 1 || opt.use_isdf_pi == 1 || opt.sex_mode > 0);
+      bool do_rank_check = isdf_obj.built && (fixed_ptr == nullptr) &&
+                           (opt.lr_mode == 1 || opt.use_isdf_pi == 1 || opt.sex_mode > 0);
       if (const char* env_rc = std::getenv("LOUPDFT_V7_RANK_CHECK")) {
         if (std::atoi(env_rc) == 0) do_rank_check = false;
       }
@@ -2294,6 +2319,7 @@ extern "C" int ldft_system_tenxc_v7(ldft_system* s, int sex_mode, int lr_mode, i
     opt.include_head_wings = (flags & 1) != 0;
     opt.include_exx_velocity = (flags & 2) != 0;
     opt.include_exx_quadrupole = (flags & 4) != 0;
+    opt.polish_bands = (flags & 8) != 0;
     const auto r = ldft::periodic_tenxc_v7(s->sys, opt);
     std::copy(r.values.begin(), r.values.end(), values);
     std::copy(r.counts.begin(), r.counts.end(), counts);

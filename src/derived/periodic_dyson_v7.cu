@@ -783,12 +783,13 @@ struct LrSphereV7 {
   int ng() const { return static_cast<int>(p2.size()); }
 };
 
-LrSphereV7 build_lr_sphere_v7(const Lattice& lat, const Vec3& q_frac, double omega, double pcut) {
+LrSphereV7 build_lr_sphere_v7(const Lattice& lat, const Lattice& sphere_lat,
+                              const Vec3& q_frac, double omega, double pcut) {
   LrSphereV7 sp;
-  const Mat3 A = lat.a(), B = lat.b();
+  const Mat3 A_s = sphere_lat.a(), B_s = sphere_lat.b(), B = lat.b();
   int lim[3];
   for (int d = 0; d < 3; ++d) {
-    const Vec3 row{{A.m[d][0], A.m[d][1], A.m[d][2]}};
+    const Vec3 row{{A_s.m[d][0], A_s.m[d][1], A_s.m[d][2]}};
     lim[d] = static_cast<int>(std::ceil(norm(row) * pcut / kTwoPi)) + 1;
   }
   const double pcut2 = pcut * pcut;
@@ -796,9 +797,13 @@ LrSphereV7 build_lr_sphere_v7(const Lattice& lat, const Vec3& q_frac, double ome
   for (int m0 = -lim[0]; m0 <= lim[0]; ++m0)
     for (int m1 = -lim[1]; m1 <= lim[1]; ++m1)
       for (int m2 = -lim[2]; m2 <= lim[2]; ++m2) {
-        const Vec3 p = vecmat({{m0 + q_frac[0], m1 + q_frac[1], m2 + q_frac[2]}}, B);
+        const Vec3 mq{{m0 + q_frac[0], m1 + q_frac[1], m2 + q_frac[2]}};
+        const Vec3 p_s = vecmat(mq, B_s);
+        const double p2_s = dot(p_s, p_s);
+        if (p2_s < 1.0e-14 || p2_s > pcut2) continue;
+        const Vec3 p = vecmat(mq, B);
         const double p2 = dot(p, p);
-        if (p2 < 1.0e-14 || p2 > pcut2) continue;
+        if (p2 < 1.0e-14) continue;
         sp.miller.push_back(m0);
         sp.miller.push_back(m1);
         sp.miller.push_back(m2);
@@ -872,7 +877,8 @@ void compute_quantum_metric_v7(System& s, const c64* psi_full, const double* occ
     }
   }
 
-  const Mat3& Bmat = full.lattice().b();
+  const Lattice sphere_lat_qm = s.have_basis_cell ? Lattice(s.basis_cell) : full.lattice();
+  const Mat3& Bmat = sphere_lat_qm.b();
   Vec3 qvec[3];
   for (int i = 0; i < 3; ++i)
     qvec[i] = {{Bmat.m[i][0] / mesh[i], Bmat.m[i][1] / mesh[i], Bmat.m[i][2] / mesh[i]}};
@@ -1166,7 +1172,8 @@ void build_full_pgg_isdf_q_gpu(Device& dev, const PeriodicIsdfV7& isdf,
 PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const double* occ,
                                       const double* rho_fine, const std::array<int, 3>& mesh,
                                       int nmu_req, double pcut_lr_cache,
-                                      bool build_mr_v, double omega_lo_mr, double omega_hi_mr) {
+                                      bool build_mr_v, double omega_lo_mr, double omega_hi_mr,
+                                      const std::vector<int>* fixed_idx) {
   Device& dev = *s.dev;
   ScopedTimer timer_isdf(dev, "v7: isdf_build");
   LDFT_REQUIRE(s.wfft && s.basis && s.grid, "build_periodic_isdf_v7: call s.ensure_full() before ArenaScope");
@@ -1181,7 +1188,9 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
   const i64 nfft = static_cast<i64>(n1) * n2 * n3;
   const double vol = full.lattice().volume();
 
-  int nmu = nmu_req > 0 ? nmu_req : std::max(140, std::min(6 * nb, 560));
+  const bool use_fixed = (fixed_idx != nullptr && !fixed_idx->empty());
+  int nmu = use_fixed ? static_cast<int>(fixed_idx->size())
+                      : (nmu_req > 0 ? nmu_req : std::max(140, std::min(6 * nb, 560)));
   nmu = std::max(1, static_cast<int>(std::min<i64>(nfft, nmu)));
 
   PeriodicIsdfV7 out{};
@@ -1201,11 +1210,21 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
   const int npw_full = full.npw_pad();
   const i64 sw_full = static_cast<i64>(nb) * npw_full;
 
-  // Step 1: Deterministic GPU weighted K-means/CVT interpolation point selection
+  // Step 1: Deterministic GPU weighted K-means/CVT interpolation point selection (or fixed indices for smooth derivatives)
   // Weight = rho_tot(r)^0.75 + 0.02 * vir_w(r)^0.75 (matches loup_parquet_pw.py:_select_isdf_points!)
-  double* d_weight = ar.alloc<double>(nfft);
   c64* d_uk = ar.alloc<c64>(static_cast<i64>(nb) * nfft);
-  {
+  int* d_idx_mu = ar.alloc<int>(nmu);
+  const Mat3 A = full.lattice().a();
+  if (use_fixed) {
+    out.idx_mu.assign(fixed_idx->begin(), fixed_idx->begin() + nmu);
+    for (int idx : out.idx_mu) {
+      LDFT_REQUIRE(idx >= 0 && idx < nfft, "build_periodic_isdf_v7: fixed_idx out of FFT grid range");
+    }
+    std::sort(out.idx_mu.begin(), out.idx_mu.end());
+    dev.upload(d_idx_mu, out.idx_mu.data(), static_cast<std::size_t>(nmu) * sizeof(int));
+  } else {
+    ArenaScope ksc(ar);
+    double* d_weight = ar.alloc<double>(nfft);
     double* d_virw = ar.alloc_zero<double>(nfft);
     const double inv_nb_vol = 1.0 / (static_cast<double>(nspin) * static_cast<double>(nb) * vol);
     for (int sp = 0; sp < nspin; ++sp) {
@@ -1222,20 +1241,17 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
       const double vw = fmax(d_virw[r], 0.0);
       d_weight[r] = pow(rt, 0.75) + 0.02 * pow(vw, 0.75);
     });
+    const double h_lat[9] = {
+        A.m[0][0], A.m[0][1], A.m[0][2],
+        A.m[1][0], A.m[1][1], A.m[1][2],
+        A.m[2][0], A.m[2][1], A.m[2][2],
+    };
+    isdf_select_points_kmeans(dev, n1, n2, n3, h_lat, d_weight, nmu, /*max_iters=*/20, d_idx_mu);
+    out.idx_mu.resize(nmu);
+    dev.download(out.idx_mu.data(), d_idx_mu, static_cast<std::size_t>(nmu) * sizeof(int));
+    std::sort(out.idx_mu.begin(), out.idx_mu.end());
+    dev.upload(d_idx_mu, out.idx_mu.data(), static_cast<std::size_t>(nmu) * sizeof(int));
   }
-
-  int* d_idx_mu = ar.alloc<int>(nmu);
-  const Mat3 A = full.lattice().a();
-  const double h_lat[9] = {
-      A.m[0][0], A.m[0][1], A.m[0][2],
-      A.m[1][0], A.m[1][1], A.m[1][2],
-      A.m[2][0], A.m[2][1], A.m[2][2],
-  };
-  isdf_select_points_kmeans(dev, n1, n2, n3, h_lat, d_weight, nmu, /*max_iters=*/20, d_idx_mu);
-  out.idx_mu.resize(nmu);
-  dev.download(out.idx_mu.data(), d_idx_mu, static_cast<std::size_t>(nmu) * sizeof(int));
-  std::sort(out.idx_mu.begin(), out.idx_mu.end());
-  dev.upload(d_idx_mu, out.idx_mu.data(), static_cast<std::size_t>(nmu) * sizeof(int));
 
   // Precompute r_cart_mu, phi_phase[k, mu], and q_phase[q_idx, nu * nmu + mu]
   out.r_cart_mu.resize(static_cast<std::size_t>(nmu) * 3);
@@ -1389,9 +1405,11 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
   out.fft_to_act.assign(static_cast<std::size_t>(nfft), -1);
   const double pcut_lr2 = (pcut_lr_cache > 0.0) ? (pcut_lr_cache * pcut_lr_cache) : 1.0e30;
   const bool do_mr_stream = build_mr_v && (omega_hi_mr > omega_lo_mr + 1.0e-6);
+  const Lattice sphere_lat_isdf = s.have_basis_cell ? Lattice(s.basis_cell) : full.lattice();
+  const Mat3 B_s_isdf = sphere_lat_isdf.b();
   double q_bz_max = 0.0;
   for (int d = 0; d < 3; ++d) {
-    const Vec3 brow{{B.m[d][0], B.m[d][1], B.m[d][2]}};
+    const Vec3 brow{{B_s_isdf.m[d][0], B_s_isdf.m[d][1], B_s_isdf.m[d][2]}};
     q_bz_max += 0.5 * norm(brow);
   }
   const double pcut_mr = do_mr_stream ? std::max(pcut_lr_cache, 7.5 * omega_hi_mr + q_bz_max + 0.25) : 0.0;
@@ -1404,7 +1422,7 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
       const int m1 = (i1 <= n2 / 2) ? i1 : (i1 - n2);
       for (int i2 = 0; i2 < n3; ++i2) {
         const int m2 = (i2 <= n3 / 2) ? i2 : (i2 - n3);
-        const Vec3 gv = vecmat({{static_cast<double>(m0), static_cast<double>(m1), static_cast<double>(m2)}}, B);
+        const Vec3 gv = vecmat({{static_cast<double>(m0), static_cast<double>(m1), static_cast<double>(m2)}}, B_s_isdf);
         const double g2 = dot(gv, gv);
         if (g2 <= pcut_lr2 || (m0 == 0 && m1 == 0 && m2 == 0)) {
           const int gidx = static_cast<int>(out.g_fft_idx.size());
@@ -1990,7 +2008,8 @@ double check_isdf_rank_residual_v7(System& s, const PeriodicIsdfV7& isdf,
       q_frac[d] = static_cast<double>(qp > mesh[d] / 2 ? qp - mesh[d] : qp) / static_cast<double>(mesh[d]);
     }
     const Vec3 q_cart = vecmat(q_frac, B);
-    const LrSphereV7 sp_g = build_lr_sphere_v7(full.lattice(), q_frac, omega_lo, pcut);
+    const Lattice sphere_lat_rc = s.have_basis_cell ? Lattice(s.basis_cell) : full.lattice();
+    const LrSphereV7 sp_g = build_lr_sphere_v7(full.lattice(), sphere_lat_rc, q_frac, omega_lo, pcut);
     const int ng = sp_g.ng();
     if (ng == 0) continue;
 
@@ -2378,8 +2397,10 @@ PeriodicDysonV7Result periodic_dyson_v7(System& s, const PeriodicIsdfV7* isdf,
   }
 
   // Adaptive pcut matching loup_parquet_pw.py:1264-1267 so ng stays fast on huge vacuum cells
+  // Use basis_cell when present so discrete G-sphere membership is strictly smooth under strain!
+  const Lattice sphere_lat = s.have_basis_cell ? Lattice(s.basis_cell) : full.lattice();
   double pcut = opt.pcut_sigma * opt.omega_lo;
-  const double est_ng = (kFourPi / 3.0) * (pcut * pcut * pcut) * vol / (kTwoPi * kTwoPi * kTwoPi);
+  const double est_ng = (kFourPi / 3.0) * (pcut * pcut * pcut) * sphere_lat.volume() / (kTwoPi * kTwoPi * kTwoPi);
   if (est_ng > 900.0) pcut = std::min(pcut, 6.2 * opt.omega_lo);
 
   // Dynamic frequency tile size:
@@ -2461,7 +2482,7 @@ PeriodicDysonV7Result periodic_dyson_v7(System& s, const PeriodicIsdfV7* isdf,
     }
     const Vec3 q_cart = vecmat(q_frac, B);
 
-    const LrSphereV7 sp_g = build_lr_sphere_v7(full.lattice(), q_frac, opt.omega_lo, pcut);
+    const LrSphereV7 sp_g = build_lr_sphere_v7(full.lattice(), sphere_lat, q_frac, opt.omega_lo, pcut);
     const int ng = sp_g.ng();
     res.ng_lr_max = std::max(res.ng_lr_max, ng);
     if (ng == 0 && !is_q0) continue;

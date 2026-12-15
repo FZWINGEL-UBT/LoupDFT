@@ -545,7 +545,8 @@ PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const doub
                                       const double* rho_fine, const std::array<int, 3>& mesh,
                                       int nmu_req, double pcut_lr_cache,
                                       bool build_mr_v = false,
-                                      double omega_lo_mr = 0.45, double omega_hi_mr = 2.20);
+                                      double omega_lo_mr = 0.45, double omega_hi_mr = 2.20,
+                                      const std::vector<int>* fixed_idx = nullptr);
 
 // Residual-checked Bloch-ISDF rank diagnostic (Yeh & Morales, J. Chem. Theory Comput. 19, 6197 (2023),
 // arXiv:2306.04880): compares V^{1/2} Pi_G^{ISDF}(q, i*w_probe) V^{1/2} against exact-FFT

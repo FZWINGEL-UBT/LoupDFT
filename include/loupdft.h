@@ -174,6 +174,21 @@ int ldft_test_v7_ueg(int n, const double* ra, const double* rb, const double* si
                      double alpha_mr, double* out_g_lr, double* out_f_ueg, double* out_ec_mr,
                      double* out_ec, double* out_va, double* out_vb, double* out_vs, double* out_vt);
 
+/* Exact analytic nuclear forces (Ha/Bohr) and Cauchy stress (Ha/Bohr^3, sigma = -(1/Omega) dE/d eps at
+ * constant basis_cell) for Periodic Plane-Wave TenXC v7 on converged closed-shell insulating cells
+ * (PLAN.md §5.5: nspin=1, smearing=none, symmetry=false, norm-conserving, reciprocal projectors,
+ * sex_mode=0, mr_mode=0, lr_mode in {0 (drpa), 2 (pgg_ueg), 3 (iso_pgg)}, rse_mode in {1, 2}, pure FP64).
+ * values[37] and counts[14] match ldft_system_tenxc_v7; forces_out[natoms*3] (when want_forces != 0),
+ * stress_out[9] (when want_stress != 0), and diag_out[4] = {stern_iters, stern_res, dfpt_iters, dfpt_res}. */
+int ldft_system_tenxc_v7_derivatives(ldft_system* s, int sex_mode, int lr_mode, int mr_mode, int rse_mode,
+                                     int ncore, int max_sex_iter, double etol, double gtol,
+                                     double omega_x, double omega_lo, double omega_hi,
+                                     double a_sr, double alpha_mr, double c_s, double vtau_floor,
+                                     int nomega, double pcut_sigma, int n_mu, int use_isdf_pi, int flags,
+                                     int want_forces, int want_stress, double cg_tol, int max_cg_iter,
+                                     double* values, int* counts, double* forces_out, double* stress_out,
+                                     double* diag_out);
+
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
  * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
 int ldft_system_set_basis_cell(ldft_system* s, const double* cell);

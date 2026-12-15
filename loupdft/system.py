@@ -741,6 +741,15 @@ class System:
         from .periodic_tenxc_v7 import periodic_tenxc_v7_tm
         return periodic_tenxc_v7_tm(self, **kwargs)
 
+    def tenxc_v7_forces_and_stress(self, **kwargs) -> dict:
+        """Exact analytic nuclear forces (Ha/Bohr) and Cauchy stress (Ha/Bohr^3) for Periodic TenXC v7
+        on converged closed-shell insulating cells (PLAN.md §5.5).
+
+        Delegates to :func:`loupdft.periodic_tenxc_v7.periodic_tenxc_v7_derivatives`.
+        """
+        from .periodic_tenxc_v7 import periodic_tenxc_v7_derivatives
+        return periodic_tenxc_v7_derivatives(self, **kwargs)
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

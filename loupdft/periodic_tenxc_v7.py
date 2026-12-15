@@ -193,6 +193,40 @@ def _ensure_v7_bindings():
             ctypes.c_void_p,  # out_vt
         ]
         L.ldft_test_v7_ueg.restype = ctypes.c_int
+    if hasattr(L, "ldft_system_tenxc_v7_derivatives"):
+        L.ldft_system_tenxc_v7_derivatives.argtypes = [
+            ctypes.c_void_p,  # s
+            ctypes.c_int,     # sex_mode
+            ctypes.c_int,     # lr_mode
+            ctypes.c_int,     # mr_mode
+            ctypes.c_int,     # rse_mode
+            ctypes.c_int,     # ncore
+            ctypes.c_int,     # max_sex_iter
+            ctypes.c_double,  # etol
+            ctypes.c_double,  # gtol
+            ctypes.c_double,  # omega_x
+            ctypes.c_double,  # omega_lo
+            ctypes.c_double,  # omega_hi
+            ctypes.c_double,  # a_sr
+            ctypes.c_double,  # alpha_mr
+            ctypes.c_double,  # c_s
+            ctypes.c_double,  # vtau_floor
+            ctypes.c_int,     # nomega
+            ctypes.c_double,  # pcut_sigma
+            ctypes.c_int,     # n_mu
+            ctypes.c_int,     # use_isdf_pi
+            ctypes.c_int,     # flags
+            ctypes.c_int,     # want_forces
+            ctypes.c_int,     # want_stress
+            ctypes.c_double,  # cg_tol
+            ctypes.c_int,     # max_cg_iter
+            ctypes.c_void_p,  # values[37]
+            ctypes.c_void_p,  # counts[14]
+            ctypes.c_void_p,  # forces_out[natoms * 3]
+            ctypes.c_void_p,  # stress_out[9]
+            ctypes.c_void_p,  # diag_out[4]
+        ]
+        L.ldft_system_tenxc_v7_derivatives.restype = ctypes.c_int
     _V7_CONFIGURED = True
     return L
 
@@ -228,6 +262,7 @@ def periodic_tenxc_v7(
     include_head_wings: bool = True,
     include_exx_velocity: bool = False,
     include_exx_quadrupole: bool = True,
+    polish_bands: bool = False,
 ) -> dict[str, Any]:
     """Evaluate native GPU Periodic Plane-Wave TenXC v7.1 on a converged ``System`` (Ha/cell).
 
@@ -282,6 +317,7 @@ def periodic_tenxc_v7(
         (1 if include_head_wings else 0)
         | (2 if include_exx_velocity else 0)
         | (4 if include_exx_quadrupole else 0)
+        | (8 if polish_bands else 0)
     )
 
     values = np.empty(len(_VALUE_NAMES), dtype=np.float64)
@@ -366,6 +402,165 @@ def periodic_tenxc_v7_tm(
     """
     kwargs.setdefault("mr_mode", "ring")
     return periodic_tenxc_v7(sys_obj, omega_hi=omega_hi, alpha_mr=alpha_mr, **kwargs)
+
+
+def periodic_tenxc_v7_derivatives(
+    sys_obj,
+    *,
+    sex_mode: str = "frozen",
+    lr_mode: str = "pgg_ueg",
+    mr_mode: str = "none",
+    rse_mode: str = "resum",
+    ncore: int = 0,
+    max_sex_iter: int | None = None,
+    etol: float = 1.0e-7,
+    gtol: float = 1.0e-5,
+    omega_x: float = 0.40,
+    omega_lo: float = 0.45,
+    omega_hi: float = 2.20,
+    a_sr: float = 0.25,
+    alpha_mr: float = 1.0,
+    c_s: float = 1.0,
+    vtau_floor: float = -0.9,
+    nomega: int = 16,
+    pcut_sigma: float = 9.0,
+    n_mu: int = 0,
+    use_isdf_pi: str | bool | None = "fft",
+    include_head_wings: bool = True,
+    include_exx_velocity: bool = False,
+    include_exx_quadrupole: bool = True,
+    want_forces: bool = True,
+    want_stress: bool = True,
+    cg_tol: float = 1.0e-11,
+    max_cg_iter: int = 200,
+) -> dict[str, Any]:
+    """Exact analytic nuclear forces (Ha/Bohr) and Cauchy stress (Ha/Bohr^3) for Periodic TenXC v7.
+
+    Scope (PLAN.md §5.5): closed-shell insulating periodic cells (``nspin=1``, ``smearing="none"``,
+    ``symmetry=False``, norm-conserving reciprocal projectors, pure FP64), ``sex_mode="frozen"``,
+    ``mr_mode="none"``, ``lr_mode in {"drpa", "pgg_ueg", "iso_pgg"}``, ``rse_mode in {"resum", "pt2"}``,
+    optional ``q->0`` head/wings and LR-EXX quadrupole, and any norm-conserving parent XC (LDA/PBE/r2SCAN,
+    with or without NLCC).
+    """
+    if sex_mode not in _SEX_MODE_MAP:
+        raise ValueError(f"sex_mode must be one of {sorted(_SEX_MODE_MAP)}, got {sex_mode!r}")
+    if lr_mode not in _LR_MODE_MAP:
+        raise ValueError(f"lr_mode must be one of {sorted(_LR_MODE_MAP)}, got {lr_mode!r}")
+    if mr_mode not in _MR_MODE_MAP:
+        raise ValueError(f"mr_mode must be one of {sorted(_MR_MODE_MAP)}, got {mr_mode!r}")
+    if rse_mode not in _RSE_MODE_MAP:
+        raise ValueError(f"rse_mode must be one of {sorted(_RSE_MODE_MAP)}, got {rse_mode!r}")
+
+    sex_code = _SEX_MODE_MAP[sex_mode]
+    lr_code = _LR_MODE_MAP[lr_mode]
+    mr_code = _MR_MODE_MAP[mr_mode]
+    rse_code = _RSE_MODE_MAP[rse_mode]
+    if max_sex_iter is None:
+        max_sex_iter = 0 if sex_code == 0 else (1 if sex_code == 1 else 5)
+    ncore_i = _validate_nonneg_int("ncore", ncore)
+    max_iter_i = _validate_nonneg_int("max_sex_iter", max_sex_iter)
+    nomega_i = _validate_nonneg_int("nomega", nomega)
+    nmu_i = _validate_nonneg_int("n_mu", n_mu)
+    if nomega_i < 4:
+        raise ValueError(f"nomega must be >= 4, got {nomega_i}")
+
+    if use_isdf_pi is None or use_isdf_pi == "auto":
+        isdf_pi_code = -1
+    elif isinstance(use_isdf_pi, bool):
+        isdf_pi_code = 1 if use_isdf_pi else 0
+    elif isinstance(use_isdf_pi, str) and use_isdf_pi in _ISDF_PI_MAP:
+        isdf_pi_code = _ISDF_PI_MAP[use_isdf_pi]
+    else:
+        raise ValueError(f"use_isdf_pi must be 'auto', 'fft', 'isdf', bool, or None; got {use_isdf_pi!r}")
+
+    flags = (
+        (1 if include_head_wings else 0)
+        | (2 if include_exx_velocity else 0)
+        | (4 if include_exx_quadrupole else 0)
+    )
+
+    nat = len(sys_obj.atom_species)
+    values = np.empty(len(_VALUE_NAMES), dtype=np.float64)
+    counts = np.empty(len(_COUNT_NAMES), dtype=np.intc)
+    forces = np.empty((nat, 3), dtype=np.float64) if want_forces else None
+    stress = np.empty((3, 3), dtype=np.float64) if want_stress else None
+    diag = np.empty(4, dtype=np.float64)
+
+    L = _ensure_v7_bindings()
+    check(
+        L.ldft_system_tenxc_v7_derivatives(
+            sys_obj._h,
+            sex_code,
+            lr_code,
+            mr_code,
+            rse_code,
+            ncore_i,
+            max_iter_i,
+            ctypes.c_double(etol),
+            ctypes.c_double(gtol),
+            ctypes.c_double(omega_x),
+            ctypes.c_double(omega_lo),
+            ctypes.c_double(omega_hi),
+            ctypes.c_double(a_sr),
+            ctypes.c_double(alpha_mr),
+            ctypes.c_double(c_s),
+            ctypes.c_double(vtau_floor),
+            nomega_i,
+            ctypes.c_double(pcut_sigma),
+            nmu_i,
+            isdf_pi_code,
+            flags,
+            int(bool(want_forces)),
+            int(bool(want_stress)),
+            ctypes.c_double(cg_tol),
+            int(max_cg_iter),
+            ptr(values),
+            ptr(counts),
+            ptr(forces) if forces is not None else ctypes.c_void_p(0),
+            ptr(stress) if stress is not None else ctypes.c_void_p(0),
+            ptr(diag),
+        )
+    )
+
+    out: dict[str, Any] = {
+        **dict(zip(_VALUE_NAMES, values.tolist())),
+        **dict(zip(_COUNT_NAMES, counts.tolist())),
+    }
+    out["eps_inf_rpa"] = (out.pop("eps_inf_rpa_x"), out.pop("eps_inf_rpa_y"), out.pop("eps_inf_rpa_z"))
+    out["eps_inf_px"] = (out.pop("eps_inf_px_x"), out.pop("eps_inf_px_y"), out.pop("eps_inf_px_z"))
+    out["omega_p2"] = (out.pop("omega_p2_x"), out.pop("omega_p2_y"), out.pop("omega_p2_z"))
+    flags_used = out["flags_used"]
+    parent_converged = bool(flags_used & 4)
+    status_code = int(out.pop("sex_status_code"))
+    stop_code = int(out.pop("sex_stop_reason_code"))
+    rank_code = int(out.pop("isdf_rank_status_code"))
+    out["is_metal"] = bool(flags_used & 1)
+    out["used_isdf_pi"] = bool(flags_used & 2)
+    out["parent_converged"] = parent_converged
+    out["sex_status"] = _SEX_STATUS_NAMES.get(status_code, f"unknown({status_code})")
+    out["sex_converged"] = None if sex_code != 2 else (status_code == 2)
+    out["sex_stop_reason"] = _SEX_STOP_REASON_NAMES.get(stop_code, f"unknown({stop_code})")
+    out["sex_iters"] = out["sex_iterations"]
+    out["isdf_rank_status"] = _ISDF_RANK_STATUS_NAMES.get(rank_code, f"unknown({rank_code})")
+    out["sex_mode"] = sex_mode
+    out["lr_mode"] = lr_mode
+    out["mr_mode"] = mr_mode
+    out["rse_mode"] = rse_mode
+    out["omega_x"] = float(omega_x)
+    out["omega_lo"] = float(omega_lo)
+    out["omega_hi"] = float(omega_hi)
+    out["a_sr"] = float(a_sr)
+    out["alpha_mr"] = float(alpha_mr)
+    out["converged"] = bool(parent_converged and (out["sex_converged"] is not False))
+    if forces is not None:
+        out["forces"] = forces
+    if stress is not None:
+        out["stress"] = stress
+    out["sternheimer_iters"] = int(round(diag[0]))
+    out["sternheimer_res"] = float(diag[1])
+    out["dfpt_iters"] = int(round(diag[2]))
+    out["dfpt_res"] = float(diag[3])
+    return out
 
 
 def _eval_v7_ueg_cpp(

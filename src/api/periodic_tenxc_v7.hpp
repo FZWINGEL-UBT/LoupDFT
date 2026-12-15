@@ -40,6 +40,8 @@ struct TenXcV7Options {
   bool include_head_wings = true;
   bool include_exx_velocity = false;
   bool include_exx_quadrupole = true;
+  bool polish_bands = false;  // polish all nb KS bands (incl. empty bands) to strict eigenstate convergence
+  std::vector<int> fixed_isdf_idx;  // optional pinned ISDF grid indices for smooth fixed-rank trajectories/FD
 };
 
 struct TenXcV7Result {
