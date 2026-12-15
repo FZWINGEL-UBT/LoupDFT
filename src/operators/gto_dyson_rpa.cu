@@ -6486,7 +6486,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
                 ? (2ULL * ne2_f_b + (ozaki_enabled(dev) && ne <= 6144 ? 1ULL : 3ULL) * ne2_d_b + (16ULL << 20))
                 : 0ULL;
         const std::size_t non_batch =
-            std::max({kNovScratchCapBytes, use_tiled ? (one_occ_bytes + (128ULL << 20)) : 0ULL, log_rpa_min}) +
+            std::max<std::size_t>({kNovScratchCapBytes, use_tiled ? (one_occ_bytes + (128ULL << 20)) : 0ULL, log_rpa_min}) +
             (64ULL << 20);
         const std::size_t per_w_f32 =
             ksub.active ? (ne2_f_b + 2ULL * static_cast<std::size_t>(ksub.r_k) * ksub.r_k * sizeof(float))
@@ -6874,7 +6874,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
     } else if (do_mros_ring_diff || do_mros_log_rpa) {
       const auto t_mr0 = Clock::now();
       symmetrize_inplace(dev, ne, d_v_hi);
-      vfac_mr.build(dev, ne, d_v_hi, false, use_f32, /*need_f64=*/!fast_f32_dyson);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
       dev.sync();
       t_ring_acc += elapsed_s(t_mr0);
     }
@@ -7216,7 +7216,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
     } else if (do_mros_ring_diff || do_mros_log_rpa) {
       const auto t_mr0 = Clock::now();
       symmetrize_inplace(dev, ne, d_v_hi);
-      vfac_mr.build(dev, ne, d_v_hi, false, use_f32, /*need_f64=*/!fast_f32_dyson);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
       dev.sync();
       t_ring_acc += elapsed_s(t_mr0);
     }
@@ -7619,7 +7619,7 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
     } else if (do_mros_ring_diff || do_mros_log_rpa) {
       const auto t_mr0 = Clock::now();
       symmetrize_inplace(dev, ne, d_v_hi);
-      vfac_mr.build(dev, ne, d_v_hi, false, use_f32, /*need_f64=*/!fast_f32_dyson);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
       dev.sync();
       t_ring_acc += elapsed_s(t_mr0);
     }
