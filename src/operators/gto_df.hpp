@@ -252,6 +252,12 @@ class GtoDf {
   void grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int nv_a, const double* b0_a,
                      const double* gam0_a, const double* co_b, int noc_b, const double* cv_b, int nv_b,
                      const double* b0_b, const double* gam0_b, double* h_ao, double* h_aux);
+  // Non-separable 3-center + 2-center DF nuclear gradient for AO-LS-THC (Song & Martinez, JCP 147, 161723 (2017)):
+  // d_x_ao (nao x nmu col-major), d_e_bar (naux x nmu col-major = dE/dE_mat),
+  // d_l_j_aux (naux x naux symmetric = 0.5*(Theta @ d_dtheta^T + d_dtheta @ Theta^T)), device;
+  // h_ao (3 x nao), h_aux (3 x naux), device, overwritten (uncompressed DF only).
+  void grad_corr_thc(const double* d_x_ao, int nmu, const double* d_e_bar, const double* d_l_j_aux, double* h_ao,
+                     double* h_aux);
 
   struct DevBasis {
     Shell* shells = nullptr;

@@ -73,6 +73,13 @@ struct GtoXc {
 std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const double* points, int* order);
 void becke_weights(Device& dev, int natm, const double* atoms, const double* radii, int n,
                    const double* points, const int* owner, double* weights);
+// Accumulate Becke partition weight nuclear gradient d/dR_K sum_g w_g f_g into device d_gacc (3 * natm).
+// d_pts: device 4 * npoints [x,y,z,w]; d_owner: device npoints; d_vol: device npoints (unpartitioned quadrature
+// volumes); d_f: device npoints (dE/dw_g); h_atoms: host 3 * natm (Bohr); h_radii_a: host natm * natm (same table
+// as GtoGrid::xc_grad, Becke 1988 / Treutler-Ahlrichs 1995).
+void accum_becke_weight_grad(Device& dev, int npoints, const double* d_pts, const int* d_owner,
+                             const double* d_vol, const double* d_f, int natm, const double* h_atoms,
+                             const double* h_radii_a, double* d_gacc);
 
 class GtoGrid {
  public:

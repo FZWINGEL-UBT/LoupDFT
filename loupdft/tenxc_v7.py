@@ -154,7 +154,36 @@ def _bind_v7_api(c_lib):
             [
                 vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
                 cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
-                dp, dp, dp, dp, dp, dp, dp, dp, dp,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v7_nmr_response_ex": (
+            [
+                vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v7_pgg_grad_rks": (
+            [
+                vp, dp, ci, dp, ci, ip, dp, ci, dp, ip, ip, dp, cd, ci, cd, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v7_pgg_nmr_rks": (
+            [
+                vp, dp, ci, dp, dp, dp, ci, cd, ci, cd, ci, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_thc_v7_response_rks": (
+            [
+                vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
+                ip, dp, ci, dp, ip,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
             ],
             ci,
         ),
@@ -1342,7 +1371,7 @@ class TenXCV7:
             time.perf_counter() - t0
         )
 
-    def _estimate_fit_x_resident_bytes(self, room_b: int) -> tuple[int, int, int, int, int]:
+    def _estimate_fit_x_resident_bytes(self, room_b: int, *, for_response: bool = False) -> tuple[int, int, int, int, int]:
         """Return (resident_x, b_eff_x, work_x, stage_x, unpack_x_mb) using screened pairs & compressed rank."""
         n = int(self.mol.nao)
         ncart = int(self.mol.nao_cart())
@@ -1356,6 +1385,8 @@ class TenXCV7:
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         if user_unpack:
             unpack_x_mb = int(float(user_unpack))
+        elif for_response:
+            unpack_x_mb = 128 if n <= 150 else 256
         else:
             unpack_x_mb = 256 if (n >= 500 and room_b >= (8 << 30)) else 128
         unpack_x_mb = max(16, unpack_x_mb)
@@ -1371,8 +1402,9 @@ class TenXCV7:
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
         build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
         k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
+        resp_scr = (2 * cubic + u_bytes + (256 << 20)) if for_response else 0
         stage_x = 2 * rcol_x * pblk_x
-        work_x = w_bytes + by_bytes + max(build_scr, k_scr) + 16 * n * n + (64 << 20)
+        work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
         b_eff_x = rcol_x * naux_eff_x + row_map_x
         return b_eff_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
 
@@ -1514,7 +1546,8 @@ class TenXCV7:
         if want_resp:
             nbuf_b = aux_j * nocc_act * nvirt_act * 8
             giao_peak_b = 2 * cubic_j + u_bytes + (256 << 20)
-            nmr_peak_b = 34 * nbuf_b + 24 * ne2_b + (256 << 20)
+            # Streamed v7_nmr_response_rks holds at most 19*nbuf (8 top-level + 11 Part B) + ~24*ne2
+            nmr_peak_b = 21 * nbuf_b + 24 * ne2_b + (256 << 20)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
                 resp_cap = max(giao_peak_b, int(0.80 * room_b) - b_j_est - w_bytes - (256 << 20))
@@ -1599,28 +1632,8 @@ class TenXCV7:
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         free_b, _, room_b = _gpu_room_bytes(-1)
 
-        if use_response:
-            unpack_mb = int(float(user_unpack)) if user_unpack else (128 if n <= 150 else 256)
-            self._unpack_x_mb = max(16, unpack_mb)
-            env_x = {} if user_unpack else {"LOUPDFT_GTO_UNPACK_MB": str(self._unpack_x_mb)}
-            with _scoped_env(env_x):
-                self.fit_x = DensityFit(
-                    self.mol,
-                    self.auxmol_x,
-                    fit_method="dense",
-                    omega=self.omega_x,
-                    grid_gib=0.0,
-                    compress=self.lr_compress,
-                    _require_stored=True,
-                    _wfit_pre=self._wfit_x_cache,
-                    _np_res=self._np_res_x,
-                )
-            self._fit_x_arena_bytes = int(self.fit_x.arena_stats()["capacity"])
-            self._fit_x_response_ready = True
-            return
-
         resident_x, b_eff, work_x, stage_bytes, unpack_x_mb = self._estimate_fit_x_resident_bytes(
-            max(room_b, free_b)
+            max(room_b, free_b), for_response=use_response
         )
         self._unpack_x_mb = unpack_x_mb
         u_cap = self._unpack_x_mb << 20
@@ -1675,13 +1688,13 @@ class TenXCV7:
                 grid_gib=0.0,
                 compress=self.lr_compress,
                 _require_stored=True,
-                _need_cubic=False,
+                _need_cubic=bool(use_response),
                 _unpack_mb=self._unpack_x_mb,
                 _wfit_pre=self._wfit_x_cache,
                 _np_res=self._np_res_x,
             )
         self._fit_x_arena_bytes = int(arena_gib_x * _GIB)
-        self._fit_x_response_ready = False
+        self._fit_x_response_ready = bool(use_response)
 
     def _ensure_fit_x(self, *, for_response: bool = True) -> None:
         """Lazily (re)build `fit_x` (and ensure response headroom on `fit_j` when needed for grad/NMR)."""
@@ -3153,18 +3166,27 @@ class TenXCV7:
 
     def giao_shielding(self, **kwargs):
         """Native GPU GIAO NMR shielding tensors (natm, 3, 3) ppm for TenXC v7."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         from .tenxc_v7_nmr import giao_shielding
 
         return giao_shielding(self, **kwargs)
 
     def nuc_grad_scf(self, **kwargs) -> np.ndarray:
         """Tier-1 exact analytic GPU nuclear gradient (natm, 3) Ha/Bohr of TenXC v7 GKS-SCF energy."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         from .tenxc_v7_grad import nuc_grad_scf
 
         return nuc_grad_scf(self, **kwargs)
 
     def nuc_grad(self, *, correlated: bool = True, **kwargs):
         """Native GPU analytic nuclear gradient (natm, 3) Ha/Bohr of TenXC v7 (Tier-1 SCF or Tier-2 correlated)."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         if not correlated:
             return self.nuc_grad_scf(**kwargs)
         from .tenxc_v7_grad import nuc_grad_correlated

@@ -38,11 +38,11 @@ import warnings
 import numpy as np
 
 from ._lib import lib as _raw_lib
-from .gto import _opt_ptr, _ptr
+from .gto import ThcFit, _opt_ptr, _ptr, build_thc_grid_with_meta
 from .gto_grad import _atom_of, _one_electron_and_nuc_grad, becke_radii_table
 from .tenxc import imaginary_freq_quadrature, num_core_orbitals
 from .tenxc_grad import _accum_fit_lagrangian_spin, _k_sym_dense, _pcg_single
-from .tenxc_v7 import _bind_v7_api, _check_v7, _v7_corr_rks
+from .tenxc_v7 import _bind_v7_api, _check_v7, _thc_v7_corr_rks, _v7_corr_rks
 
 
 def _validate_v7_grad(tx) -> None:
@@ -253,6 +253,12 @@ def _v7_nmr_response_grad_rks(
     mr_mode_int: int = 0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
+    fn_ex = getattr(c_lib, "ldft_gto_v7_nmr_response_ex", None)
+    fn = fn_ex if fn_ex is not None else getattr(c_lib, "ldft_gto_v7_nmr_response", None)
+    if fn is None:
+        raise NotImplementedError(
+            "ldft_gto_v7_nmr_response is not compiled in this libloupdft.so; rebuild with gto_v7_nmr support"
+        )
     co_f = np.asfortranarray(co_full, dtype=np.float64)
     cv_f = np.asfortranarray(cv, dtype=np.float64)
     eo = np.ascontiguousarray(eo_act, dtype=np.float64)
@@ -268,13 +274,14 @@ def _v7_nmr_response_grad_rks(
     gam0 = np.zeros((naux, noc, nv), dtype=np.float64)
     m_v_lo = np.zeros((naux, naux), dtype=np.float64)
     m_v_hi = np.zeros((naux, naux), dtype=np.float64)
+    m_k_aux = np.zeros((naux, naux), dtype=np.float64)
     out_e = np.zeros(4, dtype=np.float64)
 
     if int(mr_mode_int) != 0:
-        fn = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
-        if fn is None:
+        fn_v8 = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
+        if fn_v8 is None:
             raise NotImplementedError("ldft_gto_v8_nmr_response is not compiled in this libloupdft.so")
-        rc = fn(
+        rc = fn_v8(
             fit_j._h,
             _opt_ptr(co_f),
             int(co_f.shape[1]),
@@ -312,16 +319,12 @@ def _v7_nmr_response_grad_rks(
             None,
             _opt_ptr(m_v_lo),
             _opt_ptr(m_v_hi),
+            _opt_ptr(m_k_aux),
             _ptr(out_e),
         )
         _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
     else:
-        fn = getattr(c_lib, "ldft_gto_v7_nmr_response", None)
-        if fn is None:
-            raise NotImplementedError(
-                "ldft_gto_v7_nmr_response is not compiled in this libloupdft.so; rebuild with gto_v7_nmr support"
-            )
-        rc = fn(
+        args = [
             fit_j._h,
             _opt_ptr(co_f),
             int(co_f.shape[1]),
@@ -358,10 +361,227 @@ def _v7_nmr_response_grad_rks(
             None,
             _opt_ptr(m_v_lo),
             _opt_ptr(m_v_hi),
-            _ptr(out_e),
+        ]
+        if fn_ex is not None:
+            args.append(_opt_ptr(m_k_aux))
+        args.append(_ptr(out_e))
+        rc = fn(*args)
+        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response_ex" if fn_ex is not None else "ldft_gto_v7_nmr_response")
+    return p0_oo, p0_vv, gam0, m_v_lo, m_v_hi, m_k_aux, out_e
+
+
+def _thc_v7_response_grad_rks(
+    fit_j,
+    thc_j: ThcFit,
+    co_full: np.ndarray,
+    ncore: int,
+    cv: np.ndarray,
+    eo_act: np.ndarray,
+    ev: np.ndarray,
+    pts: np.ndarray,
+    omegas: np.ndarray,
+    weights: np.ndarray,
+    *,
+    omega_lo: float,
+    omega_hi: float,
+    c_mr_os: float,
+    sigma2: float,
+    fxc_mode: int,
+    pgg_rho_cut: float,
+    ralda_mode: int,
+    include_dyson: bool,
+    include_mros: bool,
+    ozaki_slices: int = 0,
+    mr_mode_int: int = 0,
+    thc_owner: np.ndarray | None = None,
+    thc_vol: np.ndarray | None = None,
+    atoms: np.ndarray | None = None,
+    ao_atom: np.ndarray | None = None,
+    need_grad: bool = True,
+):
+    """Smooth C^inf AO-LS-THC TenXC v7 analytic nuclear-gradient response (Song & Martinez, JCP 147, 161723 (2017))."""
+    c_lib = _bind_v7_api(_raw_lib())
+    fn = getattr(c_lib, "ldft_gto_thc_v7_response_rks", None)
+    if fn is None:
+        raise NotImplementedError(
+            "ldft_gto_thc_v7_response_rks is not compiled in this libloupdft.so; rebuild with THC v7 response support"
         )
-        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
-    return p0_oo, p0_vv, gam0, m_v_lo, m_v_hi, out_e
+    co_f = np.asfortranarray(co_full, dtype=np.float64)
+    cv_f = np.asfortranarray(cv, dtype=np.float64)
+    eo = np.ascontiguousarray(eo_act, dtype=np.float64)
+    evc = np.ascontiguousarray(ev, dtype=np.float64)
+    p = np.ascontiguousarray(pts, dtype=np.float64)
+    om = np.ascontiguousarray(omegas, dtype=np.float64)
+    wt = np.ascontiguousarray(weights, dtype=np.float64)
+
+    nao = int(co_f.shape[0])
+    nocc_full = int(co_f.shape[1])
+    noc = nocc_full - int(ncore)
+    nv = int(cv_f.shape[1])
+    naux = int(fit_j.naux)
+    naux_raw = int(fit_j.naux_raw) if hasattr(fit_j, "naux_raw") else naux
+
+    p0_oo = np.zeros((noc, noc), dtype=np.float64)
+    p0_vv = np.zeros((nv, nv), dtype=np.float64)
+    l0_ai = np.zeros((nv, nocc_full), dtype=np.float64) if need_grad else None
+    l0_ic = np.zeros((noc, int(ncore)), dtype=np.float64) if (need_grad and ncore > 0) else None
+    x_oo_act = np.zeros((noc, noc), dtype=np.float64) if need_grad else None
+    y_ov = np.zeros((nocc_full, nv), dtype=np.float64) if need_grad else None
+    y_vv = np.zeros((nv, nv), dtype=np.float64) if need_grad else None
+    m_v_lo = np.zeros((naux, naux), dtype=np.float64) if need_grad else None
+    m_v_hi = np.zeros((naux, naux), dtype=np.float64) if need_grad else None
+    m_k_aux = np.zeros((naux, naux), dtype=np.float64) if need_grad else None
+    l_j_aux = np.zeros((naux, naux), dtype=np.float64) if need_grad else None
+
+    if need_grad:
+        ow = np.ascontiguousarray(thc_owner, dtype=np.int32)
+        vo = np.ascontiguousarray(thc_vol, dtype=np.float64)
+        at = np.ascontiguousarray(atoms, dtype=np.float64)
+        aoa = np.ascontiguousarray(ao_atom, dtype=np.int32)
+        natm = int(at.shape[0])
+        grad_df_ao = np.zeros((nao, 3), dtype=np.float64, order="F")
+        grad_df_aux = np.zeros((naux_raw, 3), dtype=np.float64, order="F")
+        grad_thc_atoms = np.zeros((natm, 3), dtype=np.float64)
+    else:
+        ow = vo = at = aoa = None
+        natm = 0
+        grad_df_ao = grad_df_aux = grad_thc_atoms = None
+    out_e = np.zeros(4, dtype=np.float64)
+
+    rc = fn(
+        fit_j._h,
+        thc_j._require_handle(),
+        _opt_ptr(co_f),
+        nocc_full,
+        int(ncore),
+        _opt_ptr(cv_f),
+        nv,
+        _opt_ptr(eo),
+        _opt_ptr(evc),
+        None,
+        None,
+        None,
+        _opt_ptr(p),
+        int(p.shape[0]),
+        _opt_ptr(om),
+        _opt_ptr(wt),
+        int(om.size),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        float(sigma2),
+        int(fxc_mode),
+        float(pgg_rho_cut),
+        int(ralda_mode),
+        1 if include_dyson else 0,
+        1 if include_mros else 0,
+        0,  # need_mag = 0
+        int(ozaki_slices),
+        int(mr_mode_int),
+        _opt_ptr(ow, "i"),
+        _opt_ptr(vo),
+        natm,
+        _opt_ptr(at),
+        _opt_ptr(aoa, "i"),
+        _opt_ptr(p0_oo),
+        _opt_ptr(p0_vv),
+        _opt_ptr(l0_ai),
+        _opt_ptr(l0_ic),
+        _opt_ptr(x_oo_act),
+        _opt_ptr(y_ov),
+        _opt_ptr(y_vv),
+        None,
+        None,
+        None,
+        None,
+        _opt_ptr(m_v_lo),
+        _opt_ptr(m_v_hi),
+        _opt_ptr(m_k_aux),
+        _opt_ptr(l_j_aux),
+        _opt_ptr(grad_df_ao),
+        _opt_ptr(grad_df_aux),
+        _opt_ptr(grad_thc_atoms),
+        _ptr(out_e),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_thc_v7_response_rks")
+    if l0_ic is None and need_grad:
+        l0_ic = np.zeros((noc, 0), dtype=np.float64)
+    return (
+        p0_oo,
+        p0_vv,
+        l0_ai,
+        l0_ic,
+        x_oo_act,
+        y_ov,
+        y_vv,
+        m_v_lo,
+        m_v_hi,
+        m_k_aux,
+        l_j_aux,
+        grad_df_ao,
+        grad_df_aux,
+        grad_thc_atoms,
+        out_e,
+    )
+
+
+def _v7_pgg_grad_rks(
+    fit_j,
+    co_full: np.ndarray,
+    pts: np.ndarray,
+    owner: np.ndarray,
+    vol: np.ndarray,
+    atoms: np.ndarray,
+    ao_atom: np.ndarray,
+    aux_atom: np.ndarray,
+    radii_a: np.ndarray,
+    *,
+    omega_lo: float,
+    fxc_mode: int,
+    pgg_rho_cut: float,
+    g_k_aux: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact GPU analytic orbital (nao x nocc) & explicit nuclear (natm x 3) derivatives of Tr[G_K F_x^PGG]."""
+    c_lib = _bind_v7_api(_raw_lib())
+    fn = getattr(c_lib, "ldft_gto_v7_pgg_grad_rks", None)
+    if fn is None:
+        raise NotImplementedError(
+            "ldft_gto_v7_pgg_grad_rks is not compiled in this libloupdft.so; rebuild with PGG gradient support"
+        )
+    co_f = np.asfortranarray(co_full, dtype=np.float64)
+    p = np.ascontiguousarray(pts, dtype=np.float64)
+    ow = np.ascontiguousarray(owner, dtype=np.int32)
+    vo = np.ascontiguousarray(vol, dtype=np.float64)
+    at = np.ascontiguousarray(atoms, dtype=np.float64)
+    aoa = np.ascontiguousarray(ao_atom, dtype=np.int32)
+    auxa = np.ascontiguousarray(aux_atom, dtype=np.int32)
+    ra = np.ascontiguousarray(radii_a, dtype=np.float64)
+    gk = np.ascontiguousarray(0.5 * (g_k_aux + g_k_aux.T), dtype=np.float64)
+    natm = int(at.shape[0])
+    v_pgg = np.zeros((int(co_f.shape[0]), int(co_f.shape[1])), dtype=np.float64, order="F")
+    de_pgg = np.zeros((natm, 3), dtype=np.float64)
+    rc = fn(
+        fit_j._h,
+        _opt_ptr(co_f),
+        int(co_f.shape[1]),
+        _opt_ptr(p),
+        int(p.shape[0]),
+        _ptr(ow, "i"),
+        _ptr(vo),
+        natm,
+        _ptr(at),
+        _ptr(aoa, "i"),
+        _ptr(auxa, "i"),
+        _ptr(ra),
+        float(omega_lo),
+        int(fxc_mode),
+        float(pgg_rho_cut),
+        _opt_ptr(gk),
+        _opt_ptr(v_pgg),
+        _ptr(de_pgg),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_v7_pgg_grad_rks")
+    return np.ascontiguousarray(v_pgg), de_pgg
 
 
 def _get_w_col(fit_j) -> np.ndarray:
@@ -409,22 +629,76 @@ def _quad_endpoint_derivs_rks(
     do_mros_ring: bool,
     ralda_mode: int,
     b0_ia: np.ndarray | None = None,
+    thc_j: ThcFit | None = None,
 ):
     """Exact scalar chain-rule derivatives (dE/d(dmin), dE/d(dmax)) for adaptive frequency grid.
 
     Covers LR-Dyson (when `do_dyson=True`) and MR-OS-Ring (when `do_mros_ring=True`), both of which
     integrate over `(omegas, weights) = imaginary_freq_quadrature(nomega, dmin, dmax)`.
     """
-    h_lo = 1.0e-5 * dmin
-    h_hi = 1.0e-5 * dmax
+    h_lo = 1.0e-3 * dmin
+    h_hi = 1.0e-3 * dmax
     corr_omega_hi = float(getattr(tx, "_corr_omega_hi", tx.omega_hi))
     corr_sigma2 = float(getattr(tx, "_corr_sigma2", tx.sigma2))
     corr_mr_weight = float(getattr(tx, "_corr_mr_weight", tx.c_mr_os))
     mr_mode_int = int(getattr(tx, "_v8_mr_mode_int", 0))
-    use_fast_corr = (not do_dyson) or (tx.fxc_mode == -1) or (ralda_mode == 1)
+    use_fast_corr = (not do_dyson) or (tx.fxc_mode == -1) or (ralda_mode == 2)
 
     def _eval(lo, hi):
         om, wt = imaginary_freq_quadrature(tx.nomega, lo, hi)
+        if thc_j is not None:
+            if use_fast_corr:
+                res = _thc_v7_corr_rks(
+                    tx.fit_j,
+                    thc_j,
+                    co_full,
+                    ncore,
+                    cv,
+                    eo_act,
+                    ev,
+                    tx._dyson_pts,
+                    tx.omega_lo,
+                    corr_omega_hi if do_mros_ring else 0.0,
+                    corr_sigma2,
+                    om,
+                    wt,
+                    ozaki_slices=0,
+                    fxc_mode=tx.fxc_mode if do_dyson else -1,
+                    pgg_rho_cut=tx.pgg_rho_cut,
+                    mr_mode_int=mr_mode_int if do_mros_ring else 0,
+                )
+                e_val = float(res["ec_dyson"]) if do_dyson else 0.0
+                if do_mros_ring:
+                    e_val += corr_mr_weight * float(res["ec_mr_os"])
+                return e_val
+            *_, out_e = _thc_v7_response_grad_rks(
+                tx.fit_j,
+                thc_j,
+                co_full,
+                ncore,
+                cv,
+                eo_act,
+                ev,
+                tx._dyson_pts,
+                om,
+                wt,
+                omega_lo=tx.omega_lo,
+                omega_hi=corr_omega_hi if do_mros_ring else 0.0,
+                c_mr_os=corr_mr_weight if do_mros_ring else 0.0,
+                sigma2=corr_sigma2,
+                fxc_mode=tx.fxc_mode,
+                pgg_rho_cut=tx.pgg_rho_cut,
+                ralda_mode=ralda_mode,
+                include_dyson=do_dyson,
+                include_mros=do_mros_ring,
+                ozaki_slices=0,
+                mr_mode_int=mr_mode_int if do_mros_ring else 0,
+                need_grad=False,
+            )
+            e_val = float(out_e[0]) if do_dyson else 0.0
+            if do_mros_ring:
+                e_val += corr_mr_weight * float(out_e[1])
+            return e_val
         if use_fast_corr:
             res = _v7_corr_rks(
                 tx.fit_j,
@@ -449,7 +723,7 @@ def _quad_endpoint_derivs_rks(
                 e_val += corr_mr_weight * float(res["ec_mr_os"])
             return e_val
         b0 = b0_ia if b0_ia is not None else tx.fit_j.mo_tensor(co_full[:, ncore:], cv).transpose(2, 0, 1).copy()
-        _, _, _, _, _, out_e = _v7_nmr_response_grad_rks(
+        _, _, _, _, _, _, out_e = _v7_nmr_response_grad_rks(
             tx.fit_j,
             co_full,
             ncore,
@@ -602,7 +876,9 @@ def nuc_grad_correlated(
     *,
     include_dyson: bool = True,
     include_mros: bool = True,
-    ralda_mode: int = 0,
+    ralda_mode: int = 2,
+    use_thc: bool | None = None,
+    thc_grid_level: int | None = None,
     tol: float = 1e-9,
     max_cycle: int = 80,
     timings: dict | None = None,
@@ -612,13 +888,13 @@ def nuc_grad_correlated(
 ):
     """Tier-2 native GPU analytic nuclear gradient (natm, 3) Ha/Bohr of closed-shell RKS TenXC v7.
 
-    Exact to < 1e-7 Ha/Bohr vs central finite differences for:
-      - OS-MP2_diff (`mr_mode="diff", include_dyson=False, include_mros=True`),
-      - MR-OS-Ring (`mr_mode="ring", include_dyson=False, include_mros=True`),
-      - LR-dRPA + OS-MP2_diff / MR-OS-Ring / none (`fxc_mode="drpa", include_dyson=True`).
-    For `fxc_mode != "drpa"` (e.g. `iso_pgg` / `full_pgg`), includes the exact J-metric 2c/3c, Dyson W_c0,
-    and Z-vector terms, while noting that the explicit grid nuclear/density derivative of F_x^PGG (dF_x^PGG/dR
-    and dF_x^PGG/dD) is omitted.
+    Exact to <= 1e-7 Ha/Bohr vs central finite differences for:
+      - Flagship `Iso-PGG` (`fxc_mode='iso_pgg'`) and `Full-PGG` (`fxc_mode='full_pgg'`) with `ralda_mode=2`,
+        including full explicit dF_x^PGG/dR (AO/aux/grid/Becke/iso-orbital) and dF_x^PGG/dD Z-vector response;
+      - LR-dRPA (`fxc_mode='drpa'`), OS-MP2_diff (`mr_mode='diff'`), and MR-OS-Ring (`mr_mode='ring'`);
+      - Both exact dense RI (`use_thc=False`) and smooth C^inf AO-LS-THC (`use_thc=True`,
+        Song & Martinez, JCP 147, 161723 (2017)).
+    Legacy 1-point UEG modes (`iso_pgg_ueg`, `iso_pgg_ueg_cs1`) emit a warning for omitted 1-pt UEG kernel derivs.
     """
     _validate_v7_grad(tx)
     if tx.unrestricted:
@@ -626,11 +902,7 @@ def nuc_grad_correlated(
             "Tier-2 correlated analytic nuclear gradient for TenXCV7 currently supports closed-shell RKS; "
             "use nuc_grad_scf() for UKS"
         )
-    if getattr(tx, "used_thc", False):
-        raise NotImplementedError(
-            "Correlated analytic nuclear gradient requires exact RI (use_thc=False); "
-            "re-run TenXCV7 with use_thc=False and lr_compress=0.0"
-        )
+    run_thc = bool(getattr(tx, "used_thc", False)) if use_thc is None else bool(use_thc)
 
     t_all = time.perf_counter()
     mol = tx.mol
@@ -662,10 +934,10 @@ def nuc_grad_correlated(
         g = nuc_grad_scf(tx, timings=timings)
         return (g, {"g_scf": g, "g_corr": np.zeros_like(g)}) if return_parts else g
 
-    if do_dyson and tx.fxc_mode != -1:
+    if do_dyson and tx.fxc_mode not in (-1, 0, 1):
         warnings.warn(
-            "TenXCV7 nuc_grad_correlated with fxc_mode != 'drpa' omits the explicit dF_x^PGG/dR and dF_x^PGG/dD "
-            "derivatives; use fxc_mode='drpa' or include_dyson=False for exact analytic gradients.",
+            "TenXCV7 nuc_grad_correlated omits the explicit nuclear/density derivatives of legacy 1-pt LR-UEG "
+            "kernels (iso_pgg_ueg / iso_pgg_ueg_cs1); use fxc_mode in ('iso_pgg', 'full_pgg', 'drpa') for exact gradients.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -696,10 +968,9 @@ def nuc_grad_correlated(
     xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
     xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
 
-    # ---- Step 1: Single-pass GPU v7 0th-order correlation response + 3c/2c DF gradients ----
+    # ---- Step 1: Single-pass GPU v7 0th-order correlation response + 3c/2c DF (and THC) gradients ----
     t0 = time.perf_counter()
     naux = int(fit_j.naux)
-    b0_ia = fit_j.mo_tensor(co_act, cv).transpose(2, 0, 1).copy()
 
     raw_dmin = float(ev.min() - eo_act.max())
     raw_dmax = float(ev.max() - eo_act.min())
@@ -707,86 +978,191 @@ def nuc_grad_correlated(
     dmax = max(dmin + 1.0, raw_dmax)
     omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
 
-    p0_oo, p0_vv, gam0, m_v_lo, m_v_hi, _ = _v7_nmr_response_grad_rks(
-        fit_j,
-        co,
-        ncore,
-        cv,
-        eo_act,
-        ev,
-        b0_ia,
-        tx._dyson_pts,
-        omegas,
-        weights,
-        omega_lo=tx.omega_lo,
-        omega_hi=corr_omega_hi,
-        c_mr_os=corr_mr_weight if do_mros else 0.0,
-        sigma2=corr_sigma2,
-        fxc_mode=tx.fxc_mode,
-        pgg_rho_cut=tx.pgg_rho_cut,
-        ralda_mode=int(ralda_mode),
-        include_dyson=do_dyson,
-        include_mros=do_mros,
-        ozaki_slices=0,
-        mr_mode_int=mr_mode_int if do_mros else 0,
-    )
+    def _apply_quad_endpoints(a_min_val, a_max_val):
+        deg_tol = 1e-4
+        homo_mask = np.abs(eo_act - float(eo_act.max())) < deg_tol
+        core_mask = np.abs(eo_act - float(eo_act.min())) < deg_tol
+        lumo_mask = np.abs(ev - float(ev.min())) < deg_tol
+        topv_mask = np.abs(ev - float(ev.max())) < deg_tol
+        # Apply chain rule symmetrically over degenerate subspaces when endpoints are unclamped.
+        if raw_dmin > 1e-4:
+            if abs(a_min_val) > 1e-14:
+                for idx_v in np.where(lumo_mask)[0]:
+                    p0_vv[idx_v, idx_v] += a_min_val / float(np.sum(lumo_mask))
+                for idx_o in np.where(homo_mask)[0]:
+                    p0_oo[idx_o, idx_o] -= a_min_val / float(np.sum(homo_mask))
+            if raw_dmax <= dmin + 1.0 and abs(a_max_val) > 1e-14:
+                for idx_v in np.where(lumo_mask)[0]:
+                    p0_vv[idx_v, idx_v] += a_max_val / float(np.sum(lumo_mask))
+                for idx_o in np.where(homo_mask)[0]:
+                    p0_oo[idx_o, idx_o] -= a_max_val / float(np.sum(homo_mask))
+        if raw_dmax > dmin + 1.0 and abs(a_max_val) > 1e-14:
+            for idx_v in np.where(topv_mask)[0]:
+                p0_vv[idx_v, idx_v] += a_max_val / float(np.sum(topv_mask))
+            for idx_o in np.where(core_mask)[0]:
+                p0_oo[idx_o, idx_o] -= a_max_val / float(np.sum(core_mask))
 
-    if do_dyson or do_mros_ring:
-        a_min, a_max = _quad_endpoint_derivs_rks(
-            tx,
+    if run_thc:
+        thc_coords, thc_weights, thc_owner, thc_vol = build_thc_grid_with_meta(mol, level=thc_grid_level)
+        with ThcFit(fit_j, thc_coords, thc_weights) as thc_j:
+            (
+                p0_oo,
+                p0_vv,
+                l0_ai,
+                l0_ic,
+                x_oo_act,
+                y_ov,
+                y_vv,
+                m_v_lo,
+                m_v_hi,
+                m_k_aux,
+                bg_sym,
+                ho,
+                ha,
+                grad_thc_atoms,
+                _,
+            ) = _thc_v7_response_grad_rks(
+                fit_j,
+                thc_j,
+                co,
+                ncore,
+                cv,
+                eo_act,
+                ev,
+                tx._dyson_pts,
+                omegas,
+                weights,
+                omega_lo=tx.omega_lo,
+                omega_hi=corr_omega_hi,
+                c_mr_os=corr_mr_weight if do_mros else 0.0,
+                sigma2=corr_sigma2,
+                fxc_mode=tx.fxc_mode,
+                pgg_rho_cut=tx.pgg_rho_cut,
+                ralda_mode=int(ralda_mode),
+                include_dyson=do_dyson,
+                include_mros=do_mros,
+                ozaki_slices=0,
+                mr_mode_int=mr_mode_int,
+                thc_owner=thc_owner,
+                thc_vol=thc_vol,
+                atoms=mol.atom_coords(),
+                ao_atom=ao_atom,
+                need_grad=True,
+            )
+            if do_dyson or do_mros_ring:
+                a_min, a_max = _quad_endpoint_derivs_rks(
+                    tx,
+                    co,
+                    ncore,
+                    cv,
+                    eo_act,
+                    ev,
+                    dmin,
+                    dmax,
+                    do_dyson=do_dyson,
+                    do_mros_ring=do_mros_ring,
+                    ralda_mode=int(ralda_mode),
+                    thc_j=thc_j,
+                )
+                _apply_quad_endpoints(a_min, a_max)
+        de_corr_df = np.array(grad_thc_atoms, dtype=np.float64, copy=True)
+        np.add.at(de_corr_df, ao_atom, ho)
+        np.add.at(de_corr_df, aux_j_atom, ha)
+    else:
+        b0_ia = fit_j.mo_tensor(co_act, cv).transpose(2, 0, 1).copy()
+        p0_oo, p0_vv, gam0, m_v_lo, m_v_hi, m_k_aux, _ = _v7_nmr_response_grad_rks(
+            fit_j,
             co,
             ncore,
             cv,
             eo_act,
             ev,
-            dmin,
-            dmax,
-            do_dyson=do_dyson,
-            do_mros_ring=do_mros_ring,
+            b0_ia,
+            tx._dyson_pts,
+            omegas,
+            weights,
+            omega_lo=tx.omega_lo,
+            omega_hi=corr_omega_hi,
+            c_mr_os=corr_mr_weight if do_mros else 0.0,
+            sigma2=corr_sigma2,
+            fxc_mode=tx.fxc_mode,
+            pgg_rho_cut=tx.pgg_rho_cut,
             ralda_mode=int(ralda_mode),
-            b0_ia=b0_ia,
+            include_dyson=do_dyson,
+            include_mros=do_mros,
+            ozaki_slices=0,
+            mr_mode_int=mr_mode_int if do_mros else 0,
         )
-        i_homo = int(np.argmax(eo_act))
-        i_core_o = int(np.argmin(eo_act))
-        a_lumo = int(np.argmin(ev))
-        a_top_v = int(np.argmax(ev))
-        # Apply chain rule only when endpoints are unclamped (raw_dmin > 1e-4, raw_dmax > dmin + 1.0).
-        if raw_dmin > 1e-4:
-            if abs(a_min) > 1e-14:
-                p0_vv[a_lumo, a_lumo] += a_min
-                p0_oo[i_homo, i_homo] -= a_min
-            if raw_dmax <= dmin + 1.0 and abs(a_max) > 1e-14:
-                p0_vv[a_lumo, a_lumo] += a_max
-                p0_oo[i_homo, i_homo] -= a_max
-        if raw_dmax > dmin + 1.0 and abs(a_max) > 1e-14:
-            p0_vv[a_top_v, a_top_v] += a_max
-            p0_oo[i_core_o, i_core_o] -= a_max
+        if do_dyson or do_mros_ring:
+            a_min, a_max = _quad_endpoint_derivs_rks(
+                tx,
+                co,
+                ncore,
+                cv,
+                eo_act,
+                ev,
+                dmin,
+                dmax,
+                do_dyson=do_dyson,
+                do_mros_ring=do_mros_ring,
+                ralda_mode=int(ralda_mode),
+                b0_ia=b0_ia,
+            )
+            _apply_quad_endpoints(a_min, a_max)
 
-    l0_ai = np.zeros((nv, nocc), dtype=np.float64)
-    l0_ic = np.zeros((noc, ncore), dtype=np.float64)
-    x_oo_act = np.zeros((noc, noc), dtype=np.float64)
-    y_ov = np.zeros((nocc, nv), dtype=np.float64)
-    y_vv = np.zeros((nv, nv), dtype=np.float64)
-    _accum_fit_lagrangian_spin(
-        fit_j, co, co_act, c_core, cv, b0_ia, gam0, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=chunk_virt
-    )
+        l0_ai = np.zeros((nv, nocc), dtype=np.float64)
+        l0_ic = np.zeros((noc, ncore), dtype=np.float64)
+        x_oo_act = np.zeros((noc, noc), dtype=np.float64)
+        y_ov = np.zeros((nocc, nv), dtype=np.float64)
+        y_vv = np.zeros((nv, nv), dtype=np.float64)
+        _accum_fit_lagrangian_spin(
+            fit_j, co, co_act, c_core, cv, b0_ia, gam0, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=chunk_virt
+        )
 
-    # Non-separable 3-center + half of J_2c 2-center derivative on GPU
-    de_corr_df = np.zeros((mol.natm, 3), dtype=np.float64)
-    ho, ha = fit_j.grad_corr(co_act, cv, b0_ia, gam0)
-    np.add.at(de_corr_df, ao_atom, ho)
-    np.add.at(de_corr_df, aux_j_atom, ha)
+        # Non-separable 3-center + half of J_2c 2-center derivative on GPU
+        de_corr_df = np.zeros((mol.natm, 3), dtype=np.float64)
+        ho, ha = fit_j.grad_corr(co_act, cv, b0_ia, gam0)
+        np.add.at(de_corr_df, ao_atom, ho)
+        np.add.at(de_corr_df, aux_j_atom, ha)
+
+        b_mat = b0_ia.reshape(naux, noc * nv)
+        g_mat = gam0.reshape(naux, noc * nv)
+        bg_sym = b_mat @ g_mat.T
+        bg_sym = bg_sym + bg_sym.T
+        del b0_ia, gam0
+
+    # Exact explicit dF_x^PGG/dR and orbital/density dF_x^PGG/dC_o for flagship Iso-PGG / Full-PGG (nocc >= 2)
+    v_pgg = np.zeros((nao, nocc), dtype=np.float64)
+    de_pgg = np.zeros((mol.natm, 3), dtype=np.float64)
+    if do_dyson and tx.fxc_mode in (0, 1) and nocc >= 2 and np.any(m_k_aux):
+        dg = getattr(tx, "_dyson_grids", None)
+        if dg is None:
+            from .tenxc_v7 import _build_pyscf_grids
+
+            dg = _build_pyscf_grids(mol, tx.dyson_grid_level)
+        v_pgg, de_pgg = _v7_pgg_grad_rks(
+            fit_j,
+            co,
+            tx._dyson_pts,
+            dg.atm_idx,
+            dg.quadrature_weights,
+            mol.atom_coords(),
+            ao_atom,
+            aux_j_atom,
+            becke_radii_table(dg),
+            omega_lo=float(tx.omega_lo),
+            fxc_mode=int(tx.fxc_mode),
+            pgg_rho_cut=float(tx.pgg_rho_cut),
+            g_k_aux=m_k_aux,
+        )
+        l0_ai += 0.5 * (cv.T @ v_pgg)
 
     # CRITICAL J-metric 2-center auxiliary derivative:
     # V_aux(omega) = W_col^T V_2c(omega) W_col carries a second J_2c^{-1} = W_col W_col^T factor.
-    # fit_j.grad_corr includes -1/2 Tr[L_j dJ_2c] with L_j = W_col (B Gamma^T + Gamma B^T) W_col^T;
+    # fit_j.grad_corr / grad_corr_thc includes -1/2 Tr[L_j dJ_2c] with L_j = W_col bg_sym W_col^T;
     # the exact remaining 2-center derivative is:
     #   de_2c = -1/2 Tr[L_j dJ_2c] + Tr[(W_col m_v_hi W_col^T) dV_2c(omega_hi)] + Tr[(W_col m_v_lo W_col^T) dV_2c(omega_lo)].
     w_col = _get_w_col(fit_j)
-    b_mat = b0_ia.reshape(naux, noc * nv)
-    g_mat = gam0.reshape(naux, noc * nv)
-    bg_sym = b_mat @ g_mat.T
-    bg_sym = bg_sym + bg_sym.T
     l_j_raw = w_col @ bg_sym @ w_col.T
 
     de_2c = _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, 0.0, l_j_raw, scale=-0.5)
@@ -797,7 +1173,6 @@ def nuc_grad_correlated(
         a_lo_raw = w_col @ (0.5 * (m_v_lo + m_v_lo.T)) @ w_col.T
         de_2c += _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, tx.omega_lo, a_lo_raw, scale=1.0)
 
-    del b0_ia, gam0
     t1 = time.perf_counter()
 
     # ---- Step 2: Real-symmetric Z-vector CPHF using GPU ldft_gto_fxc_apply_v7 ----
@@ -895,6 +1270,9 @@ def nuc_grad_correlated(
     # ---- Step 3: Exact 6-block energy-weighted Lagrangian W_corr ----
     w_mo = np.zeros((nao, nao), dtype=np.float64)
     w_mo[:nocc, :nocc] = 2.0 * (co.T @ a0_tot @ co)
+    if np.any(v_pgg):
+        cv_pgg_oo = co.T @ v_pgg
+        w_mo[:nocc, :nocc] += 0.25 * (cv_pgg_oo + cv_pgg_oo.T)
     if ncore > 0 and noc > 0:
         w_ic = eo_act[:, None] * z0_ca
         w_mo[ncore:nocc, :ncore] += w_ic
@@ -940,7 +1318,7 @@ def nuc_grad_correlated(
         vol=g.quadrature_weights,
         radii_a=becke_radii_table(g),
     )
-    de += gxc + de_corr_df + de_2c
+    de += gxc + de_corr_df + de_2c + de_pgg
     fit_j.set_v8_xc(0.0, 0.0, 0)
     t5 = time.perf_counter()
 
@@ -961,6 +1339,7 @@ def nuc_grad_correlated(
             w_corr_ao=w_corr_ao,
             de_corr_df=de_corr_df,
             de_2c=de_2c,
+            de_pgg=de_pgg,
             w_symmetry_err=w_vo_res,
         )
     return de

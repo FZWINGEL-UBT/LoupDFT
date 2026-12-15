@@ -1336,28 +1336,31 @@ void GtoThc::ensure_ao_built() const {
     return;
   }
 
-  // 3. Smooth C^inf Tikhonov inverse S^-1 = (S_thc + lambda I)^-1, S_thc = (X^T X) o (X^T X)
-  //    (Song & Martinez, JCP 147, 161723 (2017)).
-  d_sinv_ = gpu_alloc<double>(n_zz);
+  // 3. Backward-stable smooth C^inf Tikhonov Cholesky factor U^T U = S_thc + lambda I,
+  //    S_thc = (X^T X) o (X^T X) (Song & Martinez, JCP 147, 161723 (2017)).
+  //    Store U directly and apply S^-1 via two right-side TRSM solves (potrs_right_real) rather than
+  //    forming explicit S^-1 = U^-1 U^-T, eliminating O(cond(S)) rounding amplification at lambda = 1e-10.
   {
     ArenaScope sc_s(dev_.arena());
     double* d_s = dev_.arena().alloc<double>(n_zz);
     gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_s, nmu_);
     square_and_tikhonov(dev_, nmu_, opt_.tikhonov, d_s);
-    const int info = dense_solver::cholesky_upper_inv_real(dev_, d_s, nmu_);
+    const int info = dense_solver::potrf_real(dev_, d_s, nmu_);
     if (info == 0) {
-      gemm_f64(dev_, 'N', 'T', nmu_, nmu_, nmu_, 1.0, d_s, nmu_, d_s, nmu_, 0.0, d_sinv_, nmu_);
+      d_chol_u_ = gpu_alloc<double>(n_zz);
+      dev_.copy(d_chol_u_, d_s, static_cast<std::size_t>(n_zz) * sizeof(double));
       ao_solver_mode_ = 2;
     } else {
+      d_sinv_ = gpu_alloc<double>(n_zz);
       gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_s, nmu_);
       square_and_tikhonov(dev_, nmu_, opt_.tikhonov, d_s);
       double* d_evals = dev_.arena().alloc<double>(nmu_);
       dense_solver::syevd_real(dev_, d_s, nmu_, d_evals);
       scale_evec_inv_sqrt(dev_, nmu_, d_evals, opt_.tikhonov, d_s);
       gemm_f64(dev_, 'N', 'T', nmu_, nmu_, nmu_, 1.0, d_s, nmu_, d_s, nmu_, 0.0, d_sinv_, nmu_);
+      symmetrize_inplace(dev_, nmu_, d_sinv_);
       ao_solver_mode_ = 3;
     }
-    symmetrize_inplace(dev_, nmu_, d_sinv_);
   }
   pt.mark("sinv");
 
@@ -1371,8 +1374,7 @@ void GtoThc::ensure_ao_built() const {
     double* d_e_lr = dev_.arena().alloc<double>(n_tlr);
     build_e_matrix(dev_, df_lr_, nao_, d_x_ao_, cdescs, d_chunk_pts_, d_chunk_act_, max_chunk_n_,
                    max_chunk_na_, max_sparse_na_, any_sparse_chunk_, d_e_lr);
-    gemm_f64(dev_, 'N', 'N', naux_lr_, nmu_, nmu_, 1.0, d_e_lr, naux_lr_, d_sinv_, nmu_, 0.0, d_theta_lr_,
-             naux_lr_);
+    apply_sinv_right(d_e_lr, naux_lr_, d_theta_lr_);
   }
   cast_d2f_buf(dev_, n_tlr, d_theta_lr_, d_theta_lr_f32_);
   gemm_f64(dev_, 'T', 'N', nmu_, nmu_, naux_lr_, 1.0, d_theta_lr_, naux_lr_, d_theta_lr_, naux_lr_, 0.0, d_z_lr_,
@@ -1393,8 +1395,7 @@ void GtoThc::ensure_ao_built() const {
       double* d_e_full = dev_.arena().alloc<double>(n_tfull);
       build_e_matrix(dev_, *df_full_, nao_, d_x_ao_, cdescs, d_chunk_pts_, d_chunk_act_, max_chunk_n_,
                      max_chunk_na_, max_sparse_na_, any_sparse_chunk_, d_e_full);
-      gemm_f64(dev_, 'N', 'N', naux_full_, nmu_, nmu_, 1.0, d_e_full, naux_full_, d_sinv_, nmu_, 0.0, d_theta_full_,
-               naux_full_);
+      apply_sinv_right(d_e_full, naux_full_, d_theta_full_);
     }
     cast_d2f_buf(dev_, n_tfull, d_theta_full_, d_theta_full_f32_);
     gemm_f64(dev_, 'T', 'N', nmu_, nmu_, naux_full_, 1.0, d_theta_full_, naux_full_, d_theta_full_, naux_full_, 0.0,
@@ -1863,6 +1864,7 @@ void GtoThc::release_all() noexcept {
   };
   free_p(d_x_ao_);
   free_p(d_x_ao_f32_);
+  free_p(d_chol_u_);
   free_p(d_sinv_);
   free_p(d_theta_lr_);
   free_p(d_theta_lr_f32_);
@@ -1913,6 +1915,99 @@ void GtoThc::eval_mo_mag(const double* d_c, int ncol, double* d_x_mag_mo) const 
   }
 }
 
+const double* GtoThc::d_sinv() const {
+  LDFT_REQUIRE(!opt_.theta_only, "GtoThc::d_sinv() unavailable in theta_only mode");
+  ensure_ao_built();
+  if (!d_sinv_ && d_chol_u_) {
+    const i64 n_zz = static_cast<i64>(nmu_) * nmu_;
+    ArenaScope sc(dev_.arena());
+    double* d_uinv = dev_.arena().alloc<double>(n_zz);
+    dev_.copy(d_uinv, d_chol_u_, static_cast<std::size_t>(n_zz) * sizeof(double));
+    dense_solver::trtri_real(dev_, d_uinv, nmu_);
+    const i64 n64 = nmu_;
+    parallel_for(dev_, n_zz, [=] __device__(i64 i) {
+      if (i % n64 > i / n64) d_uinv[i] = 0.0;
+    });
+    d_sinv_ = gpu_alloc<double>(n_zz);
+    gemm_f64(dev_, 'N', 'T', nmu_, nmu_, nmu_, 1.0, d_uinv, nmu_, d_uinv, nmu_, 0.0, d_sinv_, nmu_);
+    symmetrize_inplace(dev_, nmu_, d_sinv_);
+  }
+  return d_sinv_;
+}
+
+void GtoThc::apply_sinv_right(const double* d_a, int m, double* d_out) const {
+  if (m <= 0 || nmu_ <= 0) return;
+  if (d_chol_u_) {
+    if (d_out != d_a) dev_.copy(d_out, d_a, static_cast<std::size_t>(m) * nmu_ * sizeof(double));
+    dense_solver::potrs_right_real(dev_, d_chol_u_, nmu_, m, d_out);
+  } else {
+    LDFT_REQUIRE(d_sinv_ != nullptr, "GtoThc::apply_sinv_right: neither Cholesky U nor S^-1 initialized");
+    gemm_f64(dev_, 'N', 'N', m, nmu_, nmu_, 1.0, d_a, m, d_sinv_, nmu_, 0.0, d_out, m);
+  }
+}
+
+void GtoThc::grad_pullback_x_from_ebar(const double* d_e_bar, double* d_x_bar) const {
+  auto& ar = dev_.arena();
+  CrossStreamSync sync(dev_, df_lr_);
+  ArenaScope sc2(ar);
+  const int nd = std::clamp(df_lr_.b_device_cols(), 0, naux_lr_);
+  const int pblk_host = (nd < naux_lr_) ? df_host_pblk(nao_, naux_lr_) : 0;
+
+  const std::size_t avail = ar.capacity() - ar.used();
+  const i64 nn = static_cast<i64>(nao_) * nao_;
+  const i64 u_act_per_p = any_sparse_chunk_ ? static_cast<i64>(nao_) * max_sparse_na_ : 0;
+  const std::size_t per_p =
+      static_cast<std::size_t>(nn + u_act_per_p + static_cast<i64>(max_chunk_na_) * max_chunk_n_) * sizeof(double);
+  const double budget = std::min<double>(kThcUnpackCap, 0.35 * static_cast<double>(avail));
+  int pstep_dev = 1;
+  if (nd > 0) {
+    pstep_dev = static_cast<int>(
+        std::clamp<double>(budget / std::max<double>(static_cast<double>(per_p), 1.0), 1.0, static_cast<double>(nd)));
+  }
+  const int max_pb = (nd < naux_lr_) ? std::max(pstep_dev, pblk_host) : pstep_dev;
+
+  double* d_u = ar.alloc<double>(nn * max_pb);
+  double* d_u_act = any_sparse_chunk_ ? ar.alloc<double>(static_cast<i64>(nao_) * max_sparse_na_ * max_pb) : nullptr;
+  const std::size_t rem_bytes = ar.capacity() - ar.used();
+  const i64 per_k = static_cast<i64>(max_chunk_na_) * max_pb + nao_;
+  const int kb_cap = static_cast<int>(std::clamp<i64>(
+      static_cast<i64>((0.40 * static_cast<double>(rem_bytes)) / (static_cast<double>(std::max<i64>(per_k, 1)) * 8.0)),
+      1, std::max(max_chunk_n_, 1)));
+  double* d_q = ar.alloc<double>(static_cast<i64>(max_chunk_na_) * max_pb * kb_cap);
+  double* d_x_chunk = ar.alloc<double>(static_cast<i64>(nao_) * kb_cap);
+
+  auto process_aux_block = [&](int p0, int pb) {
+    sync.before_df();
+    df_lr_.unpack(p0, pb, d_u);
+    sync.after_df();
+    for (const SpatialChunk& ch : chunks_) {
+      if (ch.n <= 0 || ch.na <= 0) continue;
+      const double* u_use = d_u;
+      if (!ch.dense) {
+        gather_u_cols_active(dev_, nao_, ch.na, pb, d_u, d_chunk_act_ + ch.a0, d_u_act);
+        u_use = d_u_act;
+      }
+      const int K = pb * ch.na;
+      for (int k0 = 0; k0 < ch.n; k0 += kb_cap) {
+        const int kb = std::min(kb_cap, ch.n - k0);
+        const int* pts_k = d_chunk_pts_ + ch.p0 + k0;
+        build_q_pullback(dev_, nao_, naux_lr_, p0, pb, ch.na, kb, ch.dense, d_e_bar, d_x_ao_,
+                         ch.dense ? nullptr : (d_chunk_act_ + ch.a0), pts_k, d_q);
+        // d_x_chunk[alpha, k] = 2 * sum_{p, b} B_{p0+p, alpha, act[b]} * E_bar_{p0+p, g} * X_{act[b], g}
+        gemm_f64(dev_, 'N', 'N', nao_, kb, K, 2.0, u_use, nao_, d_q, K, 0.0, d_x_chunk, nao_);
+        scatter_add_x_bar(dev_, nao_, kb, d_x_chunk, pts_k, d_x_bar);
+      }
+    }
+  };
+
+  for (int p0 = 0; p0 < nd; p0 += pstep_dev) {
+    process_aux_block(p0, std::min(pstep_dev, nd - p0));
+  }
+  for (int p0 = nd; p0 < naux_lr_; p0 += pblk_host) {
+    process_aux_block(p0, std::min(pblk_host, naux_lr_ - p0));
+  }
+}
+
 void GtoThc::grad_pullback_lr(const double* d_dz_lr, double* d_e_bar, double* d_x_bar) const {
   if (!d_e_bar && !d_x_bar) return;
   LDFT_REQUIRE(!opt_.theta_only, "GtoThc::grad_pullback_lr requires full THC (theta_only=false)");
@@ -1939,7 +2034,7 @@ void GtoThc::grad_pullback_lr(const double* d_dz_lr, double* d_e_bar, double* d_
     double* d_gz = ar.alloc<double>(n_zz);
     double* d_w = ar.alloc<double>(n_zz);
     symmetrize_copy(dev_, nmu_, d_dz_lr, d_gz);
-    gemm_f64(dev_, 'N', 'N', nmu_, nmu_, nmu_, 1.0, d_gz, nmu_, d_sinv_, nmu_, 0.0, d_w, nmu_);
+    apply_sinv_right(d_gz, nmu_, d_w);
     gemm_f64(dev_, 'N', 'N', naux_lr_, nmu_, nmu_, 2.0, d_theta_lr_, naux_lr_, d_w, nmu_, 0.0, e_bar_buf, naux_lr_);
     if (!d_x_bar) return;
 
@@ -1951,66 +2046,42 @@ void GtoThc::grad_pullback_lr(const double* d_dz_lr, double* d_e_bar, double* d_
   }
 
   // Phase 2: Accumulate X_bar^E[alpha, g] += 2 * sum_{P, beta} B_{P, alpha beta} X_{beta, g} E_bar_{P, g}.
+  grad_pullback_x_from_ebar(e_bar_buf, d_x_bar);
+}
+
+void GtoThc::grad_pullback_theta(const double* d_dtheta_lr, double* d_e_bar, double* d_x_bar) const {
+  if (!d_e_bar && !d_x_bar) return;
+  LDFT_REQUIRE(d_dtheta_lr != nullptr, "GtoThc::grad_pullback_theta: null d_dtheta_lr");
+  ensure_ao_built();
+  dev_.make_current();
+
+  // General smooth C^inf pullback of Theta = E S^-1, S = (X^T X) o (X^T X) + lambda I
+  // (Song & Martinez, JCP 147, 161723 (2017)):
+  //   E_bar   = dE/dE_mat = (dE/dTheta) * S^-1                    (naux_lr x nmu)
+  //   M       = 0.5 * Theta^T * E_bar                             (nmu x nmu)
+  //   G_S     = -(M + M^T) = -0.5 * (Theta^T E_bar + E_bar^T Theta)
+  //   X_bar^S = 4 * X * (G_S o (X^T X))                           (nao x nmu)
+  //   X_bar^E = 2 * sum_{P, beta} B_{P, alpha beta} X_{beta g} E_bar_{P g}.
+  ArenaScope sc_outer(dev_.arena());
+  auto& ar = dev_.arena();
+  const i64 n_zz = static_cast<i64>(nmu_) * nmu_;
+  const i64 n_tlr = static_cast<i64>(naux_lr_) * nmu_;
+  double* e_bar_buf = d_e_bar ? d_e_bar : ar.alloc<double>(n_tlr);
+
   {
-    CrossStreamSync sync(dev_, df_lr_);
-    ArenaScope sc2(ar);
-    const int nd = std::clamp(df_lr_.b_device_cols(), 0, naux_lr_);
-    const int pblk_host = (nd < naux_lr_) ? df_host_pblk(nao_, naux_lr_) : 0;
+    ArenaScope sc1(ar);
+    apply_sinv_right(d_dtheta_lr, naux_lr_, e_bar_buf);
+    if (!d_x_bar) return;
 
-    const std::size_t avail = ar.capacity() - ar.used();
-    const i64 nn = static_cast<i64>(nao_) * nao_;
-    const i64 u_act_per_p = any_sparse_chunk_ ? static_cast<i64>(nao_) * max_sparse_na_ : 0;
-    const std::size_t per_p = static_cast<std::size_t>(nn + u_act_per_p + static_cast<i64>(max_chunk_na_) * max_chunk_n_) *
-                              sizeof(double);
-    const double budget = std::min<double>(kThcUnpackCap, 0.35 * static_cast<double>(avail));
-    int pstep_dev = 1;
-    if (nd > 0) {
-      pstep_dev = static_cast<int>(std::clamp<double>(budget / std::max<double>(static_cast<double>(per_p), 1.0), 1.0,
-                                                      static_cast<double>(nd)));
-    }
-    const int max_pb = (nd < naux_lr_) ? std::max(pstep_dev, pblk_host) : pstep_dev;
-
-    double* d_u = ar.alloc<double>(nn * max_pb);
-    double* d_u_act = any_sparse_chunk_ ? ar.alloc<double>(static_cast<i64>(nao_) * max_sparse_na_ * max_pb) : nullptr;
-    const std::size_t rem_bytes = ar.capacity() - ar.used();
-    const i64 per_k = static_cast<i64>(max_chunk_na_) * max_pb + nao_;
-    const int kb_cap = static_cast<int>(std::clamp<i64>(
-        static_cast<i64>((0.40 * static_cast<double>(rem_bytes)) / (static_cast<double>(std::max<i64>(per_k, 1)) * 8.0)),
-        1, std::max(max_chunk_n_, 1)));
-    double* d_q = ar.alloc<double>(static_cast<i64>(max_chunk_na_) * max_pb * kb_cap);
-    double* d_x_chunk = ar.alloc<double>(static_cast<i64>(nao_) * kb_cap);
-
-    auto process_aux_block = [&](int p0, int pb) {
-      sync.before_df();
-      df_lr_.unpack(p0, pb, d_u);
-      sync.after_df();
-      for (const SpatialChunk& ch : chunks_) {
-        if (ch.n <= 0 || ch.na <= 0) continue;
-        const double* u_use = d_u;
-        if (!ch.dense) {
-          gather_u_cols_active(dev_, nao_, ch.na, pb, d_u, d_chunk_act_ + ch.a0, d_u_act);
-          u_use = d_u_act;
-        }
-        const int K = pb * ch.na;
-        for (int k0 = 0; k0 < ch.n; k0 += kb_cap) {
-          const int kb = std::min(kb_cap, ch.n - k0);
-          const int* pts_k = d_chunk_pts_ + ch.p0 + k0;
-          build_q_pullback(dev_, nao_, naux_lr_, p0, pb, ch.na, kb, ch.dense, e_bar_buf, d_x_ao_,
-                           ch.dense ? nullptr : (d_chunk_act_ + ch.a0), pts_k, d_q);
-          // d_x_chunk[alpha, k] = 2 * sum_{p, b} B_{p0+p, alpha, act[b]} * E_bar_{p0+p, g} * X_{act[b], g}
-          gemm_f64(dev_, 'N', 'N', nao_, kb, K, 2.0, u_use, nao_, d_q, K, 0.0, d_x_chunk, nao_);
-          scatter_add_x_bar(dev_, nao_, kb, d_x_chunk, pts_k, d_x_bar);
-        }
-      }
-    };
-
-    for (int p0 = 0; p0 < nd; p0 += pstep_dev) {
-      process_aux_block(p0, std::min(pstep_dev, nd - p0));
-    }
-    for (int p0 = nd; p0 < naux_lr_; p0 += pblk_host) {
-      process_aux_block(p0, std::min(pblk_host, naux_lr_ - p0));
-    }
+    double* d_m = ar.alloc<double>(n_zz);
+    double* d_p = ar.alloc<double>(n_zz);
+    gemm_f64(dev_, 'T', 'N', nmu_, nmu_, naux_lr_, 0.5, d_theta_lr_, naux_lr_, e_bar_buf, naux_lr_, 0.0, d_m, nmu_);
+    gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_p, nmu_);
+    compute_gp_from_m_and_p(dev_, nmu_, d_m, d_p);
+    gemm_f64(dev_, 'N', 'N', nao_, nmu_, nmu_, 2.0, d_x_ao_, nao_, d_p, nmu_, 0.0, d_x_bar, nao_);
   }
+
+  grad_pullback_x_from_ebar(e_bar_buf, d_x_bar);
 }
 
 }  // namespace ldft::gto

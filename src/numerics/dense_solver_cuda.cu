@@ -298,6 +298,16 @@ int potrf_real(Device& dev, double* a, int n) {
   return h;
 }
 
+void potrs_right_real(Device& dev, const double* u, int n, int m, double* b) {
+  if (n <= 0 || m <= 0) return;
+  const double one = 1.0;
+  // Solve Y U = B  => Y = B U^-1, then Z U^T = Y => Z = B U^-1 U^-T = B (U^T U)^-1.
+  LDFT_LIB("cuBLAS", cublasDtrsm(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                                 CUBLAS_DIAG_NON_UNIT, m, n, &one, u, n, b, m));
+  LDFT_LIB("cuBLAS", cublasDtrsm(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
+                                 CUBLAS_DIAG_NON_UNIT, m, n, &one, u, n, b, m));
+}
+
 int cholesky_upper_inv_real(Device& dev, double* a, int n) {
   if (n <= 0) return 0;
   ArenaScope scope(dev.arena());

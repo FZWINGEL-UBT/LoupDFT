@@ -829,4 +829,106 @@ void GtoDf::grad_corr(const double* co_act, int noc, const double* cv, int nv, c
   grad_corr_uks(co_act, noc, cv, nv, b0_ia, gam0, nullptr, 0, nullptr, 0, nullptr, nullptr, h_ao, h_aux);
 }
 
+void GtoDf::grad_corr_thc(const double* d_x_ao, int nmu, const double* d_e_bar, const double* d_l_j_aux, double* h_ao,
+                          double* h_aux) {
+  // Smooth AO-LS-THC 3-center + 2-center DF integral derivative (Song & Martinez, JCP 147, 161723 (2017)):
+  //   L_thc         = W_col @ L_j_aux^sym @ W_col^T               (metric derivative -1/2 Tr[L_thc dJ_2c]),
+  //   tilde_E_bar_Q = sum_P (W_col)_{Q, P} E_bar_{P, g}           (streamed per aux shell block [p0, p0+pb)),
+  //   G^{thc}_{mn,Q}= sum_g tilde_E_bar_{Q, g} X_{m, g} X_{n, g}  (symmetric in (m,n), exact scale 1.0).
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "grad_corr_thc");
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  dev_.zero(h_ao, 3LL * ns * sizeof(double));
+  dev_.zero(h_aux, 3LL * nau * sizeof(double));
+  if (nmu <= 0 || nau <= 0 || ns <= 0 || !d_x_ao || !d_e_bar || !d_l_j_aux) return;
+  LDFT_REQUIRE(naux_eff_ == aux_.nsph, "gto: grad_corr_thc requires uncompressed DF");
+
+  // 1) Two-centre metric derivative contraction: h_aux -= sum_q L_thc[p, q] d/dR_p (p|q).
+  {
+    ArenaScope s2(ar);
+    double* tmp = ar.alloc<double>(static_cast<i64>(nau) * nau);
+    double* lam = ar.alloc<double>(static_cast<i64>(nau) * nau);
+    const double* lsrc = d_l_j_aux;
+    parallel_for(dev_, static_cast<i64>(nau) * nau, [=] __device__(i64 i) {
+      const i64 r = i % nau, c = i / nau;
+      lam[i] = 0.5 * (lsrc[i] + lsrc[c + nau * r]);
+    });
+    gemm(dev_, 'N', 'N', nau, nau, nau, 1.0, w_, nau, lam, nau, 0.0, tmp, nau);
+    gemm(dev_, 'N', 'T', nau, nau, nau, 1.0, tmp, nau, w_, nau, 0.0, lam, nau);
+    contract_metric_ip(dev_, orb_, aux_, rys_, omega_, lam, h_aux);
+  }
+  pt.mark("metric");
+
+  // 2) Three-centre derivative contraction over auxiliary shell blocks (O(N^2) scratch, zero B_{P,ia}).
+  {
+    ArenaScope s3c(ar);
+    const i64 nx = static_cast<i64>(ns) * nmu;
+    double* d_x_sc = ar.alloc<double>(nx);
+    const std::size_t room = ar.capacity() - ar.used();
+    const double per_c =
+        8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + static_cast<double>(nmu) + 3.0 * ns) +
+        sizeof(Triple) * static_cast<double>(pairs_.size());
+    const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
+    const i64 sxc = static_cast<i64>(nco) * nco, sblk = sxc * cmax;
+    double* xc3 = ar.alloc<double>(3 * sblk);
+    double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
+    double* z = ar.alloc<double>(nn * cmax);
+    double* sd = ar.alloc<double>(3 * nn * cmax);
+    double* gam = ar.alloc<double>(nn * cmax);
+    double* eb_raw = ar.alloc<double>(static_cast<i64>(cmax) * nmu);
+    double* hb = ar.alloc<double>(3LL * ns * cmax);
+    TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLIp, false);
+    Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
+    const int nraw = orb_.nshell;
+    int s0 = 0;
+    while (s0 < aux_.nshell) {
+      const int c0 = aux_h_.shells[s0].cart;
+      int s1 = s0, cb = 0;
+      while (s1 < aux_.nshell && cb + ncart_l(aux_h_.shells[s1].l) <= cmax) cb += ncart_l(aux_h_.shells[s1++].l);
+      LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (THC corr gradient)");
+      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+      if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+        for (int o = 0; o < 3; ++o) dev_.zero(xc3 + o * sblk, sxc * cb * sizeof(double));
+      double* const outs[3] = {xc3 - c0 * sxc, xc3 + sblk - c0 * sxc, xc3 + 2 * sblk - c0 * sxc};
+      coulomb_3c_ip(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, outs, 1, nco, sxc, true, nsmall, omega_);
+      pt.mark("int3c_ip");
+      int p0 = 0, p1 = 0;
+      for (int s = 0; s < s1; ++s) {
+        const int np = 2 * aux_h_.shells[s].l + 1;
+        if (s < s0) p0 += np;
+        p1 += np;
+      }
+      if (aux_.nsph == aux_.ncart) {
+        p0 = c0;
+        p1 = c0 + cb;
+      }
+      const int pb = p1 - p0;
+      for (int dd = 0; dd < 3; ++dd) {
+        orb_to_sph(dev_, orb_, xc3 + dd * sblk, t, z, cb);
+        sph_axis(dev_, aux_, p0, pb, c0, nn, 1, z, sd + dd * nn * cmax);
+      }
+      pt.mark("to_sph");
+      // eb_raw[p, g] = sum_P W_col[p0 + p, P] * d_e_bar[P, g]  (pb x nmu col-major)
+      gemm(dev_, 'N', 'N', pb, nmu, nau, 1.0, w_ + p0, nau, d_e_bar, nau, 0.0, eb_raw, pb);
+      for (int p = 0; p < pb; ++p) {
+        const double* ebr = eb_raw;
+        const double* xao = d_x_ao;
+        double* xsc = d_x_sc;
+        parallel_for(dev_, nx, [=] __device__(i64 idx) {
+          const i64 g = idx / ns;
+          xsc[idx] = xao[idx] * ebr[p + static_cast<i64>(pb) * g];
+        });
+        gemm(dev_, 'N', 'T', ns, ns, nmu, 1.0, d_x_sc, ns, d_x_ao, ns, 0.0, gam + static_cast<i64>(p) * nn, ns);
+      }
+      symmetrize_3c_slices(dev_, ns, pb, 0.5, gam);
+      pt.mark("gamma");
+      contract_3c_block(dev_, ns, nau, p0, pb, cmax, gam, sd, hb, h_ao, h_aux);
+      pt.mark("contract");
+      s0 = s1;
+    }
+  }
+}
+
 }  // namespace ldft::gto
