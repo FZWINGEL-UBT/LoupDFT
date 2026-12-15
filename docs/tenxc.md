@@ -10,7 +10,7 @@ hide:
 Rather than bolting empirical D3/D4 dispersion or Hubbard $+U$ parameters onto a semilocal functional, **TenXC v7.1** uses a strictly $O(N^3)/O(N^4)$ three-range cusp-free decomposition with **zero $O(N^5)$ contractions**: exact-constraint short-range ITYH $\mathrm{r}^2\mathrm{SCAN}$ exchange and 3D-UEG-matched short-range correlation, a smooth long-range particle–hole Dyson correlation channel with a non-empirical PGG exchange kernel (`Iso-PGG` in molecules, Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG` in solids) under a uniform neutral-$X(i\omega)$ rALDA floor, and a cusp-free mid-range opposite-spin correlation channel ($\sigma^2=4.0$ `OS-MP2_diff` in molecular `v7_1` or zero-$\sigma^2$ `MR-OS-Ring` in `v7_1_tm` and periodic `tenxc_v7_tm`).
 
 !!! info "Current scope and release status (`main` — `TenXC v7.1`)"
-    - **Molecular `TenXCV7.v7_1(mol)` & `TenXCV7.v7_1_tm(mol)`** (`loupdft/tenxc_v7.py`): Flagship strictly-$O(N^3)/O(N^4)$ molecular presets (closed-shell RKS, open-shell UKS, 1-electron exact, $O(N^3)$ AO-LS-THC automatic crossover at $N_{\mathrm{AO}} \ge 1000$ or VRAM pressure), paired with exact GPU analytic GIAO NMR (`loupdft/tenxc_v7_nmr.py`, `src/operators/gto_v7_nmr.cu`) and exact GPU Tier-1 (`< 10^{-8}\ \mathrm{Ha/Bohr}`) & Tier-2 (`< 10^{-7}\ \mathrm{Ha/Bohr}`) analytic nuclear gradients (`loupdft/tenxc_v7_grad.py`). `TenXCV7.v7_0(mol)` preserves the earlier $a_{\mathrm{sr}} = 0.25$ thermochemistry preset.
+    - **Molecular `TenXCV7.v7_1(mol)` & `TenXCV7.v7_1_tm(mol)`** (`loupdft/tenxc_v7.py`): Flagship strictly-$O(N^3)/O(N^4)$ molecular presets (closed-shell RKS, open-shell UKS, 1-electron exact, $O(N^3)$ AO-LS-THC automatic crossover at $N_{\mathrm{AO}} \ge 1000$ or VRAM pressure), paired with exact GPU analytic GIAO NMR (`loupdft/tenxc_v7_nmr.py`, `src/operators/gto_v7_nmr.cu`) and exact GPU Tier-1 ($< 10^{-8}\ \mathrm{Ha/Bohr}$) & Tier-2 ($< 10^{-7}\ \mathrm{Ha/Bohr}$) analytic nuclear gradients (`loupdft/tenxc_v7_grad.py`). `TenXCV7.v7_0(mol)` preserves the earlier $a_{\mathrm{sr}} = 0.25$ thermochemistry preset.
     - **Periodic `System.tenxc_v7()` & `System.tenxc_v7_tm()`** (`loupdft/periodic_tenxc_v7.py`, `src/api/periodic_tenxc_v7.cu`, `src/derived/periodic_dyson_v7.cu`): Zero-DDH-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$) + pure LR-only `LR-ph-Dyson` (`Full-PGG` at $\omega_{\mathrm{lo}} = 0.45$ default, or exact-FFT `PGG+UEG(c_s=1.0)`, `Iso-PGG`, `dRPA`) with uniform `nspin=1/2` neutral-$X(i\omega)$ rALDA flooring + exact resummed metallic `rSE(∞)` + optional zero-$\sigma^2$ periodic `MR-OS-Ring` (`tenxc_v7_tm()`). Unresummed $\sigma^2 = 4.0$ `OS-MP2_diff` is intentionally excluded from periodic solids.
     - **Molecular `TenXC.v6(mol)` & Periodic `System.tenxc_v6()`** (`loupdft/tenxc.py`, `loupdft/tenxc_grad.py`): Beyond-dRPA `LR-AC-SOSEX`/`AXK`, $\sigma^2$-regularized MP2, Wave-2 $O(N^3)/O(N^4)$ AO-LS-THC (`4.5×–8.7×`), periodic Bloch-ISDF (`21×–81×`) & G-space (`8.7×–17.8×`) exchange-ring correlation, and dense-RI analytic molecular nuclear gradients (`RKS`/`UKS`).
     - **Legacy `TenXC.v4(mol)`, `System.tenxc_v5()`, & Correlated GIAO/pNMR**: Fully retained with zero regression — including closed-shell solvated/embedded correlated GIAO-NMR (`loupdft/tenxc_nmr.py`) and open-shell UKS correlated hyperfine & Curie pNMR (`loupdft/tenxc_nmr_uks.py`).
@@ -44,38 +44,47 @@ Because the smooth long-range Coulomb kernel $\mathrm{erf}(\mu r_{12})/r_{12}$ h
 In `loupdft/tenxc_v7.py` (`src/operators/xc_sr_v7.hpp`, `src/operators/gto_dyson_rpa.{hpp,cu}`), the Coulomb interaction is partitioned into **three smooth regimes** using $(\omega_x, \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})$ with **zero $r_{12} \to 0$ electron-electron cusp in the wavefunction correlation channels** (delivering rapid basis-set convergence at `def2-TZVP` and `pcSseg-2`):
 
 $$
-E_{xc}^{\mathrm{v7.1}} = (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{SR\text{-}ITYH\text{-}r^2SCAN}}(\omega_x)
+E_{xc}^{\mathrm{v7.1}} = (1 - a_{\mathrm{sr}})\,E_x^{\text{SR-ITYH-r}^2\text{SCAN}}(\omega_x)
 + a_{\mathrm{sr}}\,E_x^{\mathrm{HF}}
 + (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{HF,LR}}(\omega_x)
-+ E_c^{\mathrm{SR\text{-}v7}}(\omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})
-+ E_c^{\mathrm{LR\text{-}Dyson}}(\omega_{\mathrm{lo}}; f_{xc}^{\mathrm{Iso\text{-}PGG}})
++ E_c^{\text{SR-v7}}(\omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})
++ E_c^{\text{LR-Dyson}}(\omega_{\mathrm{lo}}; f_{xc}^{\text{Iso-PGG}})
 + E_c^{\mathrm{MR}}(\omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}).
 $$
 
-Because Tier-1 SCF uses the exact target exchange operator $a_{\mathrm{sr}} K + (1 - a_{\mathrm{sr}}) K^{\mathrm{LR}}(\omega_x)$ and exact UEG-matched short-range correlation $E_c^{\mathrm{SR\text{-}v7}}$, Brillouin's theorem gives $E_c^{\mathrm{rSE}} = 0$ cleanly with no orbital-mismatch singles term.
+Because Tier-1 SCF uses the exact target exchange operator $a_{\mathrm{sr}} K + (1 - a_{\mathrm{sr}}) K^{\mathrm{LR}}(\omega_x)$ and exact UEG-matched short-range correlation $E_c^{\text{SR-v7}}$, Brillouin's theorem gives $E_c^{\mathrm{rSE}} = 0$ cleanly with no orbital-mismatch singles term.
 
 1. **Exact 3D-UEG-Matched Short-Range Correlation (`src/operators/xc_sr_v7.hpp`):**
    Scales spin-polarized $\mathrm{r}^2\mathrm{SCAN}$ correlation by a strictly positive, smooth $C^\infty$ 3D-UEG attenuation factor $\eta(r_s, \zeta; \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}) = 1 - g_{\mathrm{lr}}(r_s, \zeta, \omega_{\mathrm{lo}}) - \Delta\eta_{\mathrm{MR}}(r_s, \zeta; \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}) > 0$ calibrated directly to Paziani–Moroni–Gori-Giorgi–Bachelet (2006) LR-UEG QMC and exact real-frequency Lindhard spectral integrals (`max|Δec| = 4.34e-16` vs. Python across 2,816 $(r_s, \zeta, \alpha, \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})$ points; analytic GPU $V_{xc}$ vs. central FD $< 2\times 10^{-10}\ \mathrm{Ha}$). Preserves the exact PW92 UEG sum rule and exact 1-electron zero ($\tau = \tau_W, \lvert\zeta\rvert = 1 \implies e_c^{\mathrm{SR}} = 0$).
+
 2. **Long-Range Particle–Hole Dyson Correlation with `Iso-PGG` Kernel (`gto_dyson_rpa.cu`):**
-   Replaces bare `LR-dRPA` with the coupling-constant-integrated particle–hole Dyson equation using the non-empirical Petersilka–Gossmann–Gross (1996) iso-orbital exchange kernel $f_x^{\mathrm{Iso\text{-}PGG}}(\mathbf{r}, \mathbf{r}') = -w_{\mathrm{iso}}(\mathbf{r}) w_{\mathrm{iso}}(\mathbf{r}') \frac{v_{\mathrm{LR}}(\lvert\mathbf{r}-\mathbf{r}'\rvert)}{\sqrt{\rho(\mathbf{r})\rho(\mathbf{r}')}}$ (with no 1-point local $f_{xc}^{\mathrm{LR\text{-}UEG}}$ in molecules, which degraded aromatic stabilization energies). Stability is guaranteed by enforcing the Olsen–Thygesen (2012) rALDA floor **strictly inside the neutral dressed matrix** $X(i\omega) = \Pi_0^{1/2}(i\omega)\,K\,\Pi_0^{1/2}(i\omega)$ (never clipping raw $K$), preserving:
-   - **Exact 1-electron self-correlation freedom:** $E_c^{\mathrm{LR\text{-}Dyson}} = 0$ on $\mathrm{H}$ and stretched $\mathrm{H}_2^+$ to $< 10^{-12}\ \mathrm{Ha}$ (both RI and THC).
-   - **Exact 2-electron unscreened singlet theorem** ($\mathrm{He}$, $\mathrm{H}_2$): $f_x^{\mathrm{PGG}} = -\frac{1}{2} v_{\mathrm{LR}}$ reduces the Dyson kernel identically to $\frac{1}{2} v_{\mathrm{LR}}$.
-   - **Exact size consistency** at $100\ \text{\AA}$ separation ($< 10^{-8}\ \mathrm{Ha}$ on $\mathrm{H}_2\mathrm{O}\cdots\mathrm{H}_2\mathrm{O}$, $\mathrm{N}_2\cdots\mathrm{N}_2$, $\mathrm{He}\cdots\mathrm{Ne}$).
+   Replaces bare `LR-dRPA` with the coupling-constant-integrated particle–hole Dyson equation using the non-empirical Petersilka–Gossmann–Gross (1996) iso-orbital exchange kernel $f_x^{\text{Iso-PGG}}(\mathbf{r}, \mathbf{r}') = -w_{\mathrm{iso}}(\mathbf{r}) w_{\mathrm{iso}}(\mathbf{r}') \frac{v_{\mathrm{LR}}(\lvert\mathbf{r}-\mathbf{r}'\rvert)}{\sqrt{\rho(\mathbf{r})\rho(\mathbf{r}')}}$ (with no 1-point local $f_{xc}^{\text{LR-UEG}}$ in molecules, which degraded aromatic stabilization energies). Stability is guaranteed by enforcing the Olsen–Thygesen (2012) rALDA floor **strictly inside the neutral dressed matrix** $X(i\omega) = \Pi_0^{1/2}(i\omega)\,K\,\Pi_0^{1/2}(i\omega)$ (never clipping raw $K$), preserving:
+
+    - **Exact 1-electron self-correlation freedom:** $E_c^{\text{LR-Dyson}} = 0$ on $\mathrm{H}$ and stretched $\mathrm{H}_2^+$ to $< 10^{-12}\ \mathrm{Ha}$ (both RI and THC).
+    - **Exact 2-electron unscreened singlet theorem** ($\mathrm{He}$, $\mathrm{H}_2$): $f_x^{\mathrm{PGG}} = -\frac{1}{2} v_{\mathrm{LR}}$ reduces the Dyson kernel identically to $\frac{1}{2} v_{\mathrm{LR}}$.
+    - **Exact size consistency** at $100\ \text{Å}$ separation ($< 10^{-8}\ \mathrm{Ha}$ on $\mathrm{H}_2\mathrm{O}\cdots\mathrm{H}_2\mathrm{O}$, $\mathrm{N}_2\cdots\mathrm{N}_2$, $\mathrm{He}\cdots\mathrm{Ne}$).
+
 3. **Two Strictly-$O(N^3)$ Mid-Range Opposite-Spin Channels (`mr_mode`):**
-   - **`mr_mode="diff"` (Flagship `TenXCV7.v7_1()` & `TenXCV7.v7_0()`):** Cross-term-inclusive $\sigma^2$-regularized opposite-spin MP2 difference (Shee et al., 2021),
-     $$
-     E_c^{\mathrm{MR\text{-}diff}} = c_{\mathrm{mr}}\!\left[E_c^{\mathrm{OS\text{-}MP2}}(\omega_{\mathrm{hi}}; \sigma^2=4.0) - E_c^{\mathrm{OS\text{-}MP2}}(\omega_{\mathrm{lo}}; \sigma^2=4.0)\right],
-     $$
-     evaluated in strictly $O(N^3)$ via 28-node contour-shifted complex Laplace quadrature ($v_{\mathrm{hi}}^2 - v_{\mathrm{lo}}^2 = v_{\mathrm{mr}}^2 + 2 v_{\mathrm{lo}} v_{\mathrm{mr}}$). Including the $2 v_{\mathrm{lo}} v_{\mathrm{mr}}$ cross-term is essential for both thermochemistry (`ALKBDE10`) and GIAO NMR.
-   - **`mr_mode="ring"` (Zero-$\sigma^2$ 3d-TM Preset `TenXCV7.v7_1_tm()`):** Opposite-spin direct-RPA ring difference on the strictly PSD mid-range kernel $v_{\mathrm{mr}} = v(\omega_{\mathrm{hi}}) - v(\omega_{\mathrm{lo}})$,
-     $$
-     E_c^{\mathrm{MR\text{-}OS\text{-}Ring}} = E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha + \Pi_\beta\right) - E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha\right) - E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\beta\right),
-     $$
-     reusing the exact same $\Pi_0(i\omega)$ polarizabilities already formed for Dyson (zero 28-node Laplace loop, zero $\sigma^2$ parameter, exact 1-electron zero, exact closed-shell RKS == UKS). Delivers **chemical accuracy (`1.20 kcal/mol` MAE)** on non-CO Ni(II) spin states and tames strong-MR 3d-TM NMR (`⁵⁷Fe` in $\mathrm{Fe(CO)_5}$, `⁶¹Ni` in $\mathrm{Ni(CO)_4}$).
+
+    - **`mr_mode="diff"` (Flagship `TenXCV7.v7_1()` & `TenXCV7.v7_0()`):** Cross-term-inclusive $\sigma^2$-regularized opposite-spin MP2 difference (Shee et al., 2021):
+
+        $$
+        E_c^{\text{MR-diff}} = c_{\mathrm{mr}}\left[E_c^{\text{OS-MP2}}(\omega_{\mathrm{hi}}; \sigma^2=4.0) - E_c^{\text{OS-MP2}}(\omega_{\mathrm{lo}}; \sigma^2=4.0)\right],
+        $$
+
+        evaluated in strictly $O(N^3)$ via 28-node contour-shifted complex Laplace quadrature ($v_{\mathrm{hi}}^2 - v_{\mathrm{lo}}^2 = v_{\mathrm{mr}}^2 + 2 v_{\mathrm{lo}} v_{\mathrm{mr}}$). Including the $2 v_{\mathrm{lo}} v_{\mathrm{mr}}$ cross-term is essential for both thermochemistry (`ALKBDE10`) and GIAO NMR.
+
+    - **`mr_mode="ring"` (Zero-$\sigma^2$ 3d-TM Preset `TenXCV7.v7_1_tm()`):** Opposite-spin direct-RPA ring difference on the strictly PSD mid-range kernel $v_{\mathrm{mr}} = v(\omega_{\mathrm{hi}}) - v(\omega_{\mathrm{lo}})$:
+
+        $$
+        E_c^{\text{MR-OS-Ring}} = E_c^{\mathrm{dRPA}}\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha + \Pi_\beta\right) - E_c^{\mathrm{dRPA}}\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha\right) - E_c^{\mathrm{dRPA}}\left(\alpha v_{\mathrm{mr}}, \Pi_\beta\right),
+        $$
+
+        reusing the exact same $\Pi_0(i\omega)$ polarizabilities already formed for Dyson (zero 28-node Laplace loop, zero $\sigma^2$ parameter, exact 1-electron zero, exact closed-shell RKS == UKS). Delivers **chemical accuracy (`1.20 kcal/mol` MAE)** on non-CO Ni(II) spin states and tames strong-MR 3d-TM NMR ($^{57}\mathrm{Fe}$ in $\mathrm{Fe(CO)_5}$, $^{61}\mathrm{Ni}$ in $\mathrm{Ni(CO)_4}$).
 
 #### Molecular `TenXCV7` Presets
 
-| Preset | `a_sr` | `omega_x` | `omega_lo` | `omega_hi` | `mr_mode` | `c_mr_os` / `alpha` | Primary Role |
+| Preset | $a_{\mathrm{sr}}$ | $\omega_x$ | $\omega_{\mathrm{lo}}$ | $\omega_{\mathrm{hi}}$ | `mr_mode` | $c_{\mathrm{mr}}/\alpha$ | Primary Role |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
 | **`TenXCV7.v7_1(mol)`** *(flagship default)* | `0.35` | `0.40` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Universal molecular default: `#1` on 3d-TM5 (`2.64`, octahedral `TM4=0.96`), `#1` on Main-16 `pcSseg-2` NMR (`4.57/5.78 ppm`), `ASE=0.53`, `M8=4.91`. |
 | **`TenXCV7.v7_1_tm(mol)`** *(zero-$\sigma^2$ TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring"` (zero $\sigma^2$) | `alpha=1.0` | Strong-MR 3d-TM spin states (`Ni(II) TZ4 = 1.20 kcal/mol`, `5.8×` vs `v6`), `Fe(CO)5` dissociation (`+41.5`), and 3d-TM metal NMR (`⁵⁷Fe`, `⁶¹Ni`). |
@@ -700,13 +709,13 @@ Alanine (`228` AOs, `def2-TZVP`/`def2-universal-jkfit`, `murphy` RTX 4000 Ada, 4
 
 - **Signed $\tau$ projection (Ozaki off):** Alanine wall `2.12510 -> 1.89949 s` (**`-10.62%`**), $\lvert\Delta E\rvert = 5.70\times 10^{-11}\ \mathrm{Eh}$; ethanol `0.59929 -> 0.58102 s`, $\lvert\Delta E\rvert = 3.13\times 10^{-13}\ \mathrm{Eh}$.
 - **Host Rys sharing + dense shell-pair grouping (`4226dbf` vs. `5b3c193`, `TenXC.screened`):** Alanine Ozaki on `2.08846 -> 1.94912 s`, Ozaki off `2.20758 -> 2.06301 s`, bitwise-identical energy.
-- **Active-gap quadrature accuracy:** Cut absolute OS error ($\mu\mathrm{Eh}$) on stretched $\mathrm{H}_2$ at $10\ \text{\AA}$ from `28.682 -> 0.000327`, at $11\ \text{\AA}$ from `12.703 -> 0.000002`, and on frozen-core $\mathrm{H}_2\mathrm{O}$/def2-TZVP from `0.470 -> 0.01175`.
+- **Active-gap quadrature accuracy:** Cut absolute OS error ($\mu\mathrm{Eh}$) on stretched $\mathrm{H}_2$ at $10\ \text{Å}$ from `28.682 -> 0.000327`, at $11\ \text{Å}$ from `12.703 -> 0.000002`, and on frozen-core $\mathrm{H}_2\mathrm{O}$/def2-TZVP from `0.470 -> 0.01175`.
 
 #### Historical 1-Electron Self-Interaction Check (`cb627cf`, Stretched H₂⁺, `cc-pVTZ`, Table 7.2c)
 
 Binding energy $E(R) - E(\mathrm{H})$ in kcal/mol and long-range correlation energy $E_c$ in mHa ($\mu = 0.42\ \mathrm{bohr}^{-1}$):
 
-| $R$ ($\text{\AA}$) | Exact (UHF) | PBE | PBE0 | $\mathrm{r}^2\mathrm{SCAN}$ | TenXC (`lr-dRPA`) | TenXC (`+AC-SOSEX`) | TenXC (`+AXK`) | $E_c^{\mathrm{lr\text{-}dRPA}}$ (mHa) | $E_c^{\mathrm{dRPA+SOSEX}}$ (mHa) | $E_c^{\mathrm{dRPA+AXK}}$ (mHa) |
+| $R$ ($\text{Å}$) | Exact (UHF) | PBE | PBE0 | $\mathrm{r}^2\mathrm{SCAN}$ | TenXC (`lr-dRPA`) | TenXC (`+AC-SOSEX`) | TenXC (`+AXK`) | $E_c^{\mathrm{lr\text{-}dRPA}}$ (mHa) | $E_c^{\mathrm{dRPA+SOSEX}}$ (mHa) | $E_c^{\mathrm{dRPA+AXK}}$ (mHa) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1.0 | **−63.86** | −67.36 | −66.61 | −66.78 | −64.56 | −64.52 | −64.52 | −0.4066 | $+4.34\times 10^{-16}$ | −0.0115 |
 | 2.0 | **−31.95** | −51.95 | −46.36 | −47.10 | −42.97 | −41.52 | −41.74 | −2.6566 | $+4.34\times 10^{-16}$ | −0.3559 |
@@ -1075,44 +1084,44 @@ All 51 parameters of `TenXC.__init__` verified directly against `loupdft/tenxc.p
 For the complete bibliography across all LoupDFT modules, see [Literature & Citations](reference/papers.md) and [Solvation & QM/MACE Sources](PAPER_SOURCES_SOLVATION.md). Foundational sources cited directly in TenXC code and validation:
 
 - **Range-separated Coulomb integrals & auxiliary fits:**
-  - P. M. W. Gill & R. D. Adamson, *Chem. Phys. Lett.* **261**, 105 (1996); R. Ahlrichs, *Phys. Chem. Chem. Phys.* **8**, 3072 (2006) (range-separated Rys quadrature).
-  - F. Weigend, M. Häser, H. Patzelt & R. Ahlrichs, *Chem. Phys. Lett.* **294**, 143 (1998); A. Hellweg et al., *Theor. Chem. Acc.* **117**, 587 (2007); D. Rappoport & F. Furche, *J. Chem. Phys.* **133**, 134105 (2010) (valence & diffuse `def2-*d-rifit` correlation fits).
+    - P. M. W. Gill & R. D. Adamson, *Chem. Phys. Lett.* **261**, 105 (1996); R. Ahlrichs, *Phys. Chem. Chem. Phys.* **8**, 3072 (2006) (range-separated Rys quadrature).
+    - F. Weigend, M. Häser, H. Patzelt & R. Ahlrichs, *Chem. Phys. Lett.* **294**, 143 (1998); A. Hellweg et al., *Theor. Chem. Acc.* **117**, 587 (2007); D. Rappoport & F. Furche, *J. Chem. Phys.* **133**, 134105 (2010) (valence & diffuse `def2-*d-rifit` correlation fits).
 - **Short-range exchange, complementary correlation, and VV10 / rVV10:**
-  - P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996); A. Savin (Elsevier, 1996); J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004).
-  - H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001) (ITYH short-range exchange attenuation).
-  - J. W. Furness, A. D. Kaplan, J. Ning, J. P. Perdew & J. Sun, *J. Phys. Chem. Lett.* **11**, 8208 (2020) ($\mathrm{r}^2\mathrm{SCAN}$ meta-GGA).
-  - E. Goll, H.-J. Werner & H. Stoll, *Phys. Chem. Chem. Phys.* **7**, 3917 (2005); W. Zhu, J. Toulouse, A. Savin & J. G. Ángyán, *J. Chem. Phys.* **132**, 244108 (2010) (short-range PBE & complementary dRPA correlation).
-  - J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008) (CHG); T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008) (HJS); J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992) (PW92 QMC & RPA UEG).
-  - O. A. Vydrov & T. Van Voorhis, *J. Chem. Phys.* **133**, 244103 (2010) (VV10); R. Sabatini, T. Gorni & S. de Gironcoli, *Phys. Rev. B* **87**, 041108(R) (2013) (periodic $O(N\log N)$ rVV10).
+    - P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996); A. Savin (Elsevier, 1996); J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004).
+    - H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001) (ITYH short-range exchange attenuation).
+    - J. W. Furness, A. D. Kaplan, J. Ning, J. P. Perdew & J. Sun, *J. Phys. Chem. Lett.* **11**, 8208 (2020) ($\mathrm{r}^2\mathrm{SCAN}$ meta-GGA).
+    - E. Goll, H.-J. Werner & H. Stoll, *Phys. Chem. Chem. Phys.* **7**, 3917 (2005); W. Zhu, J. Toulouse, A. Savin & J. G. Ángyán, *J. Chem. Phys.* **132**, 244108 (2010) (short-range PBE & complementary dRPA correlation).
+    - J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008) (CHG); T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008) (HJS); J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992) (PW92 QMC & RPA UEG).
+    - O. A. Vydrov & T. Van Voorhis, *J. Chem. Phys.* **133**, 244103 (2010) (VV10); R. Sabatini, T. Gorni & S. de Gironcoli, *Phys. Rev. B* **87**, 041108(R) (2013) (periodic $O(N\log N)$ rVV10).
 - **Fifth-rung correlation, ROKS/stability, and numerical linear algebra:**
-  - J. Toulouse et al., *Phys. Rev. Lett.* **102**, 096404 (2009); H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010) (RI-dRPA Sylvester determinant).
-  - G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010) (AC-SOSEX); J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013) (AXK).
-  - X. Ren, A. Tkatchenko, P. Rinke & M. Scheffler, *Phys. Rev. Lett.* **106**, 153003 (2011); X. Ren et al., *Phys. Rev. B* **88**, 035120 (2013); J. Klimeš et al., *J. Chem. Phys.* **143**, 102816 (2015) (semicanonical/metallic rSE).
-  - S. Grimme, *J. Chem. Phys.* **118**, 9095 (2003) (SCS-MP2); Y. Jung et al., *J. Chem. Phys.* **121**, 9793 (2004) (Laplace SOS-RI-MP2); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018) ($\kappa$-regularized MP2).
-  - P. J. Knowles, J. S. Andrews, R. D. Amos, N. C. Handy & J. A. Pople, *Chem. Phys. Lett.* **186**, 130 (1991) (ROKS semicanonical post-SCF); K. Pierloot, Q. M. Phung & A. Domingo, *J. Chem. Theory Comput.* **13**, 537 (2017) (3d-TM 3s3p semicore).
-  - R. Seeger & J. A. Pople, *J. Chem. Phys.* **66**, 3045 (1977); R. Bauernschmitt & R. Ahlrichs, *J. Chem. Phys.* **104**, 9047 (1996) (orbital-Hessian stability).
-  - G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969); NIST DLMF §§19.12, 22.4, 22.5, 22.13; K. Ozaki et al., *Numer. Algorithms* **59**, 95 (2012); H. Ootomo, K. Ozaki & R. Yokota, *Int. J. High Perform. Comput. Appl.* (2024) (Ozaki Scheme I).
+    - J. Toulouse et al., *Phys. Rev. Lett.* **102**, 096404 (2009); H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010) (RI-dRPA Sylvester determinant).
+    - G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010) (AC-SOSEX); J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013) (AXK).
+    - X. Ren, A. Tkatchenko, P. Rinke & M. Scheffler, *Phys. Rev. Lett.* **106**, 153003 (2011); X. Ren et al., *Phys. Rev. B* **88**, 035120 (2013); J. Klimeš et al., *J. Chem. Phys.* **143**, 102816 (2015) (semicanonical/metallic rSE).
+    - S. Grimme, *J. Chem. Phys.* **118**, 9095 (2003) (SCS-MP2); Y. Jung et al., *J. Chem. Phys.* **121**, 9793 (2004) (Laplace SOS-RI-MP2); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018) ($\kappa$-regularized MP2).
+    - P. J. Knowles, J. S. Andrews, R. D. Amos, N. C. Handy & J. A. Pople, *Chem. Phys. Lett.* **186**, 130 (1991) (ROKS semicanonical post-SCF); K. Pierloot, Q. M. Phung & A. Domingo, *J. Chem. Theory Comput.* **13**, 537 (2017) (3d-TM 3s3p semicore).
+    - R. Seeger & J. A. Pople, *J. Chem. Phys.* **66**, 3045 (1977); R. Bauernschmitt & R. Ahlrichs, *J. Chem. Phys.* **104**, 9047 (1996) (orbital-Hessian stability).
+    - G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969); NIST DLMF §§19.12, 22.4, 22.5, 22.13; K. Ozaki et al., *Numer. Algorithms* **59**, 95 (2012); H. Ootomo, K. Ozaki & R. Yokota, *Int. J. High Perform. Comput. Appl.* (2024) (Ozaki Scheme I).
 - **Periodic EXX, DDH, G-space RPA, and quadrupole corrections:**
-  - J. H. Skone, M. Govoni & G. Galli, *Phys. Rev. B* **89**, 195112 (2014) (self-consistent DDH).
-  - L. Lin, *J. Chem. Theory Comput.* **12**, 2242 (2016) (ACE); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5458 (2017) (PW occupied-subspace Pulay DIIS).
-  - M. Gajdoš, K. Hummer, G. Kresse, J. Furthmüller & F. Bechstedt, *Phys. Rev. B* **73**, 045112 (2006) (optical velocity & degenerate intraband manifold).
-  - J. Harl & G. Kresse, *Phys. Rev. B* **77**, 045136 (2008); *Phys. Rev. B* **81**, 115126 (2010), Sec. II.C (periodic RPA & metallic $\mathbf{q}\to\mathbf{0}$ treatment).
-  - P. Broqvist, A. Alkauskas & A. Pasquarello, *Phys. Rev. B* **80**, 085114 (2009); P. Carrier, S. Rohra & A. Görling, *Phys. Rev. B* **75**, 205126 (2007); J. Spencer & A. Alavi, *Phys. Rev. B* **77**, 193110 (2008); R. Sundararaman & T. A. Arias, *Phys. Rev. B* **87**, 165122 (2013) (EXX zero-mode & quadrupole finite-size corrections).
-  - N. Marzari & D. Vanderbilt, *Phys. Rev. B* **56**, 12847 (1997); R. Resta, *Phys. Rev. Lett.* **80**, 1800 (1998) (quantum metric / cumulant).
+    - J. H. Skone, M. Govoni & G. Galli, *Phys. Rev. B* **89**, 195112 (2014) (self-consistent DDH).
+    - L. Lin, *J. Chem. Theory Comput.* **12**, 2242 (2016) (ACE); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5458 (2017) (PW occupied-subspace Pulay DIIS).
+    - M. Gajdoš, K. Hummer, G. Kresse, J. Furthmüller & F. Bechstedt, *Phys. Rev. B* **73**, 045112 (2006) (optical velocity & degenerate intraband manifold).
+    - J. Harl & G. Kresse, *Phys. Rev. B* **77**, 045136 (2008); *Phys. Rev. B* **81**, 115126 (2010), Sec. II.C (periodic RPA & metallic $\mathbf{q}\to\mathbf{0}$ treatment).
+    - P. Broqvist, A. Alkauskas & A. Pasquarello, *Phys. Rev. B* **80**, 085114 (2009); P. Carrier, S. Rohra & A. Görling, *Phys. Rev. B* **75**, 205126 (2007); J. Spencer & A. Alavi, *Phys. Rev. B* **77**, 193110 (2008); R. Sundararaman & T. A. Arias, *Phys. Rev. B* **87**, 165122 (2013) (EXX zero-mode & quadrupole finite-size corrections).
+    - N. Marzari & D. Vanderbilt, *Phys. Rev. B* **56**, 12847 (1997); R. Resta, *Phys. Rev. Lett.* **80**, 1800 (1998) (quantum metric / cumulant).
 - **Correlated GIAO NMR, c-mGGA, hyperfine, Curie pNMR, and solvation:**
-  - J. Gauss, *J. Chem. Phys.* **99**, 3629 (1993); J. Gauss & J. F. Stanton, *J. Chem. Phys.* **104**, 2574 (1996); S. Loibl & M. Schütz, *J. Chem. Phys.* **137**, 084107 (2012) (RI/DF GIAO-MP2).
-  - A. M. Burow, J. E. Bates, F. Furche & H. Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014) (RI-dRPA analytic response & 1-RDM).
-  - G. L. Stoychev, A. A. Auer & F. Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018) (GIAO double-hybrid DFT); M. Bühl, *Chem. Phys. Lett.* **267**, 251 (1997) (3d-TM NMR correlation).
-  - J. F. Dobson, *J. Chem. Phys.* **98**, 8870 (1993); C. Holzer & Y. J. Franzke, *J. Chem. Phys.* **157**, 204102 (2022) (c-mGGA current response).
-  - F. Neese, *J. Chem. Phys.* **118**, 3939 (2003); S. Kossmann & F. Neese, *J. Chem. Theory Comput.* **6**, 2325 (2010) (relaxed correlated hyperfine couplings).
-  - T. O. Pennanen & J. Vaara, *J. Chem. Phys.* **128**, 044115 (2008); M. Kaupp & F. H. Köhler, *Coord. Chem. Rev.* **253**, 2376 (2009) (Kurland–McGarvey / Curie pNMR).
-  - D. M. York & M. Karplus, *J. Phys. Chem. A* **103**, 11060 (1999); A. W. Lange & J. M. Herbert, *J. Chem. Phys.* **133**, 244111 (2010); E. Cancès, Y. Maday & B. Stamm, *J. Chem. Phys.* **139**, 054111 (2013); J. M. Olsen, K. Aidas & J. Kongsted, *J. Chem. Theory Comput.* **6**, 3721 (2010).
+    - J. Gauss, *J. Chem. Phys.* **99**, 3629 (1993); J. Gauss & J. F. Stanton, *J. Chem. Phys.* **104**, 2574 (1996); S. Loibl & M. Schütz, *J. Chem. Phys.* **137**, 084107 (2012) (RI/DF GIAO-MP2).
+    - A. M. Burow, J. E. Bates, F. Furche & H. Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014) (RI-dRPA analytic response & 1-RDM).
+    - G. L. Stoychev, A. A. Auer & F. Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018) (GIAO double-hybrid DFT); M. Bühl, *Chem. Phys. Lett.* **267**, 251 (1997) (3d-TM NMR correlation).
+    - J. F. Dobson, *J. Chem. Phys.* **98**, 8870 (1993); C. Holzer & Y. J. Franzke, *J. Chem. Phys.* **157**, 204102 (2022) (c-mGGA current response).
+    - F. Neese, *J. Chem. Phys.* **118**, 3939 (2003); S. Kossmann & F. Neese, *J. Chem. Theory Comput.* **6**, 2325 (2010) (relaxed correlated hyperfine couplings).
+    - T. O. Pennanen & J. Vaara, *J. Chem. Phys.* **128**, 044115 (2008); M. Kaupp & F. H. Köhler, *Coord. Chem. Rev.* **253**, 2376 (2009) (Kurland–McGarvey / Curie pNMR).
+    - D. M. York & M. Karplus, *J. Phys. Chem. A* **103**, 11060 (1999); A. W. Lange & J. M. Herbert, *J. Chem. Phys.* **133**, 244111 (2010); E. Cancès, Y. Maday & B. Stamm, *J. Chem. Phys.* **139**, 054111 (2013); J. M. Olsen, K. Aidas & J. Kongsted, *J. Chem. Theory Comput.* **6**, 3721 (2010).
 - **TenXC v7.1 LR-ph-Dyson, UEG, $\sigma^2$-MP2, THC & Bloch-ISDF:**
-  - M. Petersilka, U. J. Gossmann & E. K. U. Gross, *Phys. Rev. Lett.* **76**, 1212 (1996) (PGG exchange kernel).
-  - T. Olsen & K. S. Thygesen, *Phys. Rev. B* **86**, 081103(R) (2012) (rALDA kernel stability floor).
-  - S. Paziani, S. Moroni, P. Gori-Giorgi & G. B. Bachelet, *Phys. Rev. B* **73**, 155111 (2006) (long-range UEG QMC correlation).
-  - J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, *J. Phys. Chem. Lett.* **12**, 12084 (2021) ($\sigma^2$-regularized MP2).
-  - E. G. Hohenstein, R. M. Parrish & T. J. Martínez, *J. Chem. Phys.* **137**, 044103 (2012); R. M. Parrish et al., *J. Chem. Phys.* **137**, 224106 (2012) (least-squares tensor hypercontraction, LS-THC).
-  - J. Lu & L. Ying, *J. Comput. Phys.* **302**, 329 (2015); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5420 (2017) (interpolative separable density fitting, ISDF).
+    - M. Petersilka, U. J. Gossmann & E. K. U. Gross, *Phys. Rev. Lett.* **76**, 1212 (1996) (PGG exchange kernel).
+    - T. Olsen & K. S. Thygesen, *Phys. Rev. B* **86**, 081103(R) (2012) (rALDA kernel stability floor).
+    - S. Paziani, S. Moroni, P. Gori-Giorgi & G. B. Bachelet, *Phys. Rev. B* **73**, 155111 (2006) (long-range UEG QMC correlation).
+    - J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, *J. Phys. Chem. Lett.* **12**, 12084 (2021) ($\sigma^2$-regularized MP2).
+    - E. G. Hohenstein, R. M. Parrish & T. J. Martínez, *J. Chem. Phys.* **137**, 044103 (2012); R. M. Parrish et al., *J. Chem. Phys.* **137**, 224106 (2012) (least-squares tensor hypercontraction, LS-THC).
+    - J. Lu & L. Ying, *J. Comput. Phys.* **302**, 329 (2015); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5420 (2017) (interpolative separable density fitting, ISDF).
 - **Benchmarks & counterpoise:**
-  - S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); L. Goerigk et al., *Phys. Chem. Chem. Phys.* **19**, 32184 (2017) (GMTKN55); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011) (S66).
+    - S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); L. Goerigk et al., *Phys. Chem. Chem. Phys.* **19**, 32184 (2017) (GMTKN55); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011) (S66).

@@ -125,7 +125,7 @@ $$
 C_{P,\mu\nu} = \sum_{Q \in D_{AB}} \bigl(M_{D_{AB}}^{-1}\bigr)_{PQ} (Q|\mu\nu), \qquad P \in D_{AB},
 $$
 
-where the local auxiliary domain $D_{AB}$ includes atoms $A$, $B$, and neighbors within `ldf_rdom` (default $1.8\ \text{\AA}$, `LOUPDFT_GTO_LDF_RDOM`), screened by `ldf_pcut` (default $10^{-10}$, `LOUPDFT_GTO_LDF_PCUT`).
+where the local auxiliary domain $D_{AB}$ includes atoms $A$, $B$, and neighbors within `ldf_rdom` (default $1.8\ \text{Å}$, `LOUPDFT_GTO_LDF_RDOM`), screened by `ldf_pcut` (default $10^{-10}$, `LOUPDFT_GTO_LDF_PCUT`).
 
 - **$O(N^2)$ memory scaling** (PBE0/`pcSseg-2`/`def2-universal-jkfit`): cuts stored fit bytes `2064 -> 715 MB` on caffeine ($2.89\times$), `9015 -> 1482 MB` on `Ala4` ($6.08\times$), and `65893 -> 4562 MB` on `Ala8` ($14.44\times$, fit build `13.41 s` vs `76.86 s` dense).
 - **Exact direct global DF-$J$** (`set_j_mode`: `0` pure FP64, `3` early mixed, `1` FP64 reference, `2` post-switch incremental $\Delta J$ against fixed reference): agrees with FP64 on `Ala4` to $1.26\times 10^{-10}\ E_h$.
@@ -197,8 +197,8 @@ See [Solvation, Embedding & QM/MACE Coupling](solvation-and-qmml.md) for the com
 
 `loupdft.molecular_opt` provides four high-level interfaces supporting closed-shell (`spin=0`), open-shell (`spin > 0` via `NativeUKS`), and solvated/embedded (`solvent=`, `embedding=`) molecules:
 
-- **`NativeCalculator`**: ASE `Calculator` returning energy (eV) and forces (eV/$\text{\AA}$). Warm-starts each step from the previous step's re-orthonormalized occupied orbitals (both RKS and spin-polarized UKS), defaults to `coarse_grid_level=max(grid_level-3, 0)`, `coarse_switch=1e-3`, `single_switch=1e-5`, `conv_tol=1e-10`, `conv_tol_grad=1e-6`, and pins single-GPU dense DF (`fit_method="dense", k_method="df"`).
-- **`optimize(symbols, positions, ..., spin=0, solvent=None, embedding=None, **scf)`**: Relaxes with ASE `"bfgs"` (default), `"lbfgs"`, or `"fire"` to `fmax` (eV/$\text{\AA}$, default `0.01`), returning `OptResult(symbols, positions, energy, converged, steps, forces)`.
+- **`NativeCalculator`**: ASE `Calculator` returning energy (eV) and forces (eV/$\text{Å}$). Warm-starts each step from the previous step's re-orthonormalized occupied orbitals (both RKS and spin-polarized UKS), defaults to `coarse_grid_level=max(grid_level-3, 0)`, `coarse_switch=1e-3`, `single_switch=1e-5`, `conv_tol=1e-10`, `conv_tol_grad=1e-6`, and pins single-GPU dense DF (`fit_method="dense", k_method="df"`).
+- **`optimize(symbols, positions, ..., spin=0, solvent=None, embedding=None, **scf)`**: Relaxes with ASE `"bfgs"` (default), `"lbfgs"`, or `"fire"` to `fmax` (eV/$\text{Å}$, default `0.01`), returning `OptResult(symbols, positions, energy, converged, steps, forces)`.
 - **`optimize_many(molecules, **kwargs)`**: Sequential GPU batch optimization capturing per-molecule exceptions inline.
 - **`optimize_shielding(..., spin=0, solvent=None, embedding=None, opt_kwargs=None, nmr_kwargs=None)`**: Runs `optimize()` followed by `loupdft.molecular_nmr.shielding(..., device="native")` at the relaxed geometry (ORCA `! PBE0 pcSseg-2 Opt NMR` equivalent).
 
@@ -350,14 +350,14 @@ On MMFF alanine at PBE0/`pcSseg-2` (`fmax=0.001 eV/A`, BFGS, `leeloo` shared RTX
 | `xc` | `"pbe0"` | `"hf"`, `"lda"` / `"lda,pw_mod"`, `"pbe"` / `"pbe,pbe"`, `"pbe0"`, `"r2scan"`, `"c-r2scan"`, `"r2scan0"`, `"c-r2scan0"`, `"r2scan50"`, `"c-r2scan50"` |
 | `auxbasis` | `"def2-universal-jkfit"` | PySCF auxiliary basis name/dict, or `"etb"` (`df.aug_etb`) |
 | `grid_level` | `3` | PySCF Becke grid level (0–9) |
-| `conv_tol`, `conv_tol_grad` | `1e-10`, $\sqrt{\text{conv\_tol}}$ | Energy change ($E_h$, automatically floored by `PolarMacePolarizer.recommended_conv_tol_ha` when coupled to FP32 `MACE-POLAR-1`) and residual thresholds. `NativeRKS` checks max $|FDS - SDF|$; `NativeUKS` also requires the joint two-spin Frobenius norm to pass. |
+| `conv_tol`, `conv_tol_grad` | `1e-10`, $\sqrt{\text{conv\_tol}}$ | Energy change ($E_h$, automatically floored by `PolarMacePolarizer.recommended_conv_tol_ha` when coupled to FP32 `MACE-POLAR-1`) and residual thresholds. `NativeRKS` checks max $\lvert FDS - SDF \rvert$; `NativeUKS` also requires the joint two-spin Frobenius norm to pass. |
 | `max_cycle` | `100` | Maximum SCF iterations |
 | `coarse_grid_level`, `coarse_switch` | `None`, `1e-4` | Coarse early-cycle grid level and commutator threshold to switch to `grid_level` |
 | `single_switch` | `None` | If set (e.g. `1e-4`), run early cycles with FP32 $K$/XC, then FP64 reference + FP32 incremental updates. Keep `None` for strict $<10^{-10}\ E_h$ cross-rank energy parity on large bases (`pcSseg-3`). |
 | `level_shift`, `damping`, `damp_cycles` | `0.0`, `0.0`, `0` | SCF stabilization: virtual shift ($E_h$) and Fock damping for the first `damp_cycles` iterations |
 | `diis_space`, `diis_start` | `8`, `1` | CDIIS subspace size and starting cycle |
 | `fit_method` | `None` (`"auto"`) | `"auto"`, `"dense"`, or `"local"` (overrides `LOUPDFT_GTO_FIT`) |
-| `ldf_rdom`, `ldf_pcut` | `None` (`1.8` $\text{\AA}$, `1e-10`) | Local DF domain radius ($\text{\AA}$) and atom-pair screening cutoff |
+| `ldf_rdom`, `ldf_pcut` | `None` (`1.8` $\text{Å}$, `1e-10`) | Local DF domain radius ($\text{Å}$) and atom-pair screening cutoff |
 | `k_method` | `None` (`"auto"`) | `"auto"`, `"df"`, or `"cosx"` (overrides `LOUPDFT_GTO_K`) |
 | `cosx_grid_level` | `1` (explicit) / `"tuned"` (auto) | PySCF level int, `"tuned"`, or `atom_grid` tuple/dict (overrides `LOUPDFT_GTO_COSX_GRID`) |
 | `k_local` | `None` | Opt-in localized occupied-orbital $K$ completeness threshold (e.g., `1e-6`; overrides `LOUPDFT_GTO_LOCAL_K`) |

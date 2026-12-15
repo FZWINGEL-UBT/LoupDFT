@@ -277,12 +277,12 @@ Opaque handle: `typedef struct ldft_solv ldft_solv;`
 | --- | --- |
 | `ldft_solv_ext_vmat` | Evaluates Gaussian-smeared (or bare `zeta == 0`) external monopole + dipole potential matrix $V_{\text{ext},\mu\nu}$ (`nao × nao`). |
 | `ldft_solv_ext_phi_field` | Evaluates electronic potential $\phi$, electric field $\mathbf{E} = -\nabla\phi$, and symmetric 6-component Hessian $\partial_i\partial_j\phi$ at external sites (each output nullable). |
-| `ldft_solv_ext_giao_h1` | Evaluates antisymmetric GIAO derivative $V_{\text{ext},x,\mu\nu}^{(1,B)} = +\frac{1}{2}[(\mathbf{R}_\mu - \mathbf{R}_\nu) \times \langle\mu|\mathbf{r} V_{\text{ext}}|\nu\rangle]_x$ (`3 × nao × nao`, C row-major). |
+| `ldft_solv_ext_giao_h1` | Evaluates antisymmetric GIAO derivative $V_{\text{ext},x,\mu\nu}^{(1,B)} = +\frac{1}{2}[(\mathbf{R}_\mu - \mathbf{R}_\nu) \times \langle\mu\vert\mathbf{r} V_{\text{ext}}\vert\nu\rangle]_x$ (`3 × nao × nao`, C row-major). |
 | `ldft_solv_ext_grad_qm` | Exact QM-atom Pulay nuclear gradient $\partial_{\mathbf{R}_I}\operatorname{tr}[D V_{\text{ext}}]$ (`natm × 3`). |
 | `ldft_solv_aux_v_from_sites` | Single-center auxiliary Gaussian contraction $v_{\text{aux}}[P]$ for charge-constrained far-field RI embedding. |
 | `ldft_solv_aux_phi_field` | Evaluates auxiliary-fitted density potential, field, and Hessian at external sites from `c_aux[naux]`. |
 | `ldft_solv_aux_grad_qm` | Exact QM auxiliary-center nuclear gradient of $-\sum_P c_{\text{aux}}[P] v_{\text{aux}}[P]$ (`natm × 3`). |
-| `ldft_solv_pauli_vmat_giao` | Local multiplicative Gaussian Pauli repulsive wall $V_{\text{pauli}}(\mathbf{r}) = \sum_a A_a e^{-\beta_a |\mathbf{r} - \mathbf{R}_a|^2}$ and/or its GIAO derivative `h1_out` (either nullable). |
+| `ldft_solv_pauli_vmat_giao` | Local multiplicative Gaussian Pauli repulsive wall $V_{\text{pauli}}(\mathbf{r}) = \sum_a A_a e^{-\beta_a \lvert\mathbf{r} - \mathbf{R}_a\rvert^2}$ and/or its GIAO derivative `h1_out` (either nullable). |
 | `ldft_solv_pauli_grad` | Exact QM (`natm × 3`) and MM (`nsites × 3`) nuclear gradients of $\operatorname{tr}[D V_{\text{pauli}}]$ (either nullable). |
 
 ### Layer 3: SwIG PCM / SMD, $O(N)$ ddCOSMO / ddPCM & Thole Polarizable Embedding
