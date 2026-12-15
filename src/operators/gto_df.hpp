@@ -51,7 +51,8 @@ std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const Host
 // stable small-L-first order instead of transferring a cubic list per pass.
 struct TripleBlocks {
   TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
-               const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center);
+               const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center,
+               double omega = 0.0);
   std::pair<int, int> expand(Device& dev, int norb, int s0, int s1, Triple* tr) const;
   // After allocating all panels, use spare scratch for this pass only.
   ProductCache products(Device& dev, const Shell* shells, const double* exps, const double* coefs) const;
@@ -66,6 +67,10 @@ struct TripleBlocks {
   i64 pair_slots = 0;
   std::vector<i64> prefix;
   i64* offsets;
+  // Exact spatial shell-triple screening for short-range erfc(|omega| r)/r (omega < 0.0).
+  bool erfc_screened_ = false;
+  std::vector<std::vector<Pair>> erfc_small_;
+  std::vector<std::vector<Pair>> erfc_large_;
 };
 
 // A cache of unpacked B shared by the one-device and sharded exchange

@@ -565,7 +565,8 @@ std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const Host
 }
 
 TripleBlocks::TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
-                           const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center) {
+                           const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center,
+                           double omega) {
   std::vector<Pair> kept;
   kept.reserve(sorted.size());
   std::vector<int> counts(lmax + 1);
@@ -587,6 +588,59 @@ TripleBlocks::TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& a
     prefix.push_back(prefix.back() + (c.l <= lmax ? counts[lmax - c.l] : 0));
   }
   np = static_cast<int>(kept.size());
+  // For short-range erfc(|omega| r)/r (omega < 0), pre-screen shell triples (a,b,c) using the exact
+  // geometric lower bound on T_erfc = rho * (omega^2 / (rho + omega^2)) * |P - C|^2 > 52.0
+  // (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
+  if (omega < 0.0 && np > 0 && !aux.shells.empty()) {
+    erfc_screened_ = true;
+    const double om2 = omega * omega;
+    std::vector<double> orb_amin(orb.shells.size(), 1e300);
+    for (std::size_t s = 0; s < orb.shells.size(); ++s) {
+      const Shell& sh = orb.shells[s];
+      double amin = 1e300;
+      for (int p = 0; p < sh.nprim; ++p) amin = std::min(amin, orb.exps[sh.prim + p]);
+      orb_amin[s] = amin;
+    }
+    struct PairBound {
+      double mx, my, mz, rad, pmin;
+      int lab;
+    };
+    std::vector<PairBound> pbounds(np);
+    for (int k = 0; k < np; ++k) {
+      const Shell &a = orb.shells[kept[k].a], &b = orb.shells[kept[k].b];
+      const double dx = a.center[0] - b.center[0];
+      const double dy = a.center[1] - b.center[1];
+      const double dz = a.center[2] - b.center[2];
+      pbounds[k] = {0.5 * (a.center[0] + b.center[0]),
+                    0.5 * (a.center[1] + b.center[1]),
+                    0.5 * (a.center[2] + b.center[2]),
+                    0.5 * std::sqrt(dx * dx + dy * dy + dz * dz),
+                    orb_amin[kept[k].a] + orb_amin[kept[k].b],
+                    a.l + b.l};
+    }
+    const std::size_t naux_sh = aux.shells.size();
+    erfc_small_.resize(naux_sh);
+    erfc_large_.resize(naux_sh);
+    for (std::size_t ci = 0; ci < naux_sh; ++ci) {
+      const Shell& c = aux.shells[ci];
+      double qmin = 1e300;
+      for (int p = 0; p < c.nprim; ++p) qmin = std::min(qmin, aux.exps[c.prim + p]);
+      auto& sm = erfc_small_[ci];
+      auto& lg = erfc_large_[ci];
+      for (int k = 0; k < np; ++k) {
+        const auto& pb = pbounds[k];
+        const double dcx = pb.mx - c.center[0];
+        const double dcy = pb.my - c.center[1];
+        const double dcz = pb.mz - c.center[2];
+        const double dmin = std::max(0.0, std::sqrt(dcx * dcx + dcy * dcy + dcz * dcz) - pb.rad);
+        const double rmin = (pb.pmin * qmin) / (pb.pmin + qmin);
+        const double aeff = (rmin * om2) / (rmin + om2);
+        if (aeff * dmin * dmin > 52.0) continue;
+        if (pb.lab + c.l <= lmax) sm.push_back(kept[k]);
+        else lg.push_back(kept[k]);
+      }
+    }
+  }
   // Don't build a quadratic map for a sparse, very large shell list.
   // The maximum size also bounds the triangular index to signed int.
   constexpr i64 cap = 64LL << 20;
@@ -656,6 +710,23 @@ ProductCache TripleBlocks::products(Device& dev, const Shell* shells, const doub
 
 std::pair<int, int> TripleBlocks::expand(Device& dev, int norb, int s0, int s1, Triple* tr) const {
   if (!np) return {0, 0};
+  if (erfc_screened_) {
+    std::vector<Triple> host_tr;
+    int small = 0;
+    for (int c = s0; c < s1; ++c) small += static_cast<int>(erfc_small_[c].size());
+    int total = small;
+    for (int c = s0; c < s1; ++c) total += static_cast<int>(erfc_large_[c].size());
+    if (total == 0) return {0, 0};
+    host_tr.reserve(total);
+    for (int c = s0; c < s1; ++c) {
+      for (const Pair& p : erfc_small_[c]) host_tr.push_back({p.a, p.b, norb + c});
+    }
+    for (int c = s0; c < s1; ++c) {
+      for (const Pair& p : erfc_large_[c]) host_tr.push_back({p.a, p.b, norb + c});
+    }
+    dev.upload(tr, host_tr.data(), host_tr.size() * sizeof(Triple));
+    return {total, small};
+  }
   LDFT_REQUIRE(static_cast<i64>(np) * (s1 - s0) <= std::numeric_limits<int>::max(),
                "gto: too many shell triples for one integral block");
   const int total = np * (s1 - s0), small = static_cast<int>(prefix[s1] - prefix[s0]);
@@ -784,7 +855,7 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));  // tests
   double* x = ar.alloc<double>(static_cast<i64>(nco) * nco * cmax);
   double* scr = workspace ? ar.alloc<double>(workspace * cmax) : nullptr;
-  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallL, false);
+  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallL, false, omega_);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
   const auto cache = !direct_ ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs)
                               : ProductCache{};
@@ -795,9 +866,9 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell");
     const auto [nt, nsmall] = triples.expand(dev_, orb_.nshell, s0, s1, d_tr);
-    // Only full-triangle and direct transforms read the holes left by screened pairs.
+    // Only full-triangle, direct, and erfc-screened transforms read holes left by screened pairs/triples.
     const i64 sxc = static_cast<i64>(nco) * nco;
-    if (!row_index_ && pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2)
+    if (omega_ < 0.0 || (!row_index_ && pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2))
       dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
     // Only the direct path transforms the full square. Stored fits use pack_3c.
@@ -1907,7 +1978,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   double* x = ar.alloc<double>(3 * sxc * cmax);
   GiaoPanel panel(dev_, orb_, aux_, cmax, co, do_k ? nocc : 0, rn, cfit, row_index_);
   const int nraw = orb_.nshell;
-  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
+  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
   const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
   int s0 = 0;
@@ -1918,7 +1989,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
     const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
     const i64 sblk = sxc * cmax;
-    if (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2))
+    if (omega_ < 0.0 || (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)))
       for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,

@@ -390,12 +390,22 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   } else if (xc.kind == kGtoSrR2ScanItyhV7) {
     const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
     xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
-    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc);
+    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc, xc.mr_mode_xc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
   vs = xc.x_scale * sx + xc.c_scale * sc;
   vt = xc.x_scale * tx + xc.c_scale * tc;
+  // TenXC v8 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f)
+  // (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
+  if (xc.kind == kGtoSrR2ScanItyhV7 && xc.x_sr2_scale != 0.0 && xc.omega_x2 > 0.0) {
+    double ex2 = 0.0, dx2 = 0.0, sx2 = 0.0, tx2 = 0.0;
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega_x2, ex2, dx2, sx2, tx2);
+    e += xc.x_sr2_scale * ex2;
+    vr += xc.x_sr2_scale * dx2;
+    vs += xc.x_sr2_scale * sx2;
+    vt += xc.x_sr2_scale * tx2;
+  }
 }
 
 // Single-spin unpolarized exchange helper for Oliver-Perdew spin-scaling:
@@ -489,7 +499,8 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
       xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kDrpaDamp, ec, dca, dcb, dsc, dtc);
     } else if (xc.kind == kGtoSrR2ScanItyhV7) {
       const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
-      xcg_sr_r2scan_c_v7_uks(ra, rb, st, ta + tb, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dca, dcb, dsc, dtc);
+      xcg_sr_r2scan_c_v7_uks(ra, rb, st, ta + tb, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dca, dcb, dsc, dtc,
+                             xc.mr_mode_xc);
     }
   }
 
@@ -501,6 +512,27 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
   vsbb = xc.x_scale * sxb + xc.c_scale * dsc;
   vta = xc.x_scale * txa + xc.c_scale * dtc;
   vtb = xc.x_scale * txb + xc.c_scale * dtc;
+
+  // TenXC v8 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f) with exact
+  // Oliver-Perdew spin scaling (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
+  if (xc.kind == kGtoSrR2ScanItyhV7 && xc.x_sr2_scale != 0.0 && xc.omega_x2 > 0.0) {
+    if (ra > 0.5 * vac) {
+      double e2 = 0.0, d2 = 0.0, s2 = 0.0, t2 = 0.0;
+      xcg_sr_r2scan_x_ityh(2.0 * ra, 4.0 * saa, 2.0 * ta, xc.omega_x2, e2, d2, s2, t2);
+      e += xc.x_sr2_scale * (0.5 * e2);
+      vra += xc.x_sr2_scale * d2;
+      vsaa += xc.x_sr2_scale * (2.0 * s2);
+      vta += xc.x_sr2_scale * t2;
+    }
+    if (rb > 0.5 * vac) {
+      double e2 = 0.0, d2 = 0.0, s2 = 0.0, t2 = 0.0;
+      xcg_sr_r2scan_x_ityh(2.0 * rb, 4.0 * sbb, 2.0 * tb, xc.omega_x2, e2, d2, s2, t2);
+      e += xc.x_sr2_scale * (0.5 * e2);
+      vrb += xc.x_sr2_scale * d2;
+      vsbb += xc.x_sr2_scale * (2.0 * s2);
+      vtb += xc.x_sr2_scale * t2;
+    }
+  }
 }
 
 void density_and_potential_uks(Device& dev, const GtoXc& xc, int n, int ncola, const double* pxa, const double* pya,

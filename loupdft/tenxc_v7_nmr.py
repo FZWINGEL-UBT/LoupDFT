@@ -220,8 +220,9 @@ def _v7_nmr_response_rks(
     need_mag: bool = True,
     ozaki_slices: int = 0,
     return_mv: bool = False,
+    mr_mode_int: int = 0,
 ):
-    """Call native GPU ldft_gto_v7_nmr_response on fit_j (single J-metric pass)."""
+    """Call native GPU ldft_gto_v7_nmr_response / ldft_gto_v8_nmr_response on fit_j (single J-metric pass)."""
     c_lib = _bind_v7_nmr_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
     cv_f = np.asfortranarray(cv, dtype=np.float64)
@@ -253,46 +254,92 @@ def _v7_nmr_response_rks(
     m_v_hi = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
     out_e = np.zeros(4, dtype=np.float64)
 
-    rc = c_lib.ldft_gto_v7_nmr_response(
-        fit_j._h,
-        _opt_ptr(co_f),
-        nocc_full,
-        ncore,
-        _opt_ptr(cv_f),
-        nv,
-        _opt_ptr(eo),
-        _opt_ptr(ev_c),
-        _opt_ptr(b0_c),
-        _opt_ptr(b1_c),
-        _opt_ptr(f1o_c),
-        _opt_ptr(f1v_c),
-        _opt_ptr(pts_c),
-        npoints,
-        _opt_ptr(om_c),
-        _opt_ptr(wt_c),
-        nomega,
-        float(omega_lo),
-        float(omega_hi),
-        float(c_mr_os),
-        float(sigma2),
-        int(fxc_mode),
-        float(pgg_rho_cut),
-        int(ralda_mode),
-        1 if include_dyson else 0,
-        1 if include_mros else 0,
-        1 if need_mag else 0,
-        int(ozaki_slices),
-        _opt_ptr(p0_oo),
-        _opt_ptr(p0_vv),
-        _opt_ptr(gam0),
-        _opt_ptr(p1_oo),
-        _opt_ptr(p1_vv),
-        _opt_ptr(gam1),
-        _opt_ptr(m_v_lo),
-        _opt_ptr(m_v_hi),
-        _ptr(out_e),
-    )
-    _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
+    if int(mr_mode_int) != 0:
+        fn = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_v8_nmr_response is not compiled in this libloupdft.so")
+        rc = fn(
+            fit_j._h,
+            _opt_ptr(co_f),
+            nocc_full,
+            ncore,
+            _opt_ptr(cv_f),
+            nv,
+            _opt_ptr(eo),
+            _opt_ptr(ev_c),
+            _opt_ptr(b0_c),
+            _opt_ptr(b1_c),
+            _opt_ptr(f1o_c),
+            _opt_ptr(f1v_c),
+            _opt_ptr(pts_c),
+            npoints,
+            _opt_ptr(om_c),
+            _opt_ptr(wt_c),
+            nomega,
+            float(omega_lo),
+            float(omega_hi),
+            float(c_mr_os),
+            float(sigma2),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(ralda_mode),
+            1 if include_dyson else 0,
+            1 if include_mros else 0,
+            1 if need_mag else 0,
+            int(ozaki_slices),
+            int(mr_mode_int),
+            _opt_ptr(p0_oo),
+            _opt_ptr(p0_vv),
+            _opt_ptr(gam0),
+            _opt_ptr(p1_oo),
+            _opt_ptr(p1_vv),
+            _opt_ptr(gam1),
+            _opt_ptr(m_v_lo),
+            _opt_ptr(m_v_hi),
+            _ptr(out_e),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
+    else:
+        rc = c_lib.ldft_gto_v7_nmr_response(
+            fit_j._h,
+            _opt_ptr(co_f),
+            nocc_full,
+            ncore,
+            _opt_ptr(cv_f),
+            nv,
+            _opt_ptr(eo),
+            _opt_ptr(ev_c),
+            _opt_ptr(b0_c),
+            _opt_ptr(b1_c),
+            _opt_ptr(f1o_c),
+            _opt_ptr(f1v_c),
+            _opt_ptr(pts_c),
+            npoints,
+            _opt_ptr(om_c),
+            _opt_ptr(wt_c),
+            nomega,
+            float(omega_lo),
+            float(omega_hi),
+            float(c_mr_os),
+            float(sigma2),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(ralda_mode),
+            1 if include_dyson else 0,
+            1 if include_mros else 0,
+            1 if need_mag else 0,
+            int(ozaki_slices),
+            _opt_ptr(p0_oo),
+            _opt_ptr(p0_vv),
+            _opt_ptr(gam0),
+            _opt_ptr(p1_oo),
+            _opt_ptr(p1_vv),
+            _opt_ptr(gam1),
+            _opt_ptr(m_v_lo),
+            _opt_ptr(m_v_hi),
+            _ptr(out_e),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
     if return_mv:
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, out_e
     return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e
@@ -417,11 +464,16 @@ def giao_shielding(
 
     if getattr(tx, "result", None) is None:
         raise RuntimeError("Run TenXCV7.kernel() before giao_shielding()")
+    if hasattr(tx, "_validate_sigma2_consistency"):
+        tx._validate_sigma2_consistency()
     if tx.unrestricted or tx.mol.spin != 0:
         raise NotImplementedError("Analytic GIAO-TenXCV7 NMR currently supports closed-shell RKS only")
     if hasattr(tx, "_ensure_fit_x"):
         tx._ensure_fit_x()
-    if tx.fit_j is None or tx.fit_x is None:
+    two_scale = bool(getattr(tx, "_two_scale_active", False))
+    if two_scale and hasattr(tx, "_ensure_fit_xf"):
+        tx._ensure_fit_xf(for_response=True)
+    if tx.fit_j is None or tx.fit_x is None or (two_scale and getattr(tx, "fit_xf", None) is None):
         raise RuntimeError("TenXCV7 fits are closed or uninitialized; call tx.kernel() first")
 
     mol = tx.mol
@@ -446,16 +498,22 @@ def giao_shielding(
 
     fit_j = tx.fit_j
     fit_x = tx.fit_x
+    fit_xf = getattr(tx, "fit_xf", None) if two_scale else None
+    delta_srx = float(getattr(tx, "delta_srx", 0.0)) if two_scale else 0.0
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
     mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
-    if mr_mode not in ("diff", "ring", "none"):
-        raise ValueError(f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', or 'none'")
+    if mr_mode not in ("diff", "ring", "ring_diff", "none"):
+        raise ValueError(f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', or 'none'")
     alpha_mr_ring = float(getattr(tx, "alpha_mr_ring", 1.0))
     omega_hi_abs = abs(float(tx.omega_hi))
+    mr_mode_int = 3 if mr_mode == "ring_diff" else 0
     if mr_mode == "ring":
         omega_hi_xc = -omega_hi_abs if omega_hi_abs > float(tx.omega_lo) else 0.0
         c_mr_os_xc = alpha_mr_ring
+    elif mr_mode == "ring_diff":
+        omega_hi_xc = omega_hi_abs if (omega_hi_abs > float(tx.omega_lo) and float(tx.c_mr_os) != 0.0) else 0.0
+        c_mr_os_xc = float(tx.c_mr_os) if omega_hi_xc > 0.0 else 0.0
     elif mr_mode == "none":
         omega_hi_xc = 0.0
         c_mr_os_xc = 0.0
@@ -471,10 +529,14 @@ def giao_shielding(
         c_mr_os=c_mr_os_xc,
     )
 
-    # Ensure exact FP64 mode on both fits before NMR response (independent of SCF single_switch state)
+    # Ensure exact FP64 mode and v8 XC extensions on fits before NMR response.
     fit_j.set_k_single(False)
     fit_j.set_xc_mode(0)
     fit_x.set_k_single(False)
+    if fit_xf is not None:
+        fit_xf.set_k_single(False)
+    if hasattr(tx, "_sync_v8_xc"):
+        tx._sync_v8_xc(fit_j)
 
     tol = float(tol)
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-8 else "0") != "0"
@@ -496,12 +558,17 @@ def giao_shielding(
     if w_klr != 0.0:
         _, vk1_x = fit_x.giao_jk(Co, dm=None, need_j=False, need_k=True)
         h1 = h1 - 0.5 * w_klr * vk1_x
+    if fit_xf is not None and delta_srx != 0.0:
+        _, vk1_xf = fit_xf.giao_jk(Co, dm=None, need_j=False, need_k=True)
+        h1 = h1 + 0.5 * delta_srx * vk1_xf
 
     k_fits = []
     if a_sr != 0.0:
         k_fits.append((fit_j, a_sr))
     if w_klr != 0.0:
         k_fits.append((fit_x, w_klr))
+    if fit_xf is not None and delta_srx != 0.0:
+        k_fits.append((fit_xf, -delta_srx))
 
     d1oo = -2.0 * (Co @ s1oo @ Co.T)
     rhs_cphf = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
@@ -585,6 +652,17 @@ def giao_shielding(
         )
         sigma2_resp = -abs(alpha_mr_ring)
         c_mr_os_resp = 1.0
+    elif mr_mode == "ring_diff":
+        do_mros = bool(
+            correlated
+            and include_mros
+            and float(tx.c_mr_os) != 0.0
+            and omega_hi_abs > float(tx.omega_lo)
+            and noc > 0
+            and nv > 0
+        )
+        sigma2_resp = 0.0
+        c_mr_os_resp = float(tx.c_mr_os)
     elif mr_mode == "none":
         do_mros = False
         sigma2_resp = 0.0
@@ -603,6 +681,7 @@ def giao_shielding(
         c_mr_os_resp = float(tx.c_mr_os)
 
     if not (do_dyson or do_mros):
+        fit_j.set_v8_xc(0.0, 0.0, 0)
         timings["total"] = time.perf_counter() - t_all
         if return_parts:
             z = np.zeros_like(sig_gks)
@@ -672,6 +751,7 @@ def giao_shielding(
         include_mros=do_mros,
         need_mag=True,
         ozaki_slices=nmr_ozaki,
+        mr_mode_int=mr_mode_int,
     )
     del b0_j, b1_j
 
@@ -714,6 +794,8 @@ def giao_shielding(
         k0_unrel -= 0.5 * a_sr * _k_sym(fit_j, d_unrel_0, max_cols=k_chunk)
     if w_klr != 0.0:
         k0_unrel -= 0.5 * w_klr * _k_sym(fit_x, d_unrel_0, max_cols=k_chunk)
+    if fit_xf is not None and delta_srx != 0.0:
+        k0_unrel += 0.5 * delta_srx * _k_sym(fit_xf, d_unrel_0, max_cols=k_chunk)
     k0_unrel = 0.5 * (k0_unrel + k0_unrel.T)
     a0_unrel = fit_j.get_j(d_unrel_0) + fxc_apply_sym(d_unrel_0) + k0_unrel
     a0_unrel = 0.5 * (a0_unrel + a0_unrel.T)
@@ -798,6 +880,8 @@ def giao_shielding(
         a1_known -= 0.5 * a_sr * _giao_k_sym(fit_j, d_corr_0, max_cols=giao_chunk)
     if w_klr != 0.0:
         a1_known -= 0.5 * w_klr * _giao_k_sym(fit_x, d_corr_0, max_cols=giao_chunk)
+    if fit_xf is not None and delta_srx != 0.0:
+        a1_known += 0.5 * delta_srx * _giao_k_sym(fit_xf, d_corr_0, max_cols=giao_chunk)
 
     m0_norm = float(np.linalg.norm(d_corr_0))
     if m0_norm > 1e-18:
@@ -809,6 +893,8 @@ def giao_shielding(
             a1_known[x] -= 0.5 * a_sr * _k_anti(fit_j, m1_known[x], max_cols=k_chunk)
         if w_klr != 0.0:
             a1_known[x] -= 0.5 * w_klr * _k_anti(fit_x, m1_known[x], max_cols=k_chunk)
+        if fit_xf is not None and delta_srx != 0.0:
+            a1_known[x] += 0.5 * delta_srx * _k_anti(fit_xf, m1_known[x], max_cols=k_chunk)
 
     # Exact Dobson c-mGGA correlated current response (both Piece I + Piece II, strictly gauge-invariant!)
     if current_mgga:
@@ -859,6 +945,7 @@ def giao_shielding(
 
     sig_corr = (dia_corr + para_corr) * ppm
     sig_tot = sig_gks + sig_corr
+    fit_j.set_v8_xc(0.0, 0.0, 0)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
 
