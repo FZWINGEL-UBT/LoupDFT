@@ -352,3 +352,27 @@ def test_telemetry_completeness():
                 assert unattr_pct < 2.0, f"{backend}: unattributed={unattr_pct:.2f}% >= 2%"
                 assert prof["arena"]["fit_j_cap"] > 0
                 assert prof["arena"]["fit_j_hw_corr"] > 0
+
+
+def test_v8_engine_fp32_subspace_decoupled_arena_and_drpa_diag():
+    """TenXC v8-engine FP32 subspace Dyson, decoupled post-SCF arena, and lazy dRPA toggle match FP64 <= 0.5 uHa/at."""
+    mol = _mol_alkane(8, "def2-svp")
+    with _env(LOUPDFT_V7_DECOUPLE_CORR_ARENA="0", LOUPDFT_V7_RI_TILED="0"):
+        with TenXCV7.v7_2(mol, use_thc=False, ozaki_slices=0, single_switch=None) as tx_ref:
+            r_ref = tx_ref.kernel()
+    assert r_ref.converged
+
+    for env_map in [
+        {"LOUPDFT_V7_DECOUPLE_CORR_ARENA": "1", "LOUPDFT_V7_RI_TILED": "1", "LOUPDFT_V7_DRPA_DIAG": "1"},
+        {"LOUPDFT_V7_DECOUPLE_CORR_ARENA": "0", "LOUPDFT_V7_RI_TILED": "0", "LOUPDFT_V7_DRPA_DIAG": "0"},
+    ]:
+        with _env(**env_map):
+            with TenXCV7.v7_2(mol, use_thc=False, ozaki_slices=-1) as tx:
+                r = tx.kernel()
+                assert r.converged
+                assert abs(r.e_scf - r_ref.e_scf) < 1.0e-8
+                uha_at = abs(r.e_tot - r_ref.e_tot) * 1e6 / mol.natm
+                assert uha_at <= 0.50, f"env={env_map}: |dE|={uha_at:.4f} uHa/at > 0.50"
+                if env_map["LOUPDFT_V7_DRPA_DIAG"] == "1":
+                    assert abs(r.e_drpa_lr - r_ref.e_drpa_lr) * 1e6 / mol.natm <= 0.50
+

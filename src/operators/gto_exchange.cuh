@@ -47,7 +47,7 @@ inline void occupied_field(Device& dev, int n, int occ, int naux, int block, con
 inline void exchange_product32(Device& dev, int n, int cols, const float* x, const float* y, float* block,
                                double* k, PhaseTimer* timer = nullptr, bool tf32 = false) {
   constexpr int panel = 320;
-  const bool triangular = x == y && n > panel + 64 && cols >= 4096;
+  const bool triangular = x == y && n > panel + 64 && cols >= 2048;
   for (int j = 0; j < n;) {
     const int rows = n - j;
     const int width = triangular && rows > panel + 64 ? panel : rows;

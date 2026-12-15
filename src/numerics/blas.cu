@@ -261,6 +261,26 @@ void trsm_real(const Device& dev, char side, char uplo, char transa, char diag, 
   LDFT_LIB("cuBLAS", gpublasDtrsm(dev.blas(), sd, ul, real_op_of(transa), dg, m, n, &alpha, a, lda, b, ldb));
 }
 
+void trsm_f32(const Device& dev, char side, char uplo, char transa, char diag, int m, int n, float alpha,
+              const float* a, int lda, float* b, int ldb) {
+  if (m <= 0 || n <= 0) return;
+  LDFT_REQUIRE(side == 'L' || side == 'R', "trsm_f32: bad side '" << side << "'");
+  LDFT_REQUIRE(uplo == 'U' || uplo == 'L', "trsm_f32: bad uplo '" << uplo << "'");
+  LDFT_REQUIRE(diag == 'N' || diag == 'U', "trsm_f32: bad diag '" << diag << "'");
+  const auto sd = (side == 'L') ? GPUBLAS_SIDE_LEFT : GPUBLAS_SIDE_RIGHT;
+  const auto ul = (uplo == 'U') ? GPUBLAS_FILL_MODE_UPPER : GPUBLAS_FILL_MODE_LOWER;
+  const auto dg = (diag == 'N') ? GPUBLAS_DIAG_NON_UNIT : GPUBLAS_DIAG_UNIT;
+  LDFT_LIB("cuBLAS", gpublasStrsm(dev.blas(), sd, ul, real_op_of(transa), dg, m, n, &alpha, a, lda, b, ldb));
+}
+
+void syrk_f32(const Device& dev, char uplo, char op, int n, int k, float alpha, const float* a, int lda, float beta,
+              float* c, int ldc) {
+  if (n <= 0) return;
+  LDFT_REQUIRE(uplo == 'U' || uplo == 'L', "syrk_f32: bad uplo '" << uplo << "'");
+  const auto ul = (uplo == 'U') ? GPUBLAS_FILL_MODE_UPPER : GPUBLAS_FILL_MODE_LOWER;
+  LDFT_LIB("cuBLAS", gpublasSsyrk(dev.blas(), ul, real_op_of(op), n, k, &alpha, a, lda, &beta, c, ldc));
+}
+
 void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
                     int ldb, float* c, int ldc, bool tf32) {
 #if LDFT_HAS_TF32

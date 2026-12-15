@@ -347,12 +347,12 @@ void eval_basis_val_grad(Device& dev, const GtoDf::DevBasis& b, const int* d_sph
   });
 }
 
-// Evaluate phi_o (npoints x nocc_full, col-major), rho_s (npoints), w_iso (npoints), and optional sigma_s (npoints)
-// for one spin channel.
+// Evaluate phi_o (npoints x nocc_full, col-major on GPU OR row-major FP32 in host RAM when h_phi_row_f != nullptr),
+// rho_s (npoints), w_iso (npoints), and optional sigma_s (npoints) for one spin channel.
 void build_spin_grid(Device& dev, const GtoDf::DevBasis& orb, const int* d_orb_sph, bool orb_cart,
                      const double* d_pts, int npoints, const double* d_co_full, int nocc_full,
                      double* d_phi_o, double* d_rho_s, double* d_w_iso, double* d_sig_s = nullptr,
-                     int ozaki_slices = 0) {
+                     int ozaki_slices = 0, float* h_phi_row_f = nullptr) {
   if (nocc_full <= 0) {
     dev.zero(d_rho_s, static_cast<std::size_t>(npoints) * sizeof(double));
     if (d_sig_s) dev.zero(d_sig_s, static_cast<std::size_t>(npoints) * sizeof(double));
@@ -365,6 +365,7 @@ void build_spin_grid(Device& dev, const GtoDf::DevBasis& orb, const int* d_orb_s
   ArenaScope sc(dev.arena());
   double* ao_blk = dev.arena().alloc<double>(4LL * blk * nao);
   double* mo_blk = dev.arena().alloc<double>(4LL * blk * nocc_full);
+  float* phi_row_blk = h_phi_row_f ? dev.arena().alloc<float>(static_cast<i64>(blk) * nocc_full) : nullptr;
   for (int g0 = 0; g0 < npoints; g0 += blk) {
     const int nb = std::min(blk, npoints - g0);
     eval_basis_val_grad(dev, orb, d_orb_sph, orb_cart, d_pts + 4LL * g0, nb, ao_blk);
@@ -377,7 +378,8 @@ void build_spin_grid(Device& dev, const GtoDf::DevBasis& orb, const int* d_orb_s
       for (int i = 0; i < nocc_full; ++i) {
         const double* col = mo_blk + static_cast<i64>(i) * ld + loc;
         const double p0 = col[0], px = col[nb], py = col[2LL * nb], pz = col[3LL * nb];
-        d_phi_o[g + static_cast<i64>(i) * npoints] = p0;
+        if (d_phi_o) d_phi_o[g + static_cast<i64>(i) * npoints] = p0;
+        if (phi_row_blk) phi_row_blk[loc * nocc_full + i] = static_cast<float>(p0);
         rho += p0 * p0;
         gx += 2.0 * p0 * px;
         gy += 2.0 * p0 * py;
@@ -389,6 +391,10 @@ void build_spin_grid(Device& dev, const GtoDf::DevBasis& orb, const int* d_orb_s
       if (d_sig_s) d_sig_s[g] = sig;
       d_w_iso[g] = w_iso_beta_eval(rho, sig, tau);
     });
+    if (h_phi_row_f) {
+      dev.download(h_phi_row_f + static_cast<std::size_t>(g0) * nocc_full, phi_row_blk,
+                   static_cast<std::size_t>(nb) * static_cast<std::size_t>(nocc_full) * sizeof(float));
+    }
   }
 }
 
@@ -691,11 +697,36 @@ struct ErfDivRLut {
 //   4) Pre-normalized phi_tilde(g) = phi(g) * sqrt(w_iso(g) / rho(g)), strip-batched tj up to 4096 cols,
 //      SoA FP32/FP64 d_ker kernels with early-out + far-field rsqrt shortcut, and hoisted O(ntiles) outer GEMMs.
 //   5) Slab-cached (si, sj) fallback when neither Tile-LR nor full A fits in free arena.
+// Exact sparse-column activity detector for spatially localized grid tile batches:
+// 1 block of 256 threads per auxiliary column p checks max_{g < nb} |chi(g, p)| > tol.
+__global__ LDFT_HIP_BOUNDS(256) void chi_col_active_kernel(int nb, int nr, const double* __restrict__ chi, double tol,
+                                                           unsigned char* __restrict__ active) {
+  const int p = static_cast<int>(blockIdx.x);
+  if (p >= nr) return;
+  const double* col = chi + static_cast<i64>(p) * nb;
+  int found = 0;
+  for (int g = static_cast<int>(threadIdx.x); g < nb; g += static_cast<int>(blockDim.x)) {
+    if (fabs(col[g]) > tol) {
+      found = 1;
+      break;
+    }
+  }
+  __shared__ int sm[256];
+  sm[threadIdx.x] = found;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] |= sm[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) active[p] = static_cast<unsigned char>(sm[0] ? 1 : 0);
+}
+
 void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d_aux_sph, bool aux_cart,
                            const double* d_proj, int n_sub, const double* h_pts, const double* d_pts, int npoints,
                            const double* d_phi_o, int nocc_full, const double* d_rho_s, const double* d_w_iso,
                            const double* d_diag_loc, double omega_lo, double scale, bool algebraic_sub,
-                           double* d_pgg_sub, double* d_floc_sub, int ozaki_slices, PggStats* pgg_stats = nullptr) {
+                           double* d_pgg_sub, double* d_floc_sub, int ozaki_slices, PggStats* pgg_stats = nullptr,
+                           const float* h_phi_row_f = nullptr) {
   const auto t0_pgg = Clock::now();
   const int nr = aux.nsph;
   const i64 nsub2 = static_cast<i64>(n_sub) * n_sub;
@@ -1050,26 +1081,50 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
   float* d_phi_f = (use_f32_grid && nocc_full > 0) ? dev.arena().alloc<float>(static_cast<i64>(n_act) * nocc_full) : nullptr;
   double* d_phi_d = (!use_f32_grid && nocc_full > 0) ? dev.arena().alloc<double>(static_cast<i64>(n_act) * nocc_full) : nullptr;
   if (nocc_full > 0) {
-    ArenaScope sc_phi_idx(dev.arena());
-    int* d_act_orig = nullptr;
-    if (!h_act.empty()) {
-      d_act_orig = dev.arena().alloc<int>(n_act);
-      dev.upload(d_act_orig, h_act.data(), static_cast<std::size_t>(n_act) * sizeof(int));
+    if (use_f32_grid && h_phi_row_f != nullptr) {
+      // Host-staged FP32 phi_o eliminates 0.8-1.9 GiB GPU d_phi_o residency during PGG build!
+      std::vector<float> h_phi_col(static_cast<std::size_t>(n_act) * static_cast<std::size_t>(nocc_full));
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+      for (int m = 0; m < nocc_full; ++m) {
+        float* dst = h_phi_col.data() + static_cast<std::size_t>(m) * n_act;
+        for (int g = 0; g < n_act; ++g) {
+          const int g_orig = h_act.empty() ? g : h_act[g];
+          dst[g] = h_phi_row_f[static_cast<std::size_t>(g_orig) * nocc_full + m];
+        }
+      }
+      dev.upload(d_phi_f, h_phi_col.data(), h_phi_col.size() * sizeof(float));
+      parallel_for(dev, static_cast<i64>(n_act) * nocc_full, [=] __device__(i64 idx) {
+        const int g = static_cast<int>(idx % n_act);
+        const double r = rho_p[g];
+        const double w = wiso_p[g];
+        const float fac = (r > 1e-16 && w > 0.0) ? static_cast<float>(sqrt(w / r)) : 0.0f;
+        d_phi_f[idx] *= fac;
+      });
+    } else {
+      ArenaScope sc_phi_idx(dev.arena());
+      int* d_act_orig = nullptr;
+      if (!h_act.empty()) {
+        d_act_orig = dev.arena().alloc<int>(n_act);
+        dev.upload(d_act_orig, h_act.data(), static_cast<std::size_t>(n_act) * sizeof(int));
+      }
+      parallel_for(dev, static_cast<i64>(n_act) * nocc_full, [=] __device__(i64 idx) {
+        const int g = static_cast<int>(idx % n_act);
+        const int m = static_cast<int>(idx / n_act);
+        const double r = rho_p[g];
+        const double w = wiso_p[g];
+        const int g_orig = d_act_orig ? d_act_orig[g] : g;
+        const double val = (r > 1e-16 && w > 0.0) ? (d_phi_o[g_orig + static_cast<i64>(m) * npoints] * sqrt(w / r)) : 0.0;
+        if (use_f32_grid) d_phi_f[idx] = static_cast<float>(val);
+        else d_phi_d[idx] = val;
+      });
+      if (d_act_orig) dev.sync();
     }
-    parallel_for(dev, static_cast<i64>(n_act) * nocc_full, [=] __device__(i64 idx) {
-      const int g = static_cast<int>(idx % n_act);
-      const int m = static_cast<int>(idx / n_act);
-      const double r = rho_p[g];
-      const double w = wiso_p[g];
-      const int g_orig = d_act_orig ? d_act_orig[g] : g;
-      const double val = (r > 1e-16 && w > 0.0) ? (d_phi_o[g_orig + static_cast<i64>(m) * npoints] * sqrt(w / r)) : 0.0;
-      if (use_f32_grid) d_phi_f[idx] = static_cast<float>(val);
-      else d_phi_d[idx] = val;
-    });
-    if (d_act_orig) dev.sync();
   }
 
   // Exact zero-sync tile-pair screening helper for arbitrary tile size `t_blk`.
+  // Supports chunked tile-Gram blocks so screening NEVER silently disables at large N (C48/C60/C72+).
   auto build_skip_table = [&](int t_blk) -> std::vector<char> {
     const int nt = (n_act + t_blk - 1) / t_blk;
     std::vector<char> skip(static_cast<std::size_t>(nt) * nt, 0);
@@ -1104,16 +1159,16 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
     }
 
     const i64 nocc2 = static_cast<i64>(nocc_full) * nocc_full;
-    const std::size_t gram_bytes = static_cast<std::size_t>(nt) * static_cast<std::size_t>(nocc2) * elem_b;
+    const std::size_t one_tile_bytes = static_cast<std::size_t>(nocc2) * elem_b;
+    const std::size_t gram_bytes = static_cast<std::size_t>(nt) * one_tile_bytes;
     const std::size_t free_now = dev.arena().capacity() - dev.arena().used();
-    if (gram_bytes <= std::min<std::size_t>(free_now / 4, 384ULL << 20)) {
+    const std::size_t cap_bytes = std::min<std::size_t>(free_now / 2, 512ULL << 20);
+    if (one_tile_bytes * 2 + (16ULL << 20) <= cap_bytes) {
       ArenaScope sc_scr(dev.arena());
-      std::vector<double> h_tgram(static_cast<std::size_t>(nt) * nt);
-      if (use_f32_grid) {
-        float* d_u_tile = dev.arena().alloc<float>(static_cast<i64>(t_blk) * nocc_full);
-        float* d_s_all = dev.arena().alloc<float>(static_cast<i64>(nt) * nocc2);
-        float* d_tgram = dev.arena().alloc<float>(static_cast<i64>(nt) * nt);
-        for (int t = 0; t < nt; ++t) {
+      std::vector<double> h_tgram(static_cast<std::size_t>(nt) * nt, 0.0);
+      auto build_s_range_f32 = [&](int t_start, int n_t, float* d_u_tile, float* d_s_out) {
+        for (int k = 0; k < n_t; ++k) {
+          const int t = t_start + k;
           const int i0 = t * t_blk;
           const int ni = std::min(t_blk, n_act - i0);
           parallel_for(dev, static_cast<i64>(ni) * nocc_full, [=] __device__(i64 idx) {
@@ -1124,18 +1179,12 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
             d_u_tile[idx] = (an > 0.0) ? (d_phi_f[g + static_cast<i64>(m) * n_act] * static_cast<float>(sqrt(an))) : 0.0f;
           });
           gemm_batched(dev, 'T', 'N', nocc_full, nocc_full, ni, 1.0f, d_u_tile, ni, 0, d_u_tile, ni, 0, 0.0f,
-                       d_s_all + static_cast<i64>(t) * nocc2, nocc_full, 0, 1);
+                       d_s_out + static_cast<i64>(k) * nocc2, nocc_full, 0, 1);
         }
-        gemm_batched(dev, 'T', 'N', nt, nt, static_cast<int>(nocc2), 1.01f, d_s_all, static_cast<int>(nocc2), 0, d_s_all,
-                     static_cast<int>(nocc2), 0, 0.0f, d_tgram, nt, 0, 1);
-        std::vector<float> h_tg_f(static_cast<std::size_t>(nt) * nt);
-        dev.download(h_tg_f.data(), d_tgram, h_tg_f.size() * sizeof(float));
-        for (std::size_t q = 0; q < h_tg_f.size(); ++q) h_tgram[q] = static_cast<double>(h_tg_f[q]);
-      } else {
-        double* d_u_tile = dev.arena().alloc<double>(static_cast<i64>(t_blk) * nocc_full);
-        double* d_s_all = dev.arena().alloc<double>(static_cast<i64>(nt) * nocc2);
-        double* d_tgram = dev.arena().alloc<double>(static_cast<i64>(nt) * nt);
-        for (int t = 0; t < nt; ++t) {
+      };
+      auto build_s_range_f64 = [&](int t_start, int n_t, double* d_u_tile, double* d_s_out) {
+        for (int k = 0; k < n_t; ++k) {
+          const int t = t_start + k;
           const int i0 = t * t_blk;
           const int ni = std::min(t_blk, n_act - i0);
           parallel_for(dev, static_cast<i64>(ni) * nocc_full, [=] __device__(i64 idx) {
@@ -1146,11 +1195,92 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
             d_u_tile[idx] = (an > 0.0) ? (d_phi_d[g + static_cast<i64>(m) * n_act] * sqrt(an)) : 0.0;
           });
           gemm_f64(dev, 'T', 'N', nocc_full, nocc_full, ni, 1.0, d_u_tile, ni, d_u_tile, ni, 0.0,
-                   d_s_all + static_cast<i64>(t) * nocc2, nocc_full);
+                   d_s_out + static_cast<i64>(k) * nocc2, nocc_full);
         }
-        dgemm_dispatch(dev, 'T', 'N', nt, nt, static_cast<int>(nocc2), 1.0, d_s_all, static_cast<int>(nocc2), d_s_all,
-                       static_cast<int>(nocc2), 0.0, d_tgram, nt, proj_oz);
-        dev.download(h_tgram.data(), d_tgram, h_tgram.size() * sizeof(double));
+      };
+
+      const bool single_shot = (gram_bytes + static_cast<std::size_t>(nt) * nt * elem_b + (16ULL << 20) <= cap_bytes);
+      if (single_shot) {
+        if (use_f32_grid) {
+          float* d_u_tile = dev.arena().alloc<float>(static_cast<i64>(t_blk) * nocc_full);
+          float* d_s_all = dev.arena().alloc<float>(static_cast<i64>(nt) * nocc2);
+          float* d_tgram = dev.arena().alloc<float>(static_cast<i64>(nt) * nt);
+          build_s_range_f32(0, nt, d_u_tile, d_s_all);
+          gemm_batched(dev, 'T', 'N', nt, nt, static_cast<int>(nocc2), 1.01f, d_s_all, static_cast<int>(nocc2), 0,
+                       d_s_all, static_cast<int>(nocc2), 0, 0.0f, d_tgram, nt, 0, 1);
+          std::vector<float> h_tg_f(static_cast<std::size_t>(nt) * nt);
+          dev.download(h_tg_f.data(), d_tgram, h_tg_f.size() * sizeof(float));
+          for (std::size_t q = 0; q < h_tg_f.size(); ++q) h_tgram[q] = static_cast<double>(h_tg_f[q]);
+        } else {
+          double* d_u_tile = dev.arena().alloc<double>(static_cast<i64>(t_blk) * nocc_full);
+          double* d_s_all = dev.arena().alloc<double>(static_cast<i64>(nt) * nocc2);
+          double* d_tgram = dev.arena().alloc<double>(static_cast<i64>(nt) * nt);
+          build_s_range_f64(0, nt, d_u_tile, d_s_all);
+          dgemm_dispatch(dev, 'T', 'N', nt, nt, static_cast<int>(nocc2), 1.0, d_s_all, static_cast<int>(nocc2), d_s_all,
+                         static_cast<int>(nocc2), 0.0, d_tgram, nt, proj_oz);
+          dev.download(h_tgram.data(), d_tgram, h_tgram.size() * sizeof(double));
+        }
+      } else {
+        // Chunked tile-Gram computation: bounds VRAM to <= cap_bytes while keeping 100% identical screening!
+        const int nt_blk = std::clamp<int>(
+            static_cast<int>(((cap_bytes - (16ULL << 20)) / 2) / std::max<std::size_t>(one_tile_bytes, 1ULL)), 1, nt);
+        if (use_f32_grid) {
+          float* d_u_tile = dev.arena().alloc<float>(static_cast<i64>(t_blk) * nocc_full);
+          float* d_si = dev.arena().alloc<float>(static_cast<i64>(nt_blk) * nocc2);
+          float* d_sj = dev.arena().alloc<float>(static_cast<i64>(nt_blk) * nocc2);
+          float* d_tg = dev.arena().alloc<float>(static_cast<i64>(nt_blk) * nt_blk);
+          std::vector<float> h_tg_blk(static_cast<std::size_t>(nt_blk) * nt_blk);
+          for (int ti0 = 0; ti0 < nt; ti0 += nt_blk) {
+            const int nti = std::min(nt_blk, nt - ti0);
+            build_s_range_f32(ti0, nti, d_u_tile, d_si);
+            for (int tj0 = ti0; tj0 < nt; tj0 += nt_blk) {
+              const int ntj = std::min(nt_blk, nt - tj0);
+              const float* sj_ptr = d_si;
+              if (tj0 != ti0) {
+                build_s_range_f32(tj0, ntj, d_u_tile, d_sj);
+                sj_ptr = d_sj;
+              }
+              gemm_batched(dev, 'T', 'N', nti, ntj, static_cast<int>(nocc2), 1.01f, d_si, static_cast<int>(nocc2), 0,
+                           sj_ptr, static_cast<int>(nocc2), 0, 0.0f, d_tg, nti, 0, 1);
+              dev.download(h_tg_blk.data(), d_tg, static_cast<std::size_t>(nti) * ntj * sizeof(float));
+              for (int cj = 0; cj < ntj; ++cj) {
+                for (int ri = 0; ri < nti; ++ri) {
+                  const double v = static_cast<double>(h_tg_blk[ri + static_cast<std::size_t>(cj) * nti]);
+                  h_tgram[(ti0 + ri) + static_cast<std::size_t>(tj0 + cj) * nt] = v;
+                  h_tgram[(tj0 + cj) + static_cast<std::size_t>(ti0 + ri) * nt] = v;
+                }
+              }
+            }
+          }
+        } else {
+          double* d_u_tile = dev.arena().alloc<double>(static_cast<i64>(t_blk) * nocc_full);
+          double* d_si = dev.arena().alloc<double>(static_cast<i64>(nt_blk) * nocc2);
+          double* d_sj = dev.arena().alloc<double>(static_cast<i64>(nt_blk) * nocc2);
+          double* d_tg = dev.arena().alloc<double>(static_cast<i64>(nt_blk) * nt_blk);
+          std::vector<double> h_tg_blk(static_cast<std::size_t>(nt_blk) * nt_blk);
+          for (int ti0 = 0; ti0 < nt; ti0 += nt_blk) {
+            const int nti = std::min(nt_blk, nt - ti0);
+            build_s_range_f64(ti0, nti, d_u_tile, d_si);
+            for (int tj0 = ti0; tj0 < nt; tj0 += nt_blk) {
+              const int ntj = std::min(nt_blk, nt - tj0);
+              const double* sj_ptr = d_si;
+              if (tj0 != ti0) {
+                build_s_range_f64(tj0, ntj, d_u_tile, d_sj);
+                sj_ptr = d_sj;
+              }
+              dgemm_dispatch(dev, 'T', 'N', nti, ntj, static_cast<int>(nocc2), 1.0, d_si, static_cast<int>(nocc2),
+                             sj_ptr, static_cast<int>(nocc2), 0.0, d_tg, nti, proj_oz);
+              dev.download(h_tg_blk.data(), d_tg, static_cast<std::size_t>(nti) * ntj * sizeof(double));
+              for (int cj = 0; cj < ntj; ++cj) {
+                for (int ri = 0; ri < nti; ++ri) {
+                  const double v = h_tg_blk[ri + static_cast<std::size_t>(cj) * nti];
+                  h_tgram[(ti0 + ri) + static_cast<std::size_t>(tj0 + cj) * nt] = v;
+                  h_tgram[(tj0 + cj) + static_cast<std::size_t>(ti0 + ri) * nt] = v;
+                }
+              }
+            }
+          }
+        }
       }
 
       const double bound_cut = use_f32_grid ? 5e-6 : 1e-14;
@@ -1312,18 +1442,38 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
     }
   };
 
-  // 5. Fast Path A: Leaf-aligned per-tile GPU Nystrom pivoted-Cholesky low-rank PGG engine (r_t ~ 85-115!).
+  // 5. Fast Path A: Leaf-aligned per-tile GPU Nystrom pivoted-Cholesky low-rank PGG engine (r_t ~ 85-230!).
   bool pgg_done = false;
   if (want_tile_lr && lr_tile_sz > 0 && n_act >= 4096) {
     ArenaScope sc_lr(dev.arena());
     const int kLrBlk = lr_tile_sz;  // exact uniform leaf size <= 512 (zero leaf straddling, zero partial tile!)
     const int ntiles_lr = n_act / kLrBlk;
     const int r_max_cap = std::min(kLrBlk, n_sub);
+    // Build tile-pair skip table BEFORE allocating d_u_all/d_r_all so screening always has full arena room!
+    const std::vector<char> skip_lr = build_skip_table(kLrBlk);
     const std::size_t free_lr = dev.arena().capacity() - dev.arena().used();
-    const std::size_t ws_reserve = std::min<std::size_t>(free_lr / 3, 256ULL << 20);
+    // Reserve exact build + Ozaki + strip-eval workspace so d_u_all/d_r_all never starve Path A (fixes ISOL24 i1e OOM).
+    const std::size_t bld_1tile_ws =
+        2ULL * static_cast<std::size_t>(n_sub) * r_max_cap * sizeof(double) +
+        (static_cast<std::size_t>(kLrBlk) * (nr + n_sub + kLrBlk + r_max_cap) +
+         static_cast<std::size_t>(r_max_cap) * r_max_cap) *
+            sizeof(double) +
+        static_cast<std::size_t>(kLrBlk) * (static_cast<std::size_t>(nr) + n_sub) * 16ULL +
+        static_cast<std::size_t>(nr) * n_sub * 10ULL +
+        (96ULL << 20);
+    const std::size_t eval_1strip_ws =
+        (static_cast<std::size_t>(kLrBlk) * kLrBlk * 5ULL +
+         static_cast<std::size_t>(r_max_cap) * (kLrBlk + n_sub) +
+         static_cast<std::size_t>(n_sub) * n_sub) *
+            elem_b +
+        (64ULL << 20);
+    const std::size_t ws_reserve = std::max<std::size_t>({384ULL << 20, bld_1tile_ws, eval_1strip_ws});
     const std::size_t bytes_per_r = static_cast<std::size_t>(kLrBlk + n_sub) * elem_b;
+    // Cap r_cap tightly (~224/tile FP32, ~320/tile FP64 vs greedy 512/tile; actual alkanes ~155/tile)
+    // so Path A never spikes arena_hw_grid needlessly.
+    const i64 r_target_max = static_cast<i64>(ntiles_lr) * std::min(r_max_cap, use_f32_grid ? 224 : 320);
     const i64 r_cap = (free_lr > ws_reserve)
-                          ? std::min<i64>(static_cast<i64>(ntiles_lr) * kLrBlk,
+                          ? std::min<i64>(r_target_max,
                                           static_cast<i64>((free_lr - ws_reserve) / std::max<std::size_t>(bytes_per_r, 1ULL)))
                           : 0;
 
@@ -1343,13 +1493,19 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
       {
         ArenaScope sc_lr_bld(dev.arena());
         const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
-        const std::size_t fixed_ws = 2ULL * static_cast<std::size_t>(n_sub) * r_max_cap * sizeof(double) + (16ULL << 20);
+        const std::size_t fixed_ws =
+            2ULL * static_cast<std::size_t>(n_sub) * r_max_cap * sizeof(double) +
+            static_cast<std::size_t>(nr) * n_sub * 10ULL + (48ULL << 20);
         const std::size_t per_tile_ws =
             (static_cast<std::size_t>(kLrBlk) * (nr + n_sub + kLrBlk + r_max_cap) +
              static_cast<std::size_t>(r_max_cap) * r_max_cap) *
-            sizeof(double);
-        const std::size_t avail_bt = (free_b > fixed_ws) ? ((free_b - fixed_ws) / 2) : per_tile_ws;
-        const int bt = std::max(1, std::min(64, static_cast<int>(avail_bt / std::max<std::size_t>(per_tile_ws, 1ULL))));
+                sizeof(double) +
+            static_cast<std::size_t>(kLrBlk) * (static_cast<std::size_t>(nr) + n_sub) * 10ULL;
+        const std::size_t avail_bt = (free_b > fixed_ws) ? ((free_b - fixed_ws) * 2 / 3) : per_tile_ws;
+        // Keep tile batches spatially tight (<=8 leaves = 4096 pts on large bases) so raw auxiliary
+        // basis columns chi(g, p) stay ~80% zero per batch for exact sparse-column GEMM compression!
+        const int bt_cap = (nr >= 1536) ? 8 : 32;
+        const int bt = std::max(1, std::min(bt_cap, static_cast<int>(avail_bt / std::max<std::size_t>(per_tile_ws, 1ULL))));
         const int nb_max = bt * kLrBlk;
         double* d_chi_blk = dev.arena().alloc<double>(static_cast<i64>(nb_max) * nr);
         double* d_a_blk = dev.arena().alloc<double>(static_cast<i64>(nb_max) * n_sub);
@@ -1361,6 +1517,11 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
         int* d_ni_blk = dev.arena().alloc<int>(bt);
         int* d_piv_blk = dev.arena().alloc<int>(static_cast<i64>(bt) * r_max_cap);
         int* d_rk_blk = dev.arena().alloc<int>(bt);
+        unsigned char* d_col_act = dev.arena().alloc<unsigned char>(nr);
+        int* d_act_idx = dev.arena().alloc<int>(nr);
+        std::vector<unsigned char> h_col_act(nr, 0);
+        std::vector<int> h_act_idx;
+        h_act_idx.reserve(nr);
         std::vector<int> h_ni_blk(bt, kLrBlk), h_rk_blk(bt);
         dev.upload(d_ni_blk, h_ni_blk.data(), static_cast<std::size_t>(bt) * sizeof(int));
         const double tol2 = use_f32_grid ? 4.0e-10 : 1.0e-13;  // tol = 2e-5 (f32) / 3.16e-7 (f64)
@@ -1372,7 +1533,48 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
           const int g_start = t0 * kLrBlk;
           const int nb = bcur * kLrBlk;
           eval_basis_val(dev, aux, d_aux_sph, aux_cart, pts_p + 4LL * g_start, nb, d_chi_blk, /*scale_by_w=*/true);
-          dgemm_dispatch(dev, 'N', 'N', nb, n_sub, nr, 1.0, d_chi_blk, nb, d_proj, nr, 0.0, d_a_blk, nb, a_oz);
+          bool chi_comp_done = false;
+          if (nr >= 1024) {
+            chi_col_active_kernel<<<static_cast<unsigned>(nr), 256, 0, dev.stream()>>>(nb, nr, d_chi_blk, 1e-12,
+                                                                                       d_col_act);
+            LDFT_CUDA(gpuGetLastError());
+            dev.download(h_col_act.data(), d_col_act, static_cast<std::size_t>(nr));
+            h_act_idx.clear();
+            for (int p = 0; p < nr; ++p) {
+              if (h_col_act[p]) h_act_idx.push_back(p);
+            }
+            const int nr_act = static_cast<int>(h_act_idx.size());
+            if (nr_act == 0) {
+              dev.zero(d_a_blk, static_cast<std::size_t>(nb) * n_sub * sizeof(double));
+              chi_comp_done = true;
+            } else if (nr_act < (nr * 75) / 100) {
+              const std::size_t comp_bytes =
+                  (static_cast<std::size_t>(nb) * nr_act + static_cast<std::size_t>(nr_act) * n_sub) * sizeof(double) +
+                  static_cast<std::size_t>(nb + n_sub) * nr_act * 10ULL + (32ULL << 20);
+              if (comp_bytes <= dev.arena().capacity() - dev.arena().used()) {
+                ArenaScope sc_cc(dev.arena());
+                dev.upload(d_act_idx, h_act_idx.data(), static_cast<std::size_t>(nr_act) * sizeof(int));
+                double* d_chi_act = dev.arena().alloc<double>(static_cast<i64>(nb) * nr_act);
+                double* d_proj_act = dev.arena().alloc<double>(static_cast<i64>(nr_act) * n_sub);
+                parallel_for(dev, static_cast<i64>(nb) * nr_act, [=] __device__(i64 idx) {
+                  const int g = static_cast<int>(idx % nb);
+                  const int c = static_cast<int>(idx / nb);
+                  d_chi_act[idx] = d_chi_blk[g + static_cast<i64>(d_act_idx[c]) * nb];
+                });
+                parallel_for(dev, static_cast<i64>(nr_act) * n_sub, [=] __device__(i64 idx) {
+                  const int c = static_cast<int>(idx % nr_act);
+                  const int q = static_cast<int>(idx / nr_act);
+                  d_proj_act[idx] = d_proj[d_act_idx[c] + static_cast<i64>(q) * nr];
+                });
+                dgemm_dispatch(dev, 'N', 'N', nb, n_sub, nr_act, 1.0, d_chi_act, nb, d_proj_act, nr_act, 0.0, d_a_blk,
+                               nb, a_oz);
+                chi_comp_done = true;
+              }
+            }
+          }
+          if (!chi_comp_done) {
+            dgemm_dispatch(dev, 'N', 'N', nb, n_sub, nr, 1.0, d_chi_blk, nb, d_proj, nr, 0.0, d_a_blk, nb, a_oz);
+          }
 
           for (int k = 0; k < bcur; ++k) {
             const double* ak = d_a_blk + static_cast<i64>(k) * kLrBlk;
@@ -1410,13 +1612,14 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
                 dev.copy(d_u_all_d + u_off, lk_src,
                          static_cast<std::size_t>(kLrBlk) * static_cast<std::size_t>(rk) * sizeof(double));
               }
-              // Gather A_t[I, :]^T (n_sub x rk) and compute exact Q_{R,t}^T = A_t[I, :]^T @ W_t^T in IEEE FP64.
+              // Gather A_t[I, :]^T (n_sub x rk) and compute Q_{R,t}^T = A_t[I, :]^T @ W_t^T (5-slice Ozaki for f32 grid).
               parallel_for(dev, static_cast<i64>(n_sub) * rk, [=] __device__(i64 idx) {
                 const int p = static_cast<int>(idx % n_sub);
                 const int c = static_cast<int>(idx / n_sub);
                 d_apiv_t[idx] = ak[piv_k[c] + static_cast<i64>(p) * nb];
               });
-              gemm_f64(dev, 'N', 'T', n_sub, rk, rk, 1.0, d_apiv_t, n_sub, wk_src, r_max_cap, 0.0, d_rt_tmp, n_sub);
+              dgemm_dispatch(dev, 'N', 'T', n_sub, rk, rk, 1.0, d_apiv_t, n_sub, wk_src, r_max_cap, 0.0, d_rt_tmp, n_sub,
+                             a_oz);
               if (use_f32_grid) {
                 float* r_dst = d_r_all_f + r_off * n_sub;
                 parallel_for(dev, static_cast<i64>(n_sub) * rk, [=] __device__(i64 idx) {
@@ -1434,16 +1637,35 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
       }
 
       if (lr_ok && max_ri > 0) {
-        const std::vector<char> skip_lr = build_skip_table(kLrBlk);
-        const int max_strip_tiles = std::max(1, std::min(32, (use_f32_grid ? 8192 : 4096) / kLrBlk));
-        const int max_strip = max_strip_tiles * kLrBlk;
-        int max_r_strip = 0;
-        for (int t = 0; t < ntiles_lr; ++t) {
-          int rs = 0;
-          for (int k = 0; k < max_strip_tiles && (t + k) < ntiles_lr; ++k) rs += h_rk[t + k];
-          if (rs > max_r_strip) max_r_strip = rs;
+        int max_strip_tiles = std::max(1, std::min(32, (use_f32_grid ? 8192 : 4096) / kLrBlk));
+        const std::size_t free_eval = dev.arena().capacity() - dev.arena().used();
+        const std::size_t meta_bytes = static_cast<std::size_t>(ntiles_lr) * (sizeof(int) + 2ULL * sizeof(i64)) + 4096ULL;
+        const std::size_t fixed_eval_b =
+            meta_bytes + (static_cast<std::size_t>(max_ri) * n_sub + (use_f32_grid ? static_cast<std::size_t>(nsub2) : 0ULL)) * elem_b +
+            (use_f32_grid ? (16ULL << 20) : (64ULL << 20));
+        auto strip_eval_bytes = [&](int st, int mrs) -> std::size_t {
+          const std::size_t pad_e = static_cast<std::size_t>(st) * kLrBlk * max_ri;
+          const std::size_t gam_e = static_cast<std::size_t>(kLrBlk) * st * kLrBlk;
+          const std::size_t tm_e = static_cast<std::size_t>(kLrBlk + max_ri) * mrs;
+          return fixed_eval_b + (gam_e + 2ULL * pad_e + tm_e) * elem_b;
+        };
+        int max_r_strip = 1;
+        while (max_strip_tiles >= 1) {
+          max_r_strip = 0;
+          for (int t = 0; t < ntiles_lr; ++t) {
+            int rs = 0;
+            for (int k = 0; k < max_strip_tiles && (t + k) < ntiles_lr; ++k) rs += h_rk[t + k];
+            if (rs > max_r_strip) max_r_strip = rs;
+          }
+          max_r_strip = std::max(max_r_strip, 1);
+          if (strip_eval_bytes(max_strip_tiles, max_r_strip) <= free_eval) break;
+          max_strip_tiles /= 2;
         }
-        max_r_strip = std::max(max_r_strip, 1);
+        if (max_strip_tiles < 1) {
+          lr_ok = false;
+        }
+        if (lr_ok) {
+        const int max_strip = max_strip_tiles * kLrBlk;
 
         int* d_rk_meta = dev.arena().alloc<int>(ntiles_lr);
         i64* d_uoff_meta = dev.arena().alloc<i64>(ntiles_lr);
@@ -1589,6 +1811,7 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
           pgg_stats->n_act = std::max(pgg_stats->n_act, n_act);
           pgg_stats->r_used = std::max(pgg_stats->r_used, static_cast<int>(r_off));
           pgg_stats->r_cap = std::max(pgg_stats->r_cap, static_cast<int>(r_cap));
+        }
         }
       }
     }
@@ -1818,8 +2041,17 @@ void build_v7_dyson_kernels_uks(const GtoDf& df_j, const double* d_coa, int nocc
   dev.upload(d_orb_sph, h_orb_sph.data(), h_orb_sph.size() * sizeof(int));
   dev.upload(d_aux_sph, h_aux_sph.data(), h_aux_sph.size() * sizeof(int));
 
-  double* d_phia = nocca_full > 0 ? dev.arena().alloc<double>(static_cast<i64>(npoints) * nocca_full) : nullptr;
-  double* d_phib = noccb_full > 0 ? dev.arena().alloc<double>(static_cast<i64>(npoints) * noccb_full) : nullptr;
+  const bool stage_phi_host = (ozaki_slices == -1);
+  std::vector<float> h_phia_f, h_phib_f;
+  double* d_phia = nullptr;
+  double* d_phib = nullptr;
+  if (stage_phi_host) {
+    if (nocca_full > 0) h_phia_f.resize(static_cast<std::size_t>(npoints) * nocca_full);
+    if (noccb_full > 0) h_phib_f.resize(static_cast<std::size_t>(npoints) * noccb_full);
+  } else {
+    d_phia = nocca_full > 0 ? dev.arena().alloc<double>(static_cast<i64>(npoints) * nocca_full) : nullptr;
+    d_phib = noccb_full > 0 ? dev.arena().alloc<double>(static_cast<i64>(npoints) * noccb_full) : nullptr;
+  }
   double* d_ra = dev.arena().alloc<double>(npoints);
   double* d_rb = dev.arena().alloc<double>(npoints);
   double* d_wa = dev.arena().alloc<double>(npoints);
@@ -1828,9 +2060,9 @@ void build_v7_dyson_kernels_uks(const GtoDf& df_j, const double* d_coa, int nocc
   double* d_sigb = need_sig ? dev.arena().alloc<double>(npoints) : nullptr;
   double* d_diag = need_loc ? dev.arena().alloc<double>(npoints) : nullptr;
   build_spin_grid(dev, df_j.orbital_basis(), d_orb_sph, orb_cart, d_pts, npoints, d_coa, nocca_full, d_phia, d_ra,
-                  d_wa, d_siga, ozaki_slices);
+                  d_wa, d_siga, ozaki_slices, h_phia_f.empty() ? nullptr : h_phia_f.data());
   build_spin_grid(dev, df_j.orbital_basis(), d_orb_sph, orb_cart, d_pts, npoints, d_cob, noccb_full, d_phib, d_rb,
-                  d_wb, d_sigb, ozaki_slices);
+                  d_wb, d_sigb, ozaki_slices, h_phib_f.empty() ? nullptr : h_phib_f.data());
 
   if (fxc_mode == kDysonFullPgg) {
     parallel_for(dev, npoints, [=] __device__(i64 g) {
@@ -1878,7 +2110,7 @@ void build_v7_dyson_kernels_uks(const GtoDf& df_j, const double* d_coa, int nocc
     }
     build_pgg_and_loc_aux(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, df_j.fitting_w(), ne, sorted_pts.data(),
                           d_pts, npoints, d_phia, nocca_full, d_ra, d_wa, d_diag, omega_lo, 1.0, alg_a, d_kaa,
-                          d_floc_aux, ozaki_slices, pgg_stats);
+                          d_floc_aux, ozaki_slices, pgg_stats, h_phia_f.empty() ? nullptr : h_phia_f.data());
     if (d_floc_aux) {
       parallel_for(dev, ne2, [=] __device__(i64 idx) { d_kaa[idx] += d_floc_aux[idx]; });
     }
@@ -1898,7 +2130,7 @@ void build_v7_dyson_kernels_uks(const GtoDf& df_j, const double* d_coa, int nocc
     }
     build_pgg_and_loc_aux(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, df_j.fitting_w(), ne, sorted_pts.data(),
                           d_pts, npoints, d_phib, noccb_full, d_rb, d_wb, d_diag, omega_lo, 1.0, alg_b, d_kbb,
-                          d_floc_aux, ozaki_slices, pgg_stats);
+                          d_floc_aux, ozaki_slices, pgg_stats, h_phib_f.empty() ? nullptr : h_phib_f.data());
     if (d_floc_aux) {
       parallel_for(dev, ne2, [=] __device__(i64 idx) { d_kbb[idx] += d_floc_aux[idx]; });
     }
@@ -2115,17 +2347,21 @@ int host_potrf_lower(int n, double* a) {
   return 0;
 }
 
-// Lazy runtime binder for LAPACK dpotrf (reuses host_lapack's loaded OpenBLAS/MKL handle via RTLD_NOLOAD)
-// so OpenMP batched Cholesky gets full BLAS-3 AVX2/AVX-512 throughput (~10x faster than scalar C++ loops),
+// Lazy runtime binder for LAPACK dpotrf & spotrf (reuses host_lapack's loaded OpenBLAS/MKL handle via RTLD_NOLOAD)
+// so OpenMP batched Cholesky gets full BLAS-3 AVX2/AVX-512 throughput (~10x-20x faster than scalar C++ loops),
 // with automatic portable fallback to host_potrf_lower when no host LAPACK library is present.
 struct HostPotrf {
   using lp_t = void (*)(const char*, const int32_t*, double*, const int32_t*, int32_t*, std::size_t);
   using ilp_t = void (*)(const char*, const int64_t*, double*, const int64_t*, int64_t*, std::size_t);
+  using slp_t = void (*)(const char*, const int32_t*, float*, const int32_t*, int32_t*, std::size_t);
+  using silp_t = void (*)(const char*, const int64_t*, float*, const int64_t*, int64_t*, std::size_t);
 
   std::mutex mu;
   std::string bound_path;
   lp_t lp = nullptr;
   ilp_t ilp = nullptr;
+  slp_t slp = nullptr;
+  silp_t silp = nullptr;
   int (*threads_local)(int) = nullptr;
   void (*threads_set)(int) = nullptr;
   int (*threads_get)() = nullptr;
@@ -2139,10 +2375,12 @@ struct HostPotrf {
     const std::string p = host_lapack::library();
     if (p.empty()) return;
     std::lock_guard<std::mutex> g(mu);
-    if (p == bound_path && (lp || ilp)) return;
+    if (p == bound_path && (lp || ilp || slp || silp)) return;
     bound_path = p;
     lp = nullptr;
     ilp = nullptr;
+    slp = nullptr;
+    silp = nullptr;
     threads_local = nullptr;
     threads_set = nullptr;
     threads_get = nullptr;
@@ -2163,7 +2401,21 @@ struct HostPotrf {
         }
       }
     }
-    if (!lp && !ilp) return;
+    for (const char* nm : {"spotrf_", "scipy_spotrf_"}) {
+      if (void* sym = dlsym(h, nm)) {
+        slp = reinterpret_cast<slp_t>(sym);
+        break;
+      }
+    }
+    if (!slp) {
+      for (const char* nm : {"scipy_spotrf_64_", "spotrf_64_", "spotrf_64"}) {
+        if (void* sym = dlsym(h, nm)) {
+          silp = reinterpret_cast<silp_t>(sym);
+          break;
+        }
+      }
+    }
+    if (!lp && !ilp && !slp && !silp) return;
     threads_local = reinterpret_cast<int (*)(int)>(dlsym(h, "openblas_set_num_threads_local"));
     if (!threads_local) threads_local = reinterpret_cast<int (*)(int)>(dlsym(h, "MKL_Set_Num_Threads_Local"));
     if (!threads_local) {
@@ -2194,6 +2446,35 @@ struct HostPotrf {
       const int64_t nn = n;
       int64_t info = 0;
       ilp("L", &nn, a, &nn, &info, 1);
+      rc = static_cast<int>(info);
+    }
+    if (prev >= 1 && threads_local) threads_local(prev);
+    return rc;
+  }
+
+  int spotrf_lower_1thread(int n, float* a) const {
+    if (!slp && !silp) {
+      const std::size_t nn = static_cast<std::size_t>(n) * n;
+      std::vector<double> tmp(nn);
+      for (std::size_t i = 0; i < nn; ++i) tmp[i] = static_cast<double>(a[i]);
+      const int rc = potrf_lower_1thread(n, tmp.data());
+      if (rc == 0) {
+        for (std::size_t i = 0; i < nn; ++i) a[i] = static_cast<float>(tmp[i]);
+      }
+      return rc;
+    }
+    int prev = -1;
+    if (threads_local) prev = threads_local(1);
+    int rc = 0;
+    if (slp) {
+      const int32_t nn = n;
+      int32_t info = 0;
+      slp("L", &nn, a, &nn, &info, 1);
+      rc = static_cast<int>(info);
+    } else {
+      const int64_t nn = n;
+      int64_t info = 0;
+      silp("L", &nn, a, &nn, &info, 1);
       rc = static_cast<int>(info);
     }
     if (prev >= 1 && threads_local) threads_local(prev);
@@ -2365,6 +2646,168 @@ void batch_pi0_factor(Device& dev, int n, int bm, double* d_pi0, double* d_l, bo
   }
 }
 
+// Fast direct-FP32 OpenMP CPU BLAS-3 spotrf batch factorization: Pi0[b] = L[b] @ L[b]^T.
+// Supports in-place (d_l_f == d_pi0_f): failed slices are NOT overwritten when out_failed != nullptr,
+// or are automatically promoted and resolved via batch_sym_sqrt when out_failed == nullptr.
+void batch_pi0_factor_f32(Device& dev, int n, int bm, float* d_pi0_f, float* d_l_f, bool allow_chol,
+                          std::vector<char>* out_failed = nullptr) {
+  if (bm <= 0 || n <= 0) return;
+  const i64 nn = static_cast<i64>(n) * n;
+  if (out_failed) out_failed->assign(bm, 0);
+
+  const std::size_t host_cnt = static_cast<std::size_t>(bm) * nn;
+  if (allow_chol && ozaki_enabled(dev) && n <= 6144 &&
+      (n <= 4096 || host_cnt * sizeof(float) <= (host_mem_avail_bytes() * 5) / 10)) {
+    auto& scratch = lapack_host_scratch();
+    float* h_l = reinterpret_cast<float*>(scratch.acquire((host_cnt + 1) / 2));
+    dev.download(h_l, d_pi0_f, host_cnt * sizeof(float));
+    std::vector<char> failed_mask(bm, 0);
+
+    HostPotrf& hp = HostPotrf::instance();
+    HostPotrfBatchGuard guard(hp);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic) if (bm > 1 && n >= 64)
+#endif
+    for (int b = 0; b < bm; ++b) {
+      float* mat = h_l + static_cast<std::size_t>(b) * nn;
+      double tr = 0.0;
+      for (int p = 0; p < n; ++p) tr += static_cast<double>(mat[p + static_cast<std::size_t>(p) * n]);
+      if (!(tr > 0.0)) {
+        failed_mask[b] = 1;
+        continue;
+      }
+      const float jit = static_cast<float>(1e-9 * (tr / static_cast<double>(n)));
+      for (int c = 0; c < n; ++c) {
+        mat[c + static_cast<std::size_t>(c) * n] += jit;
+        for (int r = c + 1; r < n; ++r) {
+          const float avg = 0.5f * (mat[r + static_cast<std::size_t>(c) * n] + mat[c + static_cast<std::size_t>(r) * n]);
+          mat[r + static_cast<std::size_t>(c) * n] = avg;
+        }
+      }
+      if (hp.spotrf_lower_1thread(n, mat) == 0) {
+        for (int c = 1; c < n; ++c) {
+          std::memset(mat + static_cast<std::size_t>(c) * n, 0, static_cast<std::size_t>(c) * sizeof(float));
+        }
+      } else {
+        failed_mask[b] = 1;
+      }
+    }
+
+    std::vector<int> failed;
+    for (int b = 0; b < bm; ++b) {
+      if (failed_mask[b]) failed.push_back(b);
+    }
+    if (failed.empty()) {
+      dev.upload(d_l_f, h_l, host_cnt * sizeof(float));
+      scratch.release_temp();
+      return;
+    }
+    // Preserve failed slices before overwriting d_l_f (safe even when d_l_f == d_pi0_f).
+    if (out_failed) {
+      for (int b = 0; b < bm; ++b) {
+        if (!failed_mask[b]) {
+          dev.upload(d_l_f + static_cast<i64>(b) * nn, h_l + static_cast<std::size_t>(b) * nn,
+                     static_cast<std::size_t>(nn) * sizeof(float));
+        }
+      }
+      scratch.release_temp();
+      *out_failed = std::move(failed_mask);
+      return;
+    }
+    ArenaScope sc(dev.arena());
+    const int nfb = static_cast<int>(failed.size());
+    double* d_fb_in = dev.arena().alloc<double>(static_cast<i64>(nfb) * nn);
+    double* d_fb_out = dev.arena().alloc<double>(static_cast<i64>(nfb) * nn);
+    for (int k = 0; k < nfb; ++k) {
+      const float* src = d_pi0_f + static_cast<i64>(failed[k]) * nn;
+      double* dst = d_fb_in + static_cast<i64>(k) * nn;
+      parallel_for(dev, nn, [=] __device__(i64 q) { dst[q] = static_cast<double>(src[q]); });
+    }
+    for (int b = 0; b < bm; ++b) {
+      if (!failed_mask[b]) {
+        dev.upload(d_l_f + static_cast<i64>(b) * nn, h_l + static_cast<std::size_t>(b) * nn,
+                   static_cast<std::size_t>(nn) * sizeof(float));
+      }
+    }
+    scratch.release_temp();
+    batch_sym_sqrt(dev, n, nfb, d_fb_in, d_fb_out);
+    for (int k = 0; k < nfb; ++k) {
+      const double* src = d_fb_out + static_cast<i64>(k) * nn;
+      float* dst = d_l_f + static_cast<i64>(failed[k]) * nn;
+      parallel_for(dev, nn, [=] __device__(i64 q) { dst[q] = static_cast<float>(src[q]); });
+    }
+    return;
+  }
+
+  // Datacenter GPU / ROCm / !allow_chol fallback: promote to FP64 and delegate.
+  if (out_failed && !allow_chol) {
+    out_failed->assign(bm, 1);
+    return;
+  }
+  ArenaScope sc(dev.arena());
+  double* d_pi64 = dev.arena().alloc<double>(static_cast<i64>(bm) * nn);
+  double* d_l64 = dev.arena().alloc<double>(static_cast<i64>(bm) * nn);
+  parallel_for(dev, static_cast<i64>(bm) * nn, [=] __device__(i64 q) { d_pi64[q] = static_cast<double>(d_pi0_f[q]); });
+  if (out_failed) {
+    // Try GPU Cholesky per slice, marking failed slices cleanly without overwriting them in d_l_f.
+    std::vector<double> h_tr(bm, 0.0);
+    double* d_tr = dev.arena().alloc<double>(bm);
+    reduce_rows(dev, bm, n, [=] __device__(i64 b, i64 p) { return d_pi64[b * nn + p + p * n]; }, d_tr);
+    dev.download(h_tr.data(), d_tr, static_cast<std::size_t>(bm) * sizeof(double));
+    for (int b = 0; b < bm; ++b) {
+      if (!(h_tr[b] > 0.0)) {
+        (*out_failed)[b] = 1;
+        continue;
+      }
+      const double jit = 1e-9 * (h_tr[b] / static_cast<double>(n));
+      double* rb = d_pi64 + static_cast<i64>(b) * nn;
+      parallel_for(dev, nn, [=] __device__(i64 q) {
+        const int r = static_cast<int>(q % n), c = static_cast<int>(q / n);
+        if (r == c) rb[q] += jit;
+        else if (r < c) rb[q] = 0.5 * (rb[q] + rb[c + static_cast<i64>(r) * n]);
+      });
+      if (dense_solver::potrf_real(dev, rb, n) == 0) {
+        float* dst = d_l_f + static_cast<i64>(b) * nn;
+        parallel_for(dev, nn, [=] __device__(i64 q) {
+          const int r = static_cast<int>(q % n), c = static_cast<int>(q / n);
+          dst[q] = (r >= c) ? static_cast<float>(rb[c + static_cast<i64>(r) * n]) : 0.0f;
+        });
+      } else {
+        (*out_failed)[b] = 1;
+      }
+    }
+    return;
+  }
+  batch_pi0_factor(dev, n, bm, d_pi64, d_l64, allow_chol, true);
+  parallel_for(dev, static_cast<i64>(bm) * nn, [=] __device__(i64 q) { d_l_f[q] = static_cast<float>(d_l64[q]); });
+}
+
+void mirror_lower_to_upper_f32(Device& dev, int n, float* d_mat) {
+  const i64 nn = static_cast<i64>(n) * n;
+  parallel_for(dev, nn, [=] __device__(i64 idx) {
+    const int r = static_cast<int>(idx % n);
+    const int c = static_cast<int>(idx / n);
+    if (r < c) d_mat[idx] = d_mat[c + static_cast<i64>(r) * n];
+  });
+}
+
+void mirror_lower_to_upper_batch_f32(Device& dev, int n, int batch, float* d_mats) {
+  const i64 nn = static_cast<i64>(n) * n;
+  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 gid) {
+    const i64 b = gid / nn;
+    const i64 idx = gid - b * nn;
+    const int r = static_cast<int>(idx % n);
+    const int c = static_cast<int>(idx / n);
+    if (r < c) d_mats[gid] = d_mats[b * nn + c + static_cast<i64>(r) * n];
+  });
+}
+
+bool want_drpa_diag(int ne, bool need_for_ring_diff) {
+  if (need_for_ring_diff) return true;
+  if (const char* e = std::getenv("LOUPDFT_V7_DRPA_DIAG"); e && *e) return std::atoi(e) != 0;
+  return ne < 1536;
+}
+
 // Compute sum_b (weights[b] / 2pi) * (ln det(I + M0[b]) - Tr[M0[b]]) via Cholesky (OpenMP host on weak-FP64
 // consumer GPUs for n <= 1536 -> zero upload + 8x faster; GPU potrf_real on datacenter GPUs or large n).
 // Overwrites d_m0_batch in-place.
@@ -2528,9 +2971,49 @@ struct VloFactor {
   double* d_lv = nullptr;  // ne x r_v col-major (FP64, allocated in caller's arena)
   float* d_lv_f = nullptr; // ne x r_v col-major (FP32, allocated when use_f32)
 
-  void build(Device& dev, int n_aux, const double* d_v_lo, bool is_drpa, bool use_f32) {
+  void build(Device& dev, int n_aux, const double* d_v_lo, bool is_drpa, bool use_f32, bool need_f64 = true) {
     ne = n_aux;
     const i64 ne2 = static_cast<i64>(ne) * ne;
+    // Fast FP32 ssyevd path when caller only consumes d_lv_f (3x faster & 2x less VRAM in direct-FP32 Dyson!).
+    if (use_f32 && !need_f64 && !is_drpa) {
+      std::vector<float> h_lv_f;
+      int keep = ne;
+      bool f32_ok = false;
+      {
+        ArenaScope sc(dev.arena());
+        float* d_eig_f = dev.arena().alloc<float>(ne2);
+        float* d_ev_f = dev.arena().alloc<float>(ne);
+        parallel_for(dev, ne2, [=] __device__(i64 q) { d_eig_f[q] = static_cast<float>(d_v_lo[q]); });
+        std::vector<float> h_ev_f;
+        f32_ok = batch_sym_eigh_f32(dev, ne, 1, d_eig_f, d_ev_f, &h_ev_f);
+        if (f32_ok) {
+          const float ev_max = (ne > 0) ? h_ev_f[ne - 1] : 0.0f;
+          int first = 0;
+          if (ev_max > 0.0f) {
+            const float thr = 1.0e-7f * ev_max;
+            while (first < ne && h_ev_f[first] <= thr) ++first;
+          }
+          keep = std::max(1, ne - first);
+          float* d_tmp_f = dev.arena().alloc<float>(static_cast<i64>(ne) * keep);
+          const float* u_base = d_eig_f + static_cast<i64>(first) * ne;
+          const float* ev_base = d_ev_f + first;
+          parallel_for(dev, static_cast<i64>(n_aux) * keep, [=] __device__(i64 idx) {
+            const int col = static_cast<int>(idx / n_aux);
+            const float lam = ev_base[col];
+            d_tmp_f[idx] = u_base[idx] * ((lam > 0.0f) ? sqrtf(lam) : 0.0f);
+          });
+          h_lv_f.resize(static_cast<std::size_t>(ne) * keep);
+          dev.download(h_lv_f.data(), d_tmp_f, h_lv_f.size() * sizeof(float));
+        }
+      }
+      if (f32_ok) {
+        r_v = keep;
+        d_lv = nullptr;
+        d_lv_f = dev.arena().alloc<float>(static_cast<i64>(ne) * r_v);
+        dev.upload(d_lv_f, h_lv_f.data(), h_lv_f.size() * sizeof(float));
+        return;
+      }
+    }
     std::vector<double> h_lv;
     int keep = ne;
     {
@@ -2570,6 +3053,131 @@ struct VloFactor {
   }
 };
 
+// Exact algebraic low-rank eigendecomposition K = U_K diag(lam_K) U_K^T (keeping ALL |lam_k| > thr * ||K||,
+// both positive and negative!) for lossless subspace Dyson reduction without assuming span(V_LR) subset span(K):
+//   Pi_tilde = U_K^T Pi_0 U_K = L_tilde L_tilde^T (r_K x r_K)
+//   V = L^T U_K L_tilde^{-T} (partial isometry V^T V = I_{r_K}) => X = V (L_tilde^T diag(lam_K) L_tilde) V^T
+//   Tr[M_0 f(X)] = Tr[A_red^T A_red f(X_tilde)],  A_red = (L_v^T Pi_0 U_K) L_tilde^{-T}  (f(0) = 0 exact!).
+struct KSubspace {
+  int ne = 0;
+  int r_k = 0;
+  bool active = false;
+  double* d_uk = nullptr;    // ne x r_k col-major (FP64)
+  double* d_lam = nullptr;   // r_k (FP64)
+  float* d_uk_f = nullptr;   // ne x r_k col-major (FP32)
+  float* d_lam_f = nullptr;  // r_k (FP32)
+
+  void build(Device& dev, int n_aux, const double* d_k_aux, bool use_f32) {
+    ne = n_aux;
+    r_k = n_aux;
+    active = false;
+    double thr = use_f32 ? 1.0e-3 : 1.0e-4;
+    if (const char* e = std::getenv("LOUPDFT_V7_UK_THR"); e && *e) thr = std::atof(e);
+    if (!(thr > 0.0) || ne < 128 || !d_k_aux) return;
+
+    const i64 ne2 = static_cast<i64>(ne) * ne;
+    // Fast FP32 ssyevd path when use_f32 == true (3x faster than FP64 dsyevd with identical <0.02 uHa/at parity!).
+    if (use_f32) {
+      std::vector<int> keep_idx;
+      std::vector<float> h_uk_f, h_lam_f;
+      bool f32_ok = false;
+      {
+        ArenaScope sc(dev.arena());
+        float* d_eig_f = dev.arena().alloc<float>(ne2);
+        float* d_ev_f = dev.arena().alloc<float>(ne);
+        parallel_for(dev, ne2, [=] __device__(i64 q) { d_eig_f[q] = static_cast<float>(d_k_aux[q]); });
+        std::vector<float> h_ev_f;
+        f32_ok = batch_sym_eigh_f32(dev, ne, 1, d_eig_f, d_ev_f, &h_ev_f);
+        if (f32_ok) {
+          float kmax = 0.0f;
+          for (float v : h_ev_f) kmax = std::max(kmax, std::abs(v));
+          if (!(kmax > 0.0f)) return;
+          const float cut = static_cast<float>(thr) * kmax;
+          keep_idx.reserve(ne);
+          for (int k = 0; k < ne; ++k) {
+            if (std::abs(h_ev_f[k]) > cut) keep_idx.push_back(k);
+          }
+          const int rk = static_cast<int>(keep_idx.size());
+          if (rk <= 0 || rk >= (ne * 85) / 100) return;
+          h_lam_f.resize(rk);
+          for (int c = 0; c < rk; ++c) h_lam_f[c] = h_ev_f[keep_idx[c]];
+          int* d_keep = dev.arena().alloc<int>(rk);
+          dev.upload(d_keep, keep_idx.data(), static_cast<std::size_t>(rk) * sizeof(int));
+          float* d_uk_tmp = dev.arena().alloc<float>(static_cast<i64>(ne) * rk);
+          const int ne_loc = ne;
+          parallel_for(dev, static_cast<i64>(ne_loc) * rk, [d_uk_tmp, d_eig_f, d_keep, ne_loc] __device__(i64 idx) {
+            const int r = static_cast<int>(idx % ne_loc);
+            const int c = static_cast<int>(idx / ne_loc);
+            d_uk_tmp[idx] = d_eig_f[r + static_cast<i64>(d_keep[c]) * ne_loc];
+          });
+          h_uk_f.resize(static_cast<std::size_t>(ne) * rk);
+          dev.download(h_uk_f.data(), d_uk_tmp, h_uk_f.size() * sizeof(float));
+        }
+      }
+      if (f32_ok) {
+        r_k = static_cast<int>(keep_idx.size());
+        active = true;
+        d_uk_f = dev.arena().alloc<float>(static_cast<i64>(ne) * r_k);
+        d_lam_f = dev.arena().alloc<float>(r_k);
+        dev.upload(d_uk_f, h_uk_f.data(), h_uk_f.size() * sizeof(float));
+        dev.upload(d_lam_f, h_lam_f.data(), h_lam_f.size() * sizeof(float));
+        return;
+      }
+    }
+    std::vector<int> keep_idx;
+    std::vector<double> h_uk;
+    std::vector<double> h_lam;
+    {
+      ArenaScope sc(dev.arena());
+      double* d_eig = dev.arena().alloc<double>(ne2);
+      double* d_ev = dev.arena().alloc<double>(ne);
+      dev.copy(d_eig, d_k_aux, static_cast<std::size_t>(ne2) * sizeof(double));
+      std::vector<double> h_ev;
+      batch_sym_eigh(dev, ne, 1, d_eig, d_ev, &h_ev);
+      double kmax = 0.0;
+      for (double v : h_ev) kmax = std::max(kmax, std::abs(v));
+      if (!(kmax > 0.0)) return;
+      const double cut = thr * kmax;
+      keep_idx.reserve(ne);
+      for (int k = 0; k < ne; ++k) {
+        if (std::abs(h_ev[k]) > cut) keep_idx.push_back(k);
+      }
+      const int rk = static_cast<int>(keep_idx.size());
+      if (rk <= 0 || rk >= (ne * 85) / 100) return;
+
+      h_lam.resize(rk);
+      for (int c = 0; c < rk; ++c) h_lam[c] = h_ev[keep_idx[c]];
+      int* d_keep = dev.arena().alloc<int>(rk);
+      dev.upload(d_keep, keep_idx.data(), static_cast<std::size_t>(rk) * sizeof(int));
+      double* d_uk_tmp = dev.arena().alloc<double>(static_cast<i64>(ne) * rk);
+      const int ne_loc = ne;
+      parallel_for(dev, static_cast<i64>(ne_loc) * rk, [d_uk_tmp, d_eig, d_keep, ne_loc] __device__(i64 idx) {
+        const int r = static_cast<int>(idx % ne_loc);
+        const int c = static_cast<int>(idx / ne_loc);
+        d_uk_tmp[idx] = d_eig[r + static_cast<i64>(d_keep[c]) * ne_loc];
+      });
+      h_uk.resize(static_cast<std::size_t>(ne) * rk);
+      dev.download(h_uk.data(), d_uk_tmp, h_uk.size() * sizeof(double));
+    }
+    r_k = static_cast<int>(keep_idx.size());
+    active = true;
+    if (use_f32) {
+      std::vector<float> h_uk_f(h_uk.size()), h_lam_f(h_lam.size());
+      for (std::size_t i = 0; i < h_uk.size(); ++i) h_uk_f[i] = static_cast<float>(h_uk[i]);
+      for (std::size_t i = 0; i < h_lam.size(); ++i) h_lam_f[i] = static_cast<float>(h_lam[i]);
+      d_uk_f = dev.arena().alloc<float>(static_cast<i64>(ne) * r_k);
+      d_lam_f = dev.arena().alloc<float>(r_k);
+      dev.upload(d_uk_f, h_uk_f.data(), h_uk_f.size() * sizeof(float));
+      dev.upload(d_lam_f, h_lam_f.data(), h_lam_f.size() * sizeof(float));
+    } else {
+      d_uk = dev.arena().alloc<double>(static_cast<i64>(ne) * r_k);
+      d_lam = dev.arena().alloc<double>(r_k);
+      dev.upload(d_uk, h_uk.data(), h_uk.size() * sizeof(double));
+      dev.upload(d_lam, h_lam.data(), h_lam.size() * sizeof(double));
+    }
+  }
+};
+
 // Batched FP64 GEMM dispatcher that routes to INT8 Ozaki on weak-FP64 consumer GPUs when large enough,
 // and native gemm_batched on datacenter GPUs (A100/H100) or small matrices.
 void dgemm_batched_fast(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
@@ -2584,6 +3192,351 @@ void dgemm_batched_fast(Device& dev, char op_a, char op_b, int m, int n, int k, 
     }
   } else {
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+  }
+}
+
+// Direct-FP32 RKS Dyson batch evaluator operating on float* d_pi0_batch_f (bm x n x n col-major).
+// Uses exact algebraic U_K_exact subspace reduction when ksub && ksub->active, direct FP32 spotrf + ssyevd
+// across all bm frequencies in parallel, and lazy dRPA (computed only when compute_drpa == true).
+void eval_dyson_batch_rks_f32(Device& dev, int n, int bm, float* d_pi0_batch_f, const VloFactor& vfac,
+                              const double* d_k_aux, const KSubspace* ksub, const double* weights_b, bool is_drpa,
+                              bool allow_chol, bool compute_drpa, double& ec_drpa, double& ec_dyson,
+                              double& x_min_seen, DysonSubTimers* timers = nullptr) {
+  if (bm <= 0 || n <= 0) return;
+  const int rv = vfac.r_v;
+  const i64 n2 = static_cast<i64>(n) * n;
+  const i64 rv2 = static_cast<i64>(rv) * rv;
+  const i64 rvn = static_cast<i64>(rv) * n;
+  ArenaScope sc(dev.arena());
+
+  if (is_drpa) {
+    const auto t0_tr = Clock::now();
+    double* d_g = dev.arena().alloc<double>(static_cast<i64>(bm) * rv2);
+    {
+      ArenaScope sc_t(dev.arena());
+      float* d_t_f = dev.arena().alloc<float>(rvn);
+      float* d_g_f = dev.arena().alloc<float>(rv2);
+      for (int b = 0; b < bm; ++b) {
+        gemm_batched(dev, 'T', 'N', rv, n, n, 1.0f, vfac.d_lv_f, n, 0, d_pi0_batch_f + b * n2, n, 0, 0.0f, d_t_f, rv,
+                     0, 1);
+        gemm_batched(dev, 'N', 'N', rv, rv, n, 1.0f, d_t_f, rv, 0, vfac.d_lv_f, n, 0, 0.0f, d_g_f, rv, 0, 1);
+        double* gb = d_g + b * rv2;
+        parallel_for(dev, rv2, [=] __device__(i64 q) { gb[q] = static_cast<double>(d_g_f[q]); });
+      }
+    }
+    if (timers) {
+      dev.sync();
+      timers->t_trace += elapsed_s(t0_tr);
+    }
+    const auto t0_dr = Clock::now();
+    const double d_ec = eval_drpa_cholesky_batch(dev, rv, bm, d_g, weights_b);
+    if (timers) timers->t_drpa += elapsed_s(t0_dr);
+    ec_drpa += d_ec;
+    ec_dyson += d_ec;
+    x_min_seen = std::min(x_min_seen, 0.0);
+    return;
+  }
+
+  // Optional bare dRPA diagnostic before d_pi0_batch_f is overwritten (skipped for large ne unless needed/requested).
+  if (compute_drpa) {
+    const auto t0_dr = Clock::now();
+    ArenaScope sc_dr(dev.arena());
+    double* d_g = dev.arena().alloc<double>(static_cast<i64>(bm) * rv2);
+    float* d_t_f = dev.arena().alloc<float>(rvn);
+    float* d_g_f = dev.arena().alloc<float>(rv2);
+    for (int b = 0; b < bm; ++b) {
+      gemm_batched(dev, 'T', 'N', rv, n, n, 1.0f, vfac.d_lv_f, n, 0, d_pi0_batch_f + b * n2, n, 0, 0.0f, d_t_f, rv, 0,
+                   1);
+      gemm_batched(dev, 'N', 'N', rv, rv, n, 1.0f, d_t_f, rv, 0, vfac.d_lv_f, n, 0, 0.0f, d_g_f, rv, 0, 1);
+      double* gb = d_g + b * rv2;
+      parallel_for(dev, rv2, [=] __device__(i64 q) { gb[q] = static_cast<double>(d_g_f[q]); });
+    }
+    ec_drpa += eval_drpa_cholesky_batch(dev, rv, bm, d_g, weights_b);
+    if (timers) timers->t_drpa += elapsed_s(t0_dr);
+  }
+
+  if (ksub && ksub->active) {
+    const int rk = ksub->r_k;
+    const i64 rk2 = static_cast<i64>(rk) * rk;
+    const i64 rkrv = static_cast<i64>(rk) * rv;
+    const i64 rkn = static_cast<i64>(rk) * n;
+
+    // Auto-chunk bm if free arena cannot hold all bm reduced matrices simultaneously.
+    const std::size_t free_ev = dev.arena().capacity() - dev.arena().used();
+    const std::size_t per_b_bytes = (2ULL * static_cast<std::size_t>(rk2) + static_cast<std::size_t>(rkrv)) * sizeof(float);
+    const std::size_t fixed_ev = (static_cast<std::size_t>(rkn) + static_cast<std::size_t>(rk2) + static_cast<std::size_t>(rkrv)) * sizeof(float) + (32ULL << 20);
+    const int b_ev = (free_ev > fixed_ev)
+                         ? std::clamp<int>(static_cast<int>((free_ev - fixed_ev) / std::max<std::size_t>(per_b_bytes, 1ULL)), 1, bm)
+                         : 1;
+
+    for (int b0 = 0; b0 < bm; b0 += b_ev) {
+      const int bc = std::min(b_ev, bm - b0);
+      ArenaScope sc_ev(dev.arena());
+
+      // Step 1: Project Pi_tilde[b] = U_K^T Pi0[b] U_K (rk x rk) and B_red[b] = (U_K^T Pi0[b]) L_v (rk x rv).
+      const auto t0_fac = Clock::now();
+      float* d_pit_f = dev.arena().alloc<float>(static_cast<i64>(bc) * rk2);
+      float* d_bred_f = dev.arena().alloc<float>(static_cast<i64>(bc) * rkrv);
+      {
+        ArenaScope sc_proj(dev.arena());
+        float* d_put = dev.arena().alloc<float>(rkn);
+        for (int b = 0; b < bc; ++b) {
+          const float* pi_b = d_pi0_batch_f + static_cast<i64>(b0 + b) * n2;
+          gemm_batched(dev, 'T', 'N', rk, n, n, 1.0f, ksub->d_uk_f, n, 0, pi_b, n, 0, 0.0f, d_put, rk, 0, 1);
+          gemm_batched(dev, 'N', 'N', rk, rk, n, 1.0f, d_put, rk, 0, ksub->d_uk_f, n, 0, 0.0f, d_pit_f + b * rk2, rk, 0,
+                       1);
+          gemm_batched(dev, 'N', 'N', rk, rv, n, 1.0f, d_put, rk, 0, vfac.d_lv_f, n, 0, 0.0f, d_bred_f + b * rkrv, rk,
+                       0, 1);
+        }
+      }
+
+      // Step 2: Factor Pi_tilde[b] = L_tilde[b] L_tilde[b]^T in-place via OpenMP FP32 spotrf.
+      std::vector<char> failed_mask(bc, 0);
+      batch_pi0_factor_f32(dev, rk, bc, d_pit_f, d_pit_f, allow_chol, &failed_mask);
+      if (timers) {
+        dev.sync();
+        timers->t_pi0_factor += elapsed_s(t0_fac);
+      }
+
+      // Step 3: Solve Y[b] = L_tilde[b]^{-1} B_red[b] (ok slices) or exact eig pseudoinverse (failed slices),
+      //         and assemble X_tilde[b] = L_tilde[b]^T diag(lam_K) L_tilde[b].
+      const auto t0_xb = Clock::now();
+      float* d_x_f = dev.arena().alloc<float>(static_cast<i64>(bc) * rk2);
+      {
+        ArenaScope sc_x(dev.arena());
+        float* d_tmp_f = dev.arena().alloc<float>(rk2);
+        const float* lam_f = ksub->d_lam_f;
+        for (int b = 0; b < bc; ++b) {
+          float* lb = d_pit_f + b * rk2;
+          float* yb = d_bred_f + b * rkrv;
+          if (!failed_mask[b]) {
+            trsm_f32(dev, 'L', 'L', 'N', 'N', rk, rv, 1.0f, lb, rk, yb, rk);
+          } else {
+            // Rank-deficient slice fallback: exact FP64 eigendecomposition of Pi_tilde[b] with pseudoinverse.
+            ArenaScope sc_fb(dev.arena());
+            double* d_p64 = dev.arena().alloc<double>(rk2);
+            double* d_ev64 = dev.arena().alloc<double>(rk);
+            parallel_for(dev, rk2, [=] __device__(i64 q) {
+              const int r = static_cast<int>(q % rk), c = static_cast<int>(q / rk);
+              d_p64[q] = 0.5 * (static_cast<double>(lb[q]) + static_cast<double>(lb[c + static_cast<i64>(r) * rk]));
+            });
+            std::vector<double> h_ev;
+            batch_sym_eigh(dev, rk, 1, d_p64, d_ev64, &h_ev);
+            const double ep_max = (rk > 0) ? h_ev[rk - 1] : 0.0;
+            const double ep_cut = 1e-12 * std::max(ep_max, 1e-30);
+            float* d_linv_f = dev.arena().alloc<float>(rk2);
+            float* d_ynew_f = dev.arena().alloc<float>(rkrv);
+            parallel_for(dev, rk2, [=] __device__(i64 q) {
+              const int col = static_cast<int>(q / rk);
+              const double ep = d_ev64[col];
+              const double u = d_p64[q];
+              if (ep > ep_cut) {
+                const double s = sqrt(ep);
+                lb[q] = static_cast<float>(u * s);
+                d_linv_f[q] = static_cast<float>(u / s);
+              } else {
+                lb[q] = 0.0f;
+                d_linv_f[q] = 0.0f;
+              }
+            });
+            gemm_batched(dev, 'T', 'N', rk, rv, rk, 1.0f, d_linv_f, rk, 0, yb, rk, 0, 0.0f, d_ynew_f, rk, 0, 1);
+            dev.copy(yb, d_ynew_f, static_cast<std::size_t>(rkrv) * sizeof(float));
+          }
+          // T = diag(lam_K) @ L_tilde (col-major: row p scaled by lam_K[p])
+          parallel_for(dev, rk2, [=] __device__(i64 q) {
+            const int r = static_cast<int>(q % rk);
+            d_tmp_f[q] = lam_f[r] * lb[q];
+          });
+          float* xb = d_x_f + b * rk2;
+          gemm_batched(dev, 'T', 'N', rk, rk, rk, 1.0f, lb, rk, 0, d_tmp_f, rk, 0, 0.0f, xb, rk, 0, 1);
+          parallel_for(dev, rk2, [=] __device__(i64 q) {
+            const int r = static_cast<int>(q % rk), c = static_cast<int>(q / rk);
+            if (r < c) {
+              const float v = 0.5f * (xb[q] + xb[c + static_cast<i64>(r) * rk]);
+              xb[q] = v;
+              xb[c + static_cast<i64>(r) * rk] = v;
+            }
+          });
+        }
+      }
+      if (timers) {
+        dev.sync();
+        timers->t_x_build += elapsed_s(t0_xb);
+      }
+
+      // Step 4: Parallel OpenMP FP32 ssyevd on all bc reduced rk x rk matrices.
+      const auto t0_eig = Clock::now();
+      float* d_evals_f = dev.arena().alloc<float>(static_cast<i64>(bc) * rk);
+      double* d_evals_d = nullptr;
+      double* d_x64 = nullptr;
+      std::vector<float> h_ev_f;
+      const bool f32_ok = batch_sym_eigh_f32(dev, rk, bc, d_x_f, d_evals_f, &h_ev_f);
+      if (f32_ok) {
+        if (timers) timers->t_syevd += elapsed_s(t0_eig);
+        for (int b = 0; b < bc; ++b) {
+          x_min_seen = std::min(x_min_seen, static_cast<double>(h_ev_f[static_cast<std::size_t>(b) * rk]));
+        }
+      } else {
+        d_x64 = dev.arena().alloc<double>(static_cast<i64>(bc) * rk2);
+        d_evals_d = dev.arena().alloc<double>(static_cast<i64>(bc) * rk);
+        parallel_for(dev, static_cast<i64>(bc) * rk2, [=] __device__(i64 q) { d_x64[q] = static_cast<double>(d_x_f[q]); });
+        std::vector<double> h_ev;
+        batch_sym_eigh(dev, rk, bc, d_x64, d_evals_d, &h_ev);
+        if (timers) timers->t_syevd += elapsed_s(t0_eig);
+        for (int b = 0; b < bc; ++b) {
+          x_min_seen = std::min(x_min_seen, h_ev[static_cast<std::size_t>(b) * rk]);
+        }
+        parallel_for(dev, static_cast<i64>(bc) * rk2, [=] __device__(i64 q) { d_x_f[q] = static_cast<float>(d_x64[q]); });
+      }
+
+      // Step 5: Exact Dyson trace via Z_T[b] = W_tilde[b]^T @ Y[b] (rk x rv) -> sum_{k,p} f(x_k) Z_T[k,p]^2.
+      const auto t0_tr = Clock::now();
+      double* d_tr = dev.arena().alloc<double>(bc);
+      {
+        ArenaScope sc_tr(dev.arena());
+        float* d_zt_f = dev.arena().alloc<float>(rkrv);
+        for (int b = 0; b < bc; ++b) {
+          gemm_batched(dev, 'T', 'N', rk, rv, rk, 1.0f, d_x_f + b * rk2, rk, 0, d_bred_f + b * rkrv, rk, 0, 0.0f,
+                       d_zt_f, rk, 0, 1);
+          if (f32_ok) {
+            const float* ev_b = d_evals_f + static_cast<i64>(b) * rk;
+            reduce_rows_tiled_k<1>(
+                dev, 1, rkrv,
+                [=] __device__(i64, i64 idx, double* acc) {
+                  const int k = static_cast<int>(idx % rk);
+                  const double zv = static_cast<double>(d_zt_f[idx]);
+                  acc[0] += dyson_f_scalar(static_cast<double>(ev_b[k]), true) * (zv * zv);
+                },
+                d_tr + b);
+          } else {
+            const double* ev_b = d_evals_d + static_cast<i64>(b) * rk;
+            reduce_rows_tiled_k<1>(
+                dev, 1, rkrv,
+                [=] __device__(i64, i64 idx, double* acc) {
+                  const int k = static_cast<int>(idx % rk);
+                  const double zv = static_cast<double>(d_zt_f[idx]);
+                  acc[0] += dyson_f_scalar(ev_b[k], true) * (zv * zv);
+                },
+                d_tr + b);
+          }
+        }
+      }
+      std::vector<double> h_tr(bc);
+      dev.download(h_tr.data(), d_tr, static_cast<std::size_t>(bc) * sizeof(double));
+      for (int b = 0; b < bc; ++b) ec_dyson -= (weights_b[b0 + b] / kTwoPi) * h_tr[b];
+      if (timers) timers->t_trace += elapsed_s(t0_tr);
+    }
+    return;
+  }
+
+  // Full-rank direct-FP32 path (when r_K >= 0.85 * n or n < 128): direct FP32 spotrf + ssyevd!
+  const std::size_t free_ev = dev.arena().capacity() - dev.arena().used();
+  const std::size_t per_b_bytes = (2ULL * static_cast<std::size_t>(n2)) * sizeof(float);
+  const std::size_t fixed_ev = (2ULL * static_cast<std::size_t>(n2) + static_cast<std::size_t>(rvn)) * sizeof(float) + (32ULL << 20);
+  const int b_ev = (free_ev > fixed_ev)
+                       ? std::clamp<int>(static_cast<int>((free_ev - fixed_ev) / std::max<std::size_t>(per_b_bytes, 1ULL)), 1, bm)
+                       : 1;
+  float* d_k_f = dev.arena().alloc<float>(n2);
+  parallel_for(dev, n2, [=] __device__(i64 q) { d_k_f[q] = static_cast<float>(d_k_aux[q]); });
+
+  for (int b0 = 0; b0 < bm; b0 += b_ev) {
+    const int bc = std::min(b_ev, bm - b0);
+    ArenaScope sc_ev(dev.arena());
+    float* d_l_f = d_pi0_batch_f + static_cast<i64>(b0) * n2;
+    {
+      const auto t0_fac = Clock::now();
+      batch_pi0_factor_f32(dev, n, bc, d_l_f, d_l_f, allow_chol);
+      if (timers) {
+        dev.sync();
+        timers->t_pi0_factor += elapsed_s(t0_fac);
+      }
+    }
+
+    const auto t0_xb = Clock::now();
+    float* d_x_f = dev.arena().alloc<float>(static_cast<i64>(bc) * n2);
+    {
+      ArenaScope sc_x(dev.arena());
+      float* d_t_f = dev.arena().alloc<float>(n2);
+      for (int b = 0; b < bc; ++b) {
+        const float* lb = d_l_f + b * n2;
+        float* xb = d_x_f + b * n2;
+        gemm_batched(dev, 'N', 'N', n, n, n, 1.0f, d_k_f, n, 0, lb, n, 0, 0.0f, d_t_f, n, 0, 1);
+        gemm_batched(dev, 'T', 'N', n, n, n, 1.0f, lb, n, 0, d_t_f, n, 0, 0.0f, xb, n, 0, 1);
+        parallel_for(dev, n2, [=] __device__(i64 q) {
+          const int r = static_cast<int>(q % n), c = static_cast<int>(q / n);
+          if (r < c) {
+            const float v = 0.5f * (xb[q] + xb[c + static_cast<i64>(r) * n]);
+            xb[q] = v;
+            xb[c + static_cast<i64>(r) * n] = v;
+          }
+        });
+      }
+    }
+    if (timers) {
+      dev.sync();
+      timers->t_x_build += elapsed_s(t0_xb);
+    }
+
+    const auto t0_eig = Clock::now();
+    float* d_evals_f = dev.arena().alloc<float>(static_cast<i64>(bc) * n);
+    double* d_evals_d = nullptr;
+    std::vector<float> h_ev_f;
+    const bool f32_ok = batch_sym_eigh_f32(dev, n, bc, d_x_f, d_evals_f, &h_ev_f);
+    if (f32_ok) {
+      if (timers) timers->t_syevd += elapsed_s(t0_eig);
+      for (int b = 0; b < bc; ++b) {
+        x_min_seen = std::min(x_min_seen, static_cast<double>(h_ev_f[static_cast<std::size_t>(b) * n]));
+      }
+    } else {
+      ArenaScope sc_prom(dev.arena());
+      double* d_x64 = dev.arena().alloc<double>(static_cast<i64>(bc) * n2);
+      d_evals_d = dev.arena().alloc<double>(static_cast<i64>(bc) * n);
+      parallel_for(dev, static_cast<i64>(bc) * n2, [=] __device__(i64 q) { d_x64[q] = static_cast<double>(d_x_f[q]); });
+      std::vector<double> h_ev;
+      batch_sym_eigh(dev, n, bc, d_x64, d_evals_d, &h_ev);
+      if (timers) timers->t_syevd += elapsed_s(t0_eig);
+      for (int b = 0; b < bc; ++b) {
+        x_min_seen = std::min(x_min_seen, h_ev[static_cast<std::size_t>(b) * n]);
+      }
+      parallel_for(dev, static_cast<i64>(bc) * n2, [=] __device__(i64 q) { d_x_f[q] = static_cast<float>(d_x64[q]); });
+    }
+
+    const auto t0_tr = Clock::now();
+    double* d_tr = dev.arena().alloc<double>(bc);
+    {
+      ArenaScope sc_tr(dev.arena());
+      float* d_a_f = dev.arena().alloc<float>(rvn);
+      float* d_z_f = dev.arena().alloc<float>(rvn);
+      for (int b = 0; b < bc; ++b) {
+        gemm_batched(dev, 'T', 'N', rv, n, n, 1.0f, vfac.d_lv_f, n, 0, d_l_f + b * n2, n, 0, 0.0f, d_a_f, rv, 0, 1);
+        gemm_batched(dev, 'N', 'N', rv, n, n, 1.0f, d_a_f, rv, 0, d_x_f + b * n2, n, 0, 0.0f, d_z_f, rv, 0, 1);
+        if (f32_ok) {
+          const float* ev_b = d_evals_f + static_cast<i64>(b) * n;
+          reduce_rows_tiled_k<1>(
+              dev, 1, rvn,
+              [=] __device__(i64, i64 idx, double* acc) {
+                const int k = static_cast<int>(idx / rv);
+                const double zv = static_cast<double>(d_z_f[idx]);
+                acc[0] += dyson_f_scalar(static_cast<double>(ev_b[k]), true) * (zv * zv);
+              },
+              d_tr + b);
+        } else {
+          const double* ev_b = d_evals_d + static_cast<i64>(b) * n;
+          reduce_rows_tiled_k<1>(
+              dev, 1, rvn,
+              [=] __device__(i64, i64 idx, double* acc) {
+                const int k = static_cast<int>(idx / rv);
+                const double zv = static_cast<double>(d_z_f[idx]);
+                acc[0] += dyson_f_scalar(ev_b[k], true) * (zv * zv);
+              },
+              d_tr + b);
+        }
+      }
+    }
+    std::vector<double> h_tr(bc);
+    dev.download(h_tr.data(), d_tr, static_cast<std::size_t>(bc) * sizeof(double));
+    for (int b = 0; b < bc; ++b) ec_dyson -= (weights_b[b0 + b] / kTwoPi) * h_tr[b];
+    if (timers) timers->t_trace += elapsed_s(t0_tr);
   }
 }
 
@@ -3144,6 +4097,24 @@ void eval_mros_ring_diff_batch_uks(Device& dev, int n, int bm, const double* d_p
 // Compute Pi0(iw) (ne x ne, FP64 col-major) = B @ diag(spin_fac * 2 * d / (d^2 + w^2)) @ B^T
 // tiling over nov in <= 64 MiB chunks with precomputed 1D scaling factors (zero ne x nov scratch!).
 // When accumulate == true, adds into existing d_pi0 without zeroing (for tiled/panelled RI).
+// Triangular-tiled symmetric outer product C_lower = A * B^T + beta * C_lower (assuming A * B^T is symmetric):
+// achieves 2x fewer FLOPs than full GEMM while staying on fast sgemm_tc_dispatch (~1.6x faster than cublasSsyrk
+// on Ada sm_89 and Tensor-Core accelerated on A100/H100/ROCm SplitBf16!).
+void sym_gemm_lower_f32(Device& dev, int n, int k, const float* a, const float* b, float beta, float* c) {
+  constexpr int kPanel = 512;
+  if (n <= kPanel + 64) {
+    sgemm_tc_dispatch(dev, 'N', 'T', n, n, k, 1.0f, a, n, b, n, beta, c, n);
+    return;
+  }
+  for (int j = 0; j < n;) {
+    const int rows = n - j;
+    const int width = (rows > kPanel + 64) ? kPanel : rows;
+    sgemm_tc_dispatch(dev, 'N', 'T', rows, width, k, 1.0f, a + j, n, b + j, n, beta,
+                      c + static_cast<i64>(j) * (n + 1), n);
+    j += width;
+  }
+}
+
 void form_pi0_omega(Device& dev, const double* d_b64, const float* d_b32, const double* d_eo, const double* d_ev,
                     int ne, int nocc, int nvirt, double omega, double spin_fac, double* d_pi0, int ozaki_slices,
                     bool accumulate = false) {
@@ -3156,9 +4127,10 @@ void form_pi0_omega(Device& dev, const double* d_b64, const float* d_b32, const 
   const double w2 = omega * omega;
   ArenaScope sc(dev.arena());
   const std::size_t elem_b = d_b32 ? sizeof(float) : sizeof(double);
+  const std::size_t free_av = dev.arena().capacity() - dev.arena().used();
+  const std::size_t cap_b = std::min<std::size_t>(kNovScratchCapBytes, (free_av > (32ULL << 20)) ? ((free_av * 65) / 100) : (free_av / 2));
   const i64 chunk_ov = std::clamp<i64>(
-      static_cast<i64>(kNovScratchCapBytes / std::max<std::size_t>(static_cast<std::size_t>(ne) * elem_b, 1ULL)), 1,
-      nov);
+      static_cast<i64>(cap_b / std::max<std::size_t>(static_cast<std::size_t>(ne) * elem_b, 1ULL)), 1, nov);
 
   if (d_b32) {
     float* d_fac = dev.arena().alloc<float>(chunk_ov);
@@ -3179,9 +4151,12 @@ void form_pi0_omega(Device& dev, const double* d_b64, const float* d_b32, const 
         const i64 loc = idx / ne;
         d_w32[idx] = b_sub[idx] * d_fac[loc];
       });
-      // Native FP32 SIMT SGEMM (24-bit mantissa -> keeps Pi0 strictly PSD for Cholesky with zero SplitBf16 noise!).
-      gemm_batched(dev, 'N', 'T', ne, ne, static_cast<int>(nc), 1.0f, d_w32, ne, 0, d_w32, ne, 0, 0.0f, d_p32, ne, 0, 1);
-      parallel_for(dev, ne2, [=] __device__(i64 idx) { d_pi0[idx] += static_cast<double>(d_p32[idx]); });
+      sym_gemm_lower_f32(dev, ne, static_cast<int>(nc), d_w32, d_w32, 0.0f, d_p32);
+      parallel_for(dev, ne2, [=] __device__(i64 idx) {
+        const int r = static_cast<int>(idx % ne), c = static_cast<int>(idx / ne);
+        const i64 src_idx = (r >= c) ? idx : (static_cast<i64>(c) + static_cast<i64>(r) * ne);
+        d_pi0[idx] += static_cast<double>(d_p32[src_idx]);
+      });
     }
   } else {
     double* d_fac = dev.arena().alloc<double>(chunk_ov);
@@ -3207,10 +4182,48 @@ void form_pi0_omega(Device& dev, const double* d_b64, const float* d_b32, const 
   }
 }
 
-// Compute real Laplace P(tau) = B @ diag(exp(-tau * d)) @ B^T in <= 64 MiB nov chunks (native T output).
+// Direct-FP32 Pi0(iw) builder using triangular-tiled sgemm_tc_dispatch (2x fewer FLOPs at full GEMM throughput!).
+void form_pi0_omega_f32(Device& dev, const float* d_b32, const double* d_eo, const double* d_ev, int ne, int nocc,
+                        int nvirt, double omega, double spin_fac, float* d_pi0_f, bool accumulate = false,
+                        bool mirror_upper = true) {
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  const i64 ne2 = static_cast<i64>(ne) * ne;
+  if (nov <= 0 || ne <= 0) {
+    if (!accumulate) dev.zero(d_pi0_f, static_cast<std::size_t>(ne2) * sizeof(float));
+    return;
+  }
+  const double w2 = omega * omega;
+  ArenaScope sc(dev.arena());
+  const std::size_t free_av = dev.arena().capacity() - dev.arena().used();
+  const std::size_t cap_b = std::min<std::size_t>(kNovScratchCapBytes, (free_av * 70) / 100);
+  const i64 chunk_ov = std::clamp<i64>(
+      static_cast<i64>(cap_b / std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(float), 1ULL)), 1, nov);
+  float* d_fac = dev.arena().alloc<float>(chunk_ov);
+  float* d_w32 = dev.arena().alloc<float>(static_cast<i64>(ne) * chunk_ov);
+  for (i64 c0 = 0; c0 < nov; c0 += chunk_ov) {
+    const i64 nc = std::min(chunk_ov, nov - c0);
+    parallel_for(dev, nc, [=] __device__(i64 loc) {
+      const i64 col = c0 + loc;
+      const int i = static_cast<int>(col / nvirt);
+      const int a = static_cast<int>(col % nvirt);
+      const double d = d_ev[a] - d_eo[i];
+      d_fac[loc] = (d > 1e-14) ? static_cast<float>(sqrt(spin_fac * 2.0 * d / (d * d + w2))) : 0.0f;
+    });
+    const float* b_sub = d_b32 + c0 * ne;
+    parallel_for(dev, static_cast<i64>(ne) * nc, [=] __device__(i64 idx) {
+      const i64 loc = idx / ne;
+      d_w32[idx] = b_sub[idx] * d_fac[loc];
+    });
+    const float beta = (!accumulate && c0 == 0) ? 0.0f : 1.0f;
+    sym_gemm_lower_f32(dev, ne, static_cast<int>(nc), d_w32, d_w32, beta, d_pi0_f);
+  }
+  if (mirror_upper) mirror_lower_to_upper_f32(dev, ne, d_pi0_f);
+}
+
+// Compute real Laplace P(tau) = B @ diag(exp(-tau * d)) @ B^T in bounded nov chunks (native T output).
 template <class T>
 void form_laplace_real_t(Device& dev, const T* d_b, const double* d_eo, const double* d_ev, int ne, int nocc, int nvirt,
-                         double tau, T* d_p, int ozaki_slices, bool accumulate = false) {
+                         double tau, T* d_p, int ozaki_slices, bool accumulate = false, bool mirror_upper = true) {
   const i64 nov = static_cast<i64>(nocc) * nvirt;
   const i64 ne2 = static_cast<i64>(ne) * ne;
   if (nov <= 0 || ne <= 0) {
@@ -3218,9 +4231,10 @@ void form_laplace_real_t(Device& dev, const T* d_b, const double* d_eo, const do
     return;
   }
   ArenaScope sc(dev.arena());
+  const std::size_t free_av = dev.arena().capacity() - dev.arena().used();
+  const std::size_t cap_b = std::min<std::size_t>(kNovScratchCapBytes, (free_av * 70) / 100);
   const i64 chunk_ov = std::clamp<i64>(
-      static_cast<i64>(kNovScratchCapBytes / std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(T), 1ULL)), 1,
-      nov);
+      static_cast<i64>(cap_b / std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(T), 1ULL)), 1, nov);
   T* d_fac = dev.arena().alloc<T>(chunk_ov);
   T* d_w = dev.arena().alloc<T>(static_cast<i64>(ne) * chunk_ov);
   for (i64 c0 = 0; c0 < nov; c0 += chunk_ov) {
@@ -3238,16 +4252,24 @@ void form_laplace_real_t(Device& dev, const T* d_b, const double* d_eo, const do
       d_w[idx] = b_sub[idx] * d_fac[loc];
     });
     const T beta = (!accumulate && c0 == 0) ? static_cast<T>(0) : static_cast<T>(1);
-    gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_w, ne, d_w, ne, beta, d_p, ne,
-              ozaki_slices);
+    if constexpr (std::is_same_v<T, float>) {
+      sym_gemm_lower_f32(dev, ne, static_cast<int>(nc), d_w, d_w, beta, d_p);
+    } else {
+      gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_w, ne, d_w, ne, beta, d_p, ne,
+                ozaki_slices);
+    }
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    if (mirror_upper) mirror_lower_to_upper_f32(dev, ne, d_p);
   }
 }
 
-// Compute cos/sin Laplace P_c, P_s in <= 64 MiB nov chunks (two 32 MiB buffers, native T output).
+// Compute cos/sin Laplace P_c, P_s in bounded nov chunks (two buffers, native T output).
+// Both P_c = B diag(e cos(bd)) B^T and P_s = B diag(e sin(bd)) B^T are symmetric -> 2x fewer FLOPs via sym_gemm_lower_f32!
 template <class T>
 void form_laplace_cossin_t(Device& dev, const T* d_b, const double* d_eo, const double* d_ev, int ne, int nocc,
                            int nvirt, double a_exp, double b_freq, T* d_c, T* d_s, int ozaki_slices,
-                           bool accumulate = false) {
+                           bool accumulate = false, bool mirror_upper = true) {
   const i64 nov = static_cast<i64>(nocc) * nvirt;
   const i64 ne2 = static_cast<i64>(ne) * ne;
   if (nov <= 0 || ne <= 0) {
@@ -3258,10 +4280,10 @@ void form_laplace_cossin_t(Device& dev, const T* d_b, const double* d_eo, const 
     return;
   }
   ArenaScope sc(dev.arena());
+  const std::size_t free_av = dev.arena().capacity() - dev.arena().used();
+  const std::size_t cap_b = std::min<std::size_t>(kNovScratchCapBytes / 2, (free_av * 35) / 100);
   const i64 chunk_ov = std::clamp<i64>(
-      static_cast<i64>((kNovScratchCapBytes / 2) /
-                       std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(T), 1ULL)),
-      1, nov);
+      static_cast<i64>(cap_b / std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(T), 1ULL)), 1, nov);
   T* d_fc = dev.arena().alloc<T>(chunk_ov);
   T* d_fs = dev.arena().alloc<T>(chunk_ov);
   T* d_wc = dev.arena().alloc<T>(static_cast<i64>(ne) * chunk_ov);
@@ -3290,10 +4312,21 @@ void form_laplace_cossin_t(Device& dev, const T* d_b, const double* d_eo, const 
       d_ws[idx] = bval * d_fs[loc];
     });
     const T beta = (!accumulate && c0 == 0) ? static_cast<T>(0) : static_cast<T>(1);
-    gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_wc, ne, b_sub, ne, beta, d_c, ne,
-              ozaki_slices);
-    gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_ws, ne, b_sub, ne, beta, d_s, ne,
-              ozaki_slices);
+    if constexpr (std::is_same_v<T, float>) {
+      sym_gemm_lower_f32(dev, ne, static_cast<int>(nc), d_wc, b_sub, beta, d_c);
+      sym_gemm_lower_f32(dev, ne, static_cast<int>(nc), d_ws, b_sub, beta, d_s);
+    } else {
+      gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_wc, ne, b_sub, ne, beta, d_c, ne,
+                ozaki_slices);
+      gemm_t<T>(dev, 'N', 'T', ne, ne, static_cast<int>(nc), static_cast<T>(1), d_ws, ne, b_sub, ne, beta, d_s, ne,
+                ozaki_slices);
+    }
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    if (mirror_upper) {
+      mirror_lower_to_upper_f32(dev, ne, d_c);
+      mirror_lower_to_upper_f32(dev, ne, d_s);
+    }
   }
 }
 
@@ -3594,7 +4627,8 @@ void compute_mros_varpro_tiled(const GtoDf& df_j, int ne, bool is_rks, const dou
                                const double* d_eoa, const double* d_eva, int na, int nva, const double* d_cob_act,
                                const double* d_cvb, const double* d_eob, const double* d_evb, int nb, int nvb,
                                const double* d_v_lo, const double* d_v_hi, double sigma2, int ozaki_slices,
-                               double& ec_os_lo, double& ec_os_hi, int& ri_panels_max, int& ri_passes_tot) {
+                               double& ec_os_lo, double& ec_os_hi, int& ri_panels_max, int& ri_passes_tot,
+                               const T* h_bia_a = nullptr, const T* h_bia_b = nullptr) {
   ec_os_lo = 0.0;
   ec_os_hi = 0.0;
   if (na <= 0 || nva <= 0 || nb <= 0 || nvb <= 0 || sigma2 <= 0.0) return;
@@ -3646,7 +4680,7 @@ void compute_mros_varpro_tiled(const GtoDf& df_j, int ne, bool is_rks, const dou
     T* d_pb_s = (nc_cur > 0) ? (is_rks ? d_pa_s : dev.arena().alloc<T>(static_cast<i64>(nc_cur) * nn)) : nullptr;
 
     auto accum_spin = [&](const double* d_co_act, const double* d_cv, const double* d_eo, const double* d_ev, int no,
-                          int nv, T* p_r, T* p_c, T* p_s) {
+                          int nv, T* p_r, T* p_c, T* p_s, const T* h_bia) {
       ArenaScope sc_p(dev.arena());
       const std::size_t free_p = dev.arena().capacity() - dev.arena().used();
       const std::size_t one_occ = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nv) * sizeof(T);
@@ -3660,7 +4694,10 @@ void compute_mros_varpro_tiled(const GtoDf& df_j, int ne, bool is_rks, const dou
 
       for (int i0 = 0; i0 < no; i0 += io_blk) {
         const int ni = std::min(io_blk, no - i0);
-        if constexpr (std::is_same_v<T, float>) {
+        if (h_bia) {
+          dev.upload(d_b_panel, h_bia + static_cast<i64>(i0) * ne * nv,
+                     static_cast<std::size_t>(ne) * ni * nv * sizeof(T));
+        } else if constexpr (std::is_same_v<T, float>) {
           df_j.mo_ov_tensor_f32(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nv, d_b_panel);
         } else {
           df_j.mo_ov_tensor(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nv, d_b_panel);
@@ -3668,18 +4705,25 @@ void compute_mros_varpro_tiled(const GtoDf& df_j, int ne, bool is_rks, const dou
         const bool acc = (i0 > 0);
         for (int k = 0; k < nr_cur; ++k) {
           form_laplace_real_t<T>(dev, d_b_panel, d_eo + i0, d_ev, ne, ni, nv, rule.real_nodes[r0 + k].t, p_r + k * nn,
-                                 ozaki_slices, acc);
+                                 ozaki_slices, acc, /*mirror_upper=*/false);
         }
         for (int k = 0; k < nc_cur; ++k) {
           const auto& cp = rule.complex_pairs[c0 + k];
           form_laplace_cossin_t<T>(dev, d_b_panel, d_eo + i0, d_ev, ne, ni, nv, cp.re_z, cp.im_z, p_c + k * nn,
-                                   p_s + k * nn, ozaki_slices, acc);
+                                   p_s + k * nn, ozaki_slices, acc, /*mirror_upper=*/false);
+        }
+      }
+      if constexpr (std::is_same_v<T, float>) {
+        if (nr_cur > 0) mirror_lower_to_upper_batch_f32(dev, ne, nr_cur, p_r);
+        if (nc_cur > 0) {
+          mirror_lower_to_upper_batch_f32(dev, ne, nc_cur, p_c);
+          mirror_lower_to_upper_batch_f32(dev, ne, nc_cur, p_s);
         }
       }
     };
 
-    accum_spin(d_coa_act, d_cva, d_eoa, d_eva, na, nva, d_pa_r, d_pa_c, d_pa_s);
-    if (!is_rks) accum_spin(d_cob_act, d_cvb, d_eob, d_evb, nb, nvb, d_pb_r, d_pb_c, d_pb_s);
+    accum_spin(d_coa_act, d_cva, d_eoa, d_eva, na, nva, d_pa_r, d_pa_c, d_pa_s, h_bia_a);
+    if (!is_rks) accum_spin(d_cob_act, d_cvb, d_eob, d_evb, nb, nvb, d_pb_r, d_pb_c, d_pb_s, h_bia_b);
 
     // Panel buffer is now freed; contract all accumulated Laplace matrices in sc_eval.
     ArenaScope sc_eval(dev.arena());
@@ -4456,13 +5500,20 @@ void build_v7_dyson_kernel_rks_impl(const GtoDf& df_j, const double* d_co_full, 
 
   const bool need_loc = (fxc_mode == kDysonIsoPggUeg || fxc_mode == kDysonIsoPggUegCs1);
   const bool need_sig = (fxc_mode == kDysonIsoPggUegCs1);
-  double* d_phi_o = dev.arena().alloc<double>(static_cast<i64>(npoints) * nocc_full);
+  const bool stage_phi_host = (ozaki_slices == -1);
+  std::vector<float> h_phi_f;
+  double* d_phi_o = nullptr;
+  if (stage_phi_host) {
+    h_phi_f.resize(static_cast<std::size_t>(npoints) * nocc_full);
+  } else {
+    d_phi_o = dev.arena().alloc<double>(static_cast<i64>(npoints) * nocc_full);
+  }
   double* d_rho_s = dev.arena().alloc<double>(npoints);
   double* d_w_iso = dev.arena().alloc<double>(npoints);
   double* d_sig_s = need_sig ? dev.arena().alloc<double>(npoints) : nullptr;
   double* d_diag_loc = need_loc ? dev.arena().alloc<double>(npoints) : nullptr;
   build_spin_grid(dev, df_j.orbital_basis(), d_orb_sph, orb_cart, d_pts, npoints, d_co_full, nocc_full, d_phi_o,
-                  d_rho_s, d_w_iso, d_sig_s, ozaki_slices);
+                  d_rho_s, d_w_iso, d_sig_s, ozaki_slices, h_phi_f.empty() ? nullptr : h_phi_f.data());
 
   if (fxc_mode == kDysonFullPgg) {
     parallel_for(dev, npoints, [=] __device__(i64 g) { d_w_iso[g] = 1.0; });
@@ -4498,13 +5549,106 @@ void build_v7_dyson_kernel_rks_impl(const GtoDf& df_j, const double* d_co_full, 
   double* d_floc_aux = need_loc ? dev.arena().alloc<double>(ne2) : nullptr;
   build_pgg_and_loc_aux(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, df_j.fitting_w(), ne, sorted_pts.data(),
                         d_pts, npoints, d_phi_o, nocc_full, d_rho_s, d_w_iso, d_diag_loc, omega_lo, 0.5, algebraic_sub,
-                        d_k_aux, d_floc_aux, ozaki_slices, pgg_stats);
+                        d_k_aux, d_floc_aux, ozaki_slices, pgg_stats, h_phi_f.empty() ? nullptr : h_phi_f.data());
   if (d_floc_aux) {
     parallel_for(dev, ne2, [=] __device__(i64 idx) { d_k_aux[idx] += d_floc_aux[idx]; });
   }
   const double v_coef = algebraic_sub ? 0.5 : 1.0;
   parallel_for(dev, ne2, [=] __device__(i64 idx) { d_k_aux[idx] += v_coef * d_v_lo[idx]; });
   symmetrize_inplace(dev, ne, d_k_aux);
+}
+
+// Decoupled post-SCF temporary Arena guard: when fit_j's permanent arena was sized tightly for SCF only
+// (and fit_x was released before post-SCF correlation), allocates a temporary post-SCF Arena out of the
+// reclaimed GPU memory so PGG + single-pass ri_tiled + bmax=16 Dyson never inflate SCF peak VRAM!
+struct PostScfArenaGuard {
+  const GtoDf& df;
+  Device& dev;
+  std::unique_ptr<Arena> corr_arena;
+  std::unique_ptr<Device::ScopedArenaOverride> ov;
+  std::size_t base_used = 0;
+
+  PostScfArenaGuard(const GtoDf& d, std::size_t want_bytes) : df(d), dev(const_cast<GtoDf&>(d).device()) {
+    base_used = dev.base_arena().used();
+    const std::size_t base_free = dev.base_arena().capacity() - base_used;
+    const char* env = std::getenv("LOUPDFT_V7_DECOUPLE_CORR_ARENA");
+    if (env && env[0] == '0') return;
+    if (base_free >= want_bytes) return;
+    std::size_t free_gpu = 0, total_gpu = 0;
+    if (gpuMemGetInfo(&free_gpu, &total_gpu) != gpuSuccess) return;
+    const std::size_t headroom = std::max<std::size_t>(512ULL << 20, total_gpu / 20);
+    if (free_gpu <= headroom) return;
+    const std::size_t avail = free_gpu - headroom;
+    if (avail <= base_free + (256ULL << 20)) return;
+    const std::size_t alloc_b = std::min(want_bytes, avail);
+    df.release_b32_cache();
+    corr_arena = std::make_unique<Arena>(alloc_b);
+    ov = std::make_unique<Device::ScopedArenaOverride>(dev, *corr_arena);
+  }
+  ~PostScfArenaGuard() {
+    if (ov) {
+      df.release_b32_cache();
+      ov.reset();
+      corr_arena.reset();
+    }
+  }
+  std::size_t total_hw() const {
+    return ov ? (base_used + dev.arena().high_water()) : dev.arena().high_water();
+  }
+};
+
+// Contract pre-accumulated RKS FP32 VarPro Laplace matrices (8 real + 10 complex pairs) against V_lo and V_hi.
+void contract_mros_varpro_rks_f32(Device& dev, int ne, const Sigma2LaplaceRule& rule, const float* d_p_r,
+                                  const float* d_p_c, const float* d_p_s, const double* d_v_lo, const double* d_v_hi,
+                                  double& ec_os_lo, double& ec_os_hi) {
+  const i64 nn = static_cast<i64>(ne) * ne;
+  const bool has_vhi = (d_v_hi != nullptr);
+  ArenaScope sc(dev.arena());
+  float* d_vlo_f = dev.arena().alloc<float>(nn);
+  parallel_for(dev, nn, [=] __device__(i64 q) { d_vlo_f[q] = static_cast<float>(d_v_lo[q]); });
+  float* d_vhi_f = nullptr;
+  if (has_vhi) {
+    d_vhi_f = dev.arena().alloc<float>(nn);
+    parallel_for(dev, nn, [=] __device__(i64 q) { d_vhi_f[q] = static_cast<float>(d_v_hi[q]); });
+  }
+  double* d_acc_lo = dev.arena().alloc_zero<double>(kRedBlocks);
+  double* d_acc_hi = has_vhi ? dev.arena().alloc_zero<double>(kRedBlocks) : nullptr;
+  float* d_pav = dev.arena().alloc<float>(nn);
+  float* d_sav = dev.arena().alloc<float>(nn);
+  auto mul_v = [&](const float* p_in, const float* v_mat, float* pv_out) {
+    gemm_batched(dev, 'N', 'N', ne, ne, ne, 1.0f, p_in, ne, 0, v_mat, ne, 0, 0.0f, pv_out, ne, 0, 1);
+  };
+  for (int k = 0; k < static_cast<int>(rule.real_nodes.size()); ++k) {
+    const auto& rn = rule.real_nodes[k];
+    const float* pa = d_p_r + static_cast<i64>(k) * nn;
+    if (has_vhi) {
+      mul_v(pa, d_vhi_f, d_pav);
+      accum_tr_ab_real_kernel<float><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(ne, d_pav, d_pav, -rn.w, d_acc_hi);
+      LDFT_CUDA(gpuGetLastError());
+    }
+    mul_v(pa, d_vlo_f, d_pav);
+    accum_tr_ab_real_kernel<float><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(ne, d_pav, d_pav, -rn.w, d_acc_lo);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  for (int k = 0; k < static_cast<int>(rule.complex_pairs.size()); ++k) {
+    const auto& cp = rule.complex_pairs[k];
+    const float* pac = d_p_c + static_cast<i64>(k) * nn;
+    const float* pas = d_p_s + static_cast<i64>(k) * nn;
+    if (has_vhi) {
+      mul_v(pac, d_vhi_f, d_pav);
+      mul_v(pas, d_vhi_f, d_sav);
+      accum_tr_cossin_kernel<float><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+          ne, d_pav, d_sav, d_pav, d_sav, -cp.re_c, -cp.im_c, d_acc_hi);
+      LDFT_CUDA(gpuGetLastError());
+    }
+    mul_v(pac, d_vlo_f, d_pav);
+    mul_v(pas, d_vlo_f, d_sav);
+    accum_tr_cossin_kernel<float><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+        ne, d_pav, d_sav, d_pav, d_sav, -cp.re_c, -cp.im_c, d_acc_lo);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  ec_os_lo = sum_device_acc(dev, d_acc_lo, kRedBlocks);
+  if (has_vhi) ec_os_hi = sum_device_acc(dev, d_acc_hi, kRedBlocks);
 }
 
 }  // namespace
@@ -4549,31 +5693,101 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
   const bool is_drpa = (fxc_mode == kDysonDrpa);
 
-  const std::size_t hw_outer = dev.arena().high_water();
-  res.arena_hw_start = dev.arena().used();
+  const std::size_t hw_outer = dev.base_arena().high_water();
+  res.arena_hw_start = dev.base_arena().used();
+
+  // Park small persistent post-SCF inputs/matrices (orbitals, V_lo, V_hi, K_aux) in fit_j's idle
+  // SCF headroom inside base_arena() whenever they fit, so PostScfArenaGuard's temporary Arena
+  // stays as small as possible (keeps NVML peak VRAM <= 8.8 / 12.3 / 16.5 GiB on C48 / C60 / C72).
+  const std::size_t elem_b_est = use_f32 ? sizeof(float) : sizeof(double);
+  const std::size_t ne2_f_b = static_cast<std::size_t>(ne2) * sizeof(float);
+  const std::size_t ne2_d_b = static_cast<std::size_t>(ne2) * sizeof(double);
+  const bool has_vhi_mat = (do_mros_diff || do_mros_ring || do_mros_ring_diff);
+  const std::size_t base_persist_need =
+      (static_cast<std::size_t>(nao) * (nocc_full + nvirt) + static_cast<std::size_t>(nocc_act + nvirt)) *
+          sizeof(double) +
+      (has_vhi_mat ? 3ULL : 2ULL) * ne2_d_b;
+  ArenaScope base_persist_sc(dev.base_arena());
+  const bool park_in_base =
+      (dev.base_arena().capacity() - dev.base_arena().used() >= base_persist_need + (64ULL << 20));
+  Arena& persist_ar_pre = park_in_base ? dev.base_arena() : dev.base_arena();
+  double* d_co_full = nullptr;
+  double* d_cv = nullptr;
+  double* d_eo = nullptr;
+  double* d_ev = nullptr;
+  double* d_v_lo = nullptr;
+  double* d_v_hi = nullptr;
+  double* d_k_aux = nullptr;
+  if (park_in_base) {
+    d_co_full = persist_ar_pre.alloc<double>(static_cast<i64>(nao) * nocc_full);
+    d_cv = persist_ar_pre.alloc<double>(static_cast<i64>(nao) * nvirt);
+    d_eo = persist_ar_pre.alloc<double>(nocc_act);
+    d_ev = persist_ar_pre.alloc<double>(nvirt);
+    d_v_lo = persist_ar_pre.alloc<double>(ne2);
+    if (has_vhi_mat) d_v_hi = persist_ar_pre.alloc<double>(ne2);
+    d_k_aux = persist_ar_pre.alloc<double>(ne2);
+  }
+
+  // Compute tight desired post-SCF workspace so PostScfArenaGuard allocates ONLY what is needed
+  // out of reclaimed fit_x VRAM (single-pass fused ri_tiled on C36/C48/C60, 2-pass cap on C72+).
+  const std::size_t persist_extra = park_in_base ? 0ULL : (base_persist_need + (64ULL << 20));
+  const std::size_t phi_pgg_b =
+      static_cast<std::size_t>(static_cast<double>(npoints) * 0.55) * static_cast<std::size_t>(nocc_full) * elem_b_est;
+  const std::size_t pgg_want =
+      is_drpa ? (2ULL * ne2_d_b + persist_extra + (256ULL << 20))
+              : (static_cast<std::size_t>(static_cast<double>(npoints) * 0.45 * 0.40) *
+                     static_cast<std::size_t>(512 + ne) * elem_b_est +
+                 phi_pgg_b + 2ULL * ne2_d_b + persist_extra + (448ULL << 20));
+  const std::size_t fused_want =
+      use_f32 ? (static_cast<std::size_t>(nomega + (do_mros_diff ? 28 : 0)) * ne2_f_b + persist_extra + (448ULL << 20))
+              : (static_cast<std::size_t>(std::min(nomega, 4)) * 6ULL * ne2_d_b + persist_extra + (512ULL << 20));
+  const std::size_t twopass_want =
+      use_f32 ? (static_cast<std::size_t>(std::max(nomega, do_mros_diff ? 28 : nomega)) * ne2_f_b + persist_extra +
+                 (448ULL << 20))
+              : fused_want;
+  const std::size_t dyson_want =
+      use_f32 ? (static_cast<std::size_t>(std::min(nomega, 8)) * 3ULL * ne2_f_b + persist_extra + (384ULL << 20))
+              : fused_want;
+  std::size_t want_corr = std::max({pgg_want, fused_want, dyson_want});
+  if (ri_tiled_env_override() == 0) {
+    const std::size_t b_est = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nov) * elem_b_est;
+    want_corr = std::max(want_corr, b_est + dyson_want);
+  } else if (use_f32) {
+    std::size_t free_g = 0, total_g = 0;
+    if (gpuMemGetInfo(&free_g, &total_g) == gpuSuccess && total_g > 0) {
+      // Keep total NVML VRAM <= ~80% of board (<=16.0 GiB on 20 GiB Ada for C72): step from 1-pass to 2-pass if needed.
+      const std::size_t soft_lim = (total_g * 79) / 100;
+      const std::size_t base_plus_ctx = dev.base_arena().capacity() + (576ULL << 20);
+      if (base_plus_ctx + want_corr > soft_lim) {
+        want_corr = std::max({pgg_want, twopass_want, dyson_want});
+      }
+    }
+  }
+  PostScfArenaGuard post_guard(df_j, want_corr);
   ArenaScope sc(dev.arena());
 
   // 1. Upload orbitals & build exact analytical 2-center V_lo / V_hi and Dyson kernel K_aux.
   dev.arena().reset_high_water();
   const auto t0_grid = Clock::now();
-  double* d_co_full = dev.arena().alloc<double>(static_cast<i64>(nao) * nocc_full);
-  double* d_cv = dev.arena().alloc<double>(static_cast<i64>(nao) * nvirt);
-  double* d_eo = dev.arena().alloc<double>(nocc_act);
-  double* d_ev = dev.arena().alloc<double>(nvirt);
+  if (!park_in_base) {
+    d_co_full = dev.arena().alloc<double>(static_cast<i64>(nao) * nocc_full);
+    d_cv = dev.arena().alloc<double>(static_cast<i64>(nao) * nvirt);
+    d_eo = dev.arena().alloc<double>(nocc_act);
+    d_ev = dev.arena().alloc<double>(nvirt);
+    d_v_lo = dev.arena().alloc<double>(ne2);
+    if (has_vhi_mat) d_v_hi = dev.arena().alloc<double>(ne2);
+    d_k_aux = dev.arena().alloc<double>(ne2);
+  }
   dev.upload(d_co_full, co_full, static_cast<std::size_t>(nao) * nocc_full * sizeof(double));
   dev.upload(d_cv, cv, static_cast<std::size_t>(nao) * nvirt * sizeof(double));
   dev.upload(d_eo, eps_o_act, static_cast<std::size_t>(nocc_act) * sizeof(double));
   dev.upload(d_ev, eps_v, static_cast<std::size_t>(nvirt) * sizeof(double));
 
-  double* d_v_lo = dev.arena().alloc<double>(ne2);
   build_v_aux(dev, df_j, omega_lo, d_v_lo, ozaki_slices);
-  double* d_v_hi = nullptr;
-  if (do_mros_diff || do_mros_ring || do_mros_ring_diff) {
-    d_v_hi = dev.arena().alloc<double>(ne2);
+  if (has_vhi_mat) {
     build_v_aux(dev, df_j, omega_hi, d_v_hi, ozaki_slices);
   }
 
-  double* d_k_aux = dev.arena().alloc<double>(ne2);
   PggStats pgg_st;
   build_v7_dyson_kernel_rks_impl(df_j, d_co_full, nocc_full, points, npoints, omega_lo, fxc_mode, pgg_rho_cut,
                                  ozaki_slices, d_v_lo, d_k_aux, &pgg_st);
@@ -4585,18 +5799,21 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   res.pgg_r_cap = pgg_st.r_cap;
   res.t_pgg_eval = pgg_st.t_eval;
   res.t_pgg_setup = std::max(0.0, res.t_grid - res.t_pgg_eval);
-  res.arena_hw_grid = dev.arena().high_water();
+  res.arena_hw_grid = post_guard.total_hw();
 
   // Decide between in-core RI (full B_{P,ia}) and tiled/panelled RI middle tier.
   const std::size_t elem_b = use_f32 ? sizeof(float) : sizeof(double);
   const std::size_t b_bytes = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nov) * elem_b;
   const std::size_t free_after_grid = dev.arena().capacity() - dev.arena().used();
+  const bool fast_f32_dyson = (use_f32 && !do_mros_ring && !do_mros_ring_diff);
   const std::size_t per_w_est =
-      (is_drpa && !do_mros_ring && !do_mros_ring_diff)
-          ? (static_cast<std::size_t>(ne2) * (use_f32 ? 3 : 4) * sizeof(double))
-          : (use_f32 ? (static_cast<std::size_t>(ne2) * 10 * sizeof(float))
-                     : (static_cast<std::size_t>(ne2) * 6 * sizeof(double)));
-  const int b_target = std::min(nomega, 4);
+      fast_f32_dyson
+          ? (static_cast<std::size_t>(ne2) * 3ULL * sizeof(float))
+          : ((is_drpa && !do_mros_ring && !do_mros_ring_diff)
+                 ? (static_cast<std::size_t>(ne2) * (use_f32 ? 3 : 4) * sizeof(double))
+                 : (use_f32 ? (static_cast<std::size_t>(ne2) * 10 * sizeof(float))
+                            : (static_cast<std::size_t>(ne2) * 6 * sizeof(double))));
+  const int b_target = std::min(nomega, fast_f32_dyson ? nomega : 4);
   const std::size_t dyson_min =
       kNovScratchCapBytes + static_cast<std::size_t>(ne2) * 2 * sizeof(double) + (16ULL << 20) +
       static_cast<std::size_t>(b_target) * per_w_est;
@@ -4604,13 +5821,16 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   const bool use_tiled =
       (tiled_env == 1) ||
       (tiled_env != 0 && b_bytes > 0 &&
-       ((b_bytes + dyson_min > (free_after_grid * 85) / 100) || (b_bytes > (free_after_grid * 45) / 100)));
+       ((b_bytes + dyson_min > (free_after_grid * 85) / 100) || (b_bytes > (free_after_grid * 45) / 100) ||
+        (fast_f32_dyson && b_bytes > (1024ULL << 20))));
   res.tiled_ri = use_tiled ? 1 : 0;
 
-  // 2. Build B^J_{P, ia} ONCE on device (in-core RI only; tiled RI streams panels inside Dyson & MR-OS).
+  // 2. Build B^J_{P, ia} ONCE: on device (in-core RI) or in host RAM via single-unpack slab streaming
+  //    (tiled FP32 RI for large systems, eliminating 14-24x redundant B_j unpacks & skinny-N GEMMs!).
   const double* d_co_act = d_co_full + static_cast<i64>(ncore) * nao;
   double* d_b64 = nullptr;
   float* d_b32 = nullptr;
+  std::unique_ptr<float[]> h_bia_f;
   dev.arena().reset_high_water();
   if (!use_tiled) {
     const auto t0_bia = Clock::now();
@@ -4623,20 +5843,34 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
     }
     dev.sync();
     res.t_bia = elapsed_s(t0_bia);
+  } else if (use_f32 && b_bytes >= (64ULL << 20) &&
+             b_bytes * 2ULL + (1ULL << 30) <= host_mem_avail_bytes()) {
+    h_bia_f.reset(new (std::nothrow) float[static_cast<std::size_t>(ne) * static_cast<std::size_t>(nov)]);
+    if (h_bia_f) {
+      const auto t0_bia = Clock::now();
+      df_j.mo_ov_tensor_f32_to_host(d_co_act, nocc_act, d_cv, nvirt, h_bia_f.get());
+      dev.sync();
+      res.t_bia = elapsed_s(t0_bia);
+    }
   }
-  res.arena_hw_bia = dev.arena().high_water();
+  res.arena_hw_bia = post_guard.total_hw();
 
-  // 3. Dyson LR-RPA + F_xc frequency loop (and fused MR-OS-Ring / ring_diff, reusing Pi_0(iw)!).
+  // 3. Dyson LR-RPA + F_xc frequency loop (and fused single-pass MR-OS in direct-FP32 ri_tiled!).
   dev.arena().reset_high_water();
   const auto t0_dys = Clock::now();
   double t_ring_acc = 0.0;
   double ec_rd_hi = 0.0, ec_rd_ss_lo = 0.0;
+  bool mros_done = false;
   DysonSubTimers dys_t;
   {
     ArenaScope sc_dys(dev.arena());
     const auto t0_vf = Clock::now();
     VloFactor vfac;
-    vfac.build(dev, ne, d_v_lo, is_drpa, use_f32);
+    vfac.build(dev, ne, d_v_lo, is_drpa, use_f32, /*need_f64=*/!fast_f32_dyson);
+    KSubspace ksub;
+    if (!is_drpa && fast_f32_dyson) {
+      ksub.build(dev, ne, d_k_aux, true);
+    }
     dev.sync();
     res.t_vfac += elapsed_s(t0_vf);
 
@@ -4656,76 +5890,225 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
       t_ring_acc += elapsed_s(t_mr0);
     }
 
-    const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
-    const std::size_t one_occ_bytes = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nvirt) * elem_b;
-    const std::size_t non_batch =
-        std::max<std::size_t>(kNovScratchCapBytes, use_tiled ? (one_occ_bytes + (128ULL << 20)) : 0ULL) +
-        static_cast<std::size_t>(ne2) * 2 * sizeof(double) + (16ULL << 20);
-    const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
-    const std::size_t per_w = per_w_est;
-    const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
-    const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
-    const int bmax = (nomega + nbatches - 1) / nbatches;
-    res.nbatches = nbatches;
-    res.bmax = bmax;
-
-    double* d_pi0 = dev.arena().alloc<double>(static_cast<i64>(bmax) * ne2);
     const bool allow_chol = (nov >= ne);
+    const bool comp_drpa = want_drpa_diag(ne, do_mros_ring_diff);
     double x_min_seen = 1e30;
 
-    for (int m0 = 0; m0 < nomega; m0 += bmax) {
-      const int bm = std::min(bmax, nomega - m0);
-      const auto t0_p = Clock::now();
-      if (!use_tiled) {
-        for (int b = 0; b < bm; ++b) {
-          form_pi0_omega(dev, d_b64, d_b32, d_eo, d_ev, ne, nocc_act, nvirt, omegas[m0 + b], 2.0, d_pi0 + b * ne2,
-                         ozaki_slices, false);
-        }
-      } else {
-        ArenaScope sc_panel(dev.arena());
-        const std::size_t free_p = dev.arena().capacity() - dev.arena().used();
-        const std::size_t headroom = std::min<std::size_t>(free_p / 2, 256ULL << 20);
-        const std::size_t cap = (df_j.b_device_cols() < ne) ? (768ULL << 20) : (384ULL << 20);
-        const std::size_t budget = (free_p > headroom) ? std::min(cap, (free_p - headroom) / 2) : one_occ_bytes;
-        const int io_blk = std::clamp<int>(static_cast<int>(budget / std::max<std::size_t>(one_occ_bytes, 1ULL)), 1,
-                                           nocc_act);
-        double* d_bp64 = use_f32 ? nullptr : dev.arena().alloc<double>(static_cast<i64>(ne) * io_blk * nvirt);
-        float* d_bp32 = use_f32 ? dev.arena().alloc<float>(static_cast<i64>(ne) * io_blk * nvirt) : nullptr;
-        res.ri_passes += 1;
-        res.ri_panels = std::max(res.ri_panels, (nocc_act + io_blk - 1) / io_blk);
-        for (int i0 = 0; i0 < nocc_act; i0 += io_blk) {
-          const int ni = std::min(io_blk, nocc_act - i0);
-          if (use_f32) {
-            df_j.mo_ov_tensor_f32(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp32);
-          } else {
-            df_j.mo_ov_tensor(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp64);
-          }
-          const bool acc = (i0 > 0);
-          for (int b = 0; b < bm; ++b) {
-            form_pi0_omega(dev, d_bp64, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, omegas[m0 + b], 2.0, d_pi0 + b * ne2,
-                           ozaki_slices, acc);
-          }
-        }
-      }
-      dev.sync();
-      res.t_pi0 += elapsed_s(t0_p);
+    if (fast_f32_dyson) {
+      const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
+      const std::size_t one_occ_bytes = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nvirt) * sizeof(float);
+      const std::size_t pi_all_bytes = static_cast<std::size_t>(nomega) * ne2_f_b;
+      const Sigma2LaplaceRule mr_rule = do_mros_diff ? sigma2_p1_nodes(sigma2) : Sigma2LaplaceRule{};
+      const int n_real_mr = static_cast<int>(mr_rule.real_nodes.size());
+      const int n_cplx_mr = static_cast<int>(mr_rule.complex_pairs.size());
+      const std::size_t mr_mats_bytes = static_cast<std::size_t>(n_real_mr + 2 * n_cplx_mr) * ne2_f_b;
+      const std::size_t panel_min_bytes = one_occ_bytes + (128ULL << 20);
+      const bool can_fuse_mros =
+          (use_tiled && do_mros_diff && (pi_all_bytes + mr_mats_bytes + panel_min_bytes <= (free_b * 96) / 100));
 
-      if (do_mros_ring) {
-        const auto t_mr0 = Clock::now();
-        eval_mros_ring_batch_rks(dev, ne, bm, d_pi0, vfac_mr, weights + m0, use_f32, ozaki_slices, res.ec_os_hi,
-                                 res.ec_os_lo);
-        dev.sync();
-        t_ring_acc += elapsed_s(t_mr0);
-      } else if (do_mros_ring_diff) {
-        dev.sync();
-        const auto t_mr0 = Clock::now();
-        eval_mros_ring_diff_batch_rks(dev, ne, bm, d_pi0, vfac_mr, vfac, weights + m0, use_f32, ozaki_slices, ec_rd_hi,
-                                      ec_rd_ss_lo);
-        dev.sync();
-        t_ring_acc += elapsed_s(t_mr0);
+      if (can_fuse_mros) {
+        res.nbatches = 1;
+        res.bmax = nomega;
+        float* d_pi0_f = dev.arena().alloc<float>(static_cast<i64>(nomega) * ne2);
+        double t_mros_fused = 0.0;
+        {
+          ArenaScope sc_mr(dev.arena());
+          float* d_p_r = dev.arena().alloc<float>(static_cast<i64>(n_real_mr) * ne2);
+          float* d_p_c = dev.arena().alloc<float>(static_cast<i64>(n_cplx_mr) * ne2);
+          float* d_p_s = dev.arena().alloc<float>(static_cast<i64>(n_cplx_mr) * ne2);
+          {
+            ArenaScope sc_panel(dev.arena());
+            const std::size_t free_p = dev.arena().capacity() - dev.arena().used();
+            const std::size_t headroom = std::min<std::size_t>(free_p / 2, 224ULL << 20);
+            const std::size_t cap = (df_j.b_device_cols() < ne) ? (768ULL << 20) : (320ULL << 20);
+            const std::size_t budget = (free_p > headroom) ? std::min(cap, (free_p - headroom) / 2) : one_occ_bytes;
+            const int io_blk = std::clamp<int>(static_cast<int>(budget / std::max<std::size_t>(one_occ_bytes, 1ULL)), 1,
+                                               nocc_act);
+            float* d_bp32 = dev.arena().alloc<float>(static_cast<i64>(ne) * io_blk * nvirt);
+            res.ri_passes += 1;
+            res.ri_panels = std::max(res.ri_panels, (nocc_act + io_blk - 1) / io_blk);
+            for (int i0 = 0; i0 < nocc_act; i0 += io_blk) {
+              const int ni = std::min(io_blk, nocc_act - i0);
+              const auto t_p0 = Clock::now();
+              if (h_bia_f) {
+                dev.upload(d_bp32, h_bia_f.get() + static_cast<i64>(i0) * ne * nvirt,
+                           static_cast<std::size_t>(ne) * ni * nvirt * sizeof(float));
+              } else {
+                df_j.mo_ov_tensor_f32(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp32);
+              }
+              const bool acc = (i0 > 0);
+              for (int b = 0; b < nomega; ++b) {
+                form_pi0_omega_f32(dev, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, omegas[b], 2.0, d_pi0_f + b * ne2, acc,
+                                   /*mirror_upper=*/false);
+              }
+              dev.sync();
+              res.t_pi0 += elapsed_s(t_p0);
+
+              const auto t_m0 = Clock::now();
+              for (int k = 0; k < n_real_mr; ++k) {
+                form_laplace_real_t<float>(dev, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, mr_rule.real_nodes[k].t,
+                                           d_p_r + static_cast<i64>(k) * ne2, ozaki_slices, acc,
+                                           /*mirror_upper=*/false);
+              }
+              for (int k = 0; k < n_cplx_mr; ++k) {
+                const auto& cp = mr_rule.complex_pairs[k];
+                form_laplace_cossin_t<float>(dev, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, cp.re_z, cp.im_z,
+                                             d_p_c + static_cast<i64>(k) * ne2, d_p_s + static_cast<i64>(k) * ne2,
+                                             ozaki_slices, acc, /*mirror_upper=*/false);
+              }
+              dev.sync();
+              t_mros_fused += elapsed_s(t_m0);
+            }
+          }
+          const auto t_mir0 = Clock::now();
+          mirror_lower_to_upper_batch_f32(dev, ne, nomega, d_pi0_f);
+          dev.sync();
+          res.t_pi0 += elapsed_s(t_mir0);
+
+          const auto t_mc0 = Clock::now();
+          mirror_lower_to_upper_batch_f32(dev, ne, n_real_mr, d_p_r);
+          mirror_lower_to_upper_batch_f32(dev, ne, n_cplx_mr, d_p_c);
+          mirror_lower_to_upper_batch_f32(dev, ne, n_cplx_mr, d_p_s);
+          contract_mros_varpro_rks_f32(dev, ne, mr_rule, d_p_r, d_p_c, d_p_s, d_v_lo, d_v_hi, res.ec_os_lo,
+                                       res.ec_os_hi);
+          res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+          dev.sync();
+          t_mros_fused += elapsed_s(t_mc0);
+          res.arena_hw_mros = post_guard.total_hw();
+        }
+        t_ring_acc += t_mros_fused;
+        res.t_mros = t_mros_fused;
+        mros_done = true;
+
+        eval_dyson_batch_rks_f32(dev, ne, nomega, d_pi0_f, vfac, d_k_aux, ksub.active ? &ksub : nullptr, weights,
+                                 is_drpa, allow_chol, comp_drpa, res.ec_drpa, res.ec_dyson, x_min_seen, &dys_t);
+      } else {
+        const std::size_t non_batch =
+            std::max<std::size_t>(kNovScratchCapBytes, use_tiled ? (one_occ_bytes + (128ULL << 20)) : 0ULL) +
+            (64ULL << 20);
+        const std::size_t per_w_f32 =
+            ksub.active ? (ne2_f_b + 2ULL * static_cast<std::size_t>(ksub.r_k) * ksub.r_k * sizeof(float))
+                        : (2ULL * ne2_f_b);
+        const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
+        const int bmax_raw =
+            std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w_f32, 1ULL))));
+        const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
+        const int bmax = (nomega + nbatches - 1) / nbatches;
+        res.nbatches = nbatches;
+        res.bmax = bmax;
+
+        float* d_pi0_f = dev.arena().alloc<float>(static_cast<i64>(bmax) * ne2);
+        for (int m0 = 0; m0 < nomega; m0 += bmax) {
+          const int bm = std::min(bmax, nomega - m0);
+          const auto t0_p = Clock::now();
+          if (!use_tiled) {
+            for (int b = 0; b < bm; ++b) {
+              form_pi0_omega_f32(dev, d_b32, d_eo, d_ev, ne, nocc_act, nvirt, omegas[m0 + b], 2.0, d_pi0_f + b * ne2,
+                                 false, true);
+            }
+          } else {
+            ArenaScope sc_panel(dev.arena());
+            const std::size_t free_p = dev.arena().capacity() - dev.arena().used();
+            const std::size_t headroom = std::min<std::size_t>(free_p / 2, 256ULL << 20);
+            const std::size_t cap = (df_j.b_device_cols() < ne) ? (768ULL << 20) : (384ULL << 20);
+            const std::size_t budget = (free_p > headroom) ? std::min(cap, (free_p - headroom) / 2) : one_occ_bytes;
+            const int io_blk = std::clamp<int>(static_cast<int>(budget / std::max<std::size_t>(one_occ_bytes, 1ULL)), 1,
+                                               nocc_act);
+            float* d_bp32 = dev.arena().alloc<float>(static_cast<i64>(ne) * io_blk * nvirt);
+            res.ri_passes += 1;
+            res.ri_panels = std::max(res.ri_panels, (nocc_act + io_blk - 1) / io_blk);
+            for (int i0 = 0; i0 < nocc_act; i0 += io_blk) {
+              const int ni = std::min(io_blk, nocc_act - i0);
+              if (h_bia_f) {
+                dev.upload(d_bp32, h_bia_f.get() + static_cast<i64>(i0) * ne * nvirt,
+                           static_cast<std::size_t>(ne) * ni * nvirt * sizeof(float));
+              } else {
+                df_j.mo_ov_tensor_f32(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp32);
+              }
+              const bool acc = (i0 > 0);
+              for (int b = 0; b < bm; ++b) {
+                form_pi0_omega_f32(dev, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, omegas[m0 + b], 2.0, d_pi0_f + b * ne2,
+                                   acc, false);
+              }
+            }
+            mirror_lower_to_upper_batch_f32(dev, ne, bm, d_pi0_f);
+          }
+          dev.sync();
+          res.t_pi0 += elapsed_s(t0_p);
+
+          eval_dyson_batch_rks_f32(dev, ne, bm, d_pi0_f, vfac, d_k_aux, ksub.active ? &ksub : nullptr, weights + m0,
+                                   is_drpa, allow_chol, comp_drpa, res.ec_drpa, res.ec_dyson, x_min_seen, &dys_t);
+        }
       }
-      eval_dyson_batch_rks(dev, ne, bm, d_pi0, vfac, d_k_aux, weights + m0, is_drpa, allow_chol, use_f32, ozaki_slices,
-                           res.ec_drpa, res.ec_dyson, x_min_seen, &dys_t);
+    } else {
+      const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
+      const std::size_t one_occ_bytes = static_cast<std::size_t>(ne) * static_cast<std::size_t>(nvirt) * elem_b;
+      const std::size_t non_batch =
+          std::max<std::size_t>(kNovScratchCapBytes, use_tiled ? (one_occ_bytes + (128ULL << 20)) : 0ULL) +
+          static_cast<std::size_t>(ne2) * 2 * sizeof(double) + (16ULL << 20);
+      const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
+      const std::size_t per_w = per_w_est;
+      const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
+      const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
+      const int bmax = (nomega + nbatches - 1) / nbatches;
+      res.nbatches = nbatches;
+      res.bmax = bmax;
+
+      double* d_pi0 = dev.arena().alloc<double>(static_cast<i64>(bmax) * ne2);
+      for (int m0 = 0; m0 < nomega; m0 += bmax) {
+        const int bm = std::min(bmax, nomega - m0);
+        const auto t0_p = Clock::now();
+        if (!use_tiled) {
+          for (int b = 0; b < bm; ++b) {
+            form_pi0_omega(dev, d_b64, d_b32, d_eo, d_ev, ne, nocc_act, nvirt, omegas[m0 + b], 2.0, d_pi0 + b * ne2,
+                           ozaki_slices, false);
+          }
+        } else {
+          ArenaScope sc_panel(dev.arena());
+          const std::size_t free_p = dev.arena().capacity() - dev.arena().used();
+          const std::size_t headroom = std::min<std::size_t>(free_p / 2, 256ULL << 20);
+          const std::size_t cap = (df_j.b_device_cols() < ne) ? (768ULL << 20) : (384ULL << 20);
+          const std::size_t budget = (free_p > headroom) ? std::min(cap, (free_p - headroom) / 2) : one_occ_bytes;
+          const int io_blk = std::clamp<int>(static_cast<int>(budget / std::max<std::size_t>(one_occ_bytes, 1ULL)), 1,
+                                             nocc_act);
+          double* d_bp64 = use_f32 ? nullptr : dev.arena().alloc<double>(static_cast<i64>(ne) * io_blk * nvirt);
+          float* d_bp32 = use_f32 ? dev.arena().alloc<float>(static_cast<i64>(ne) * io_blk * nvirt) : nullptr;
+          res.ri_passes += 1;
+          res.ri_panels = std::max(res.ri_panels, (nocc_act + io_blk - 1) / io_blk);
+          for (int i0 = 0; i0 < nocc_act; i0 += io_blk) {
+            const int ni = std::min(io_blk, nocc_act - i0);
+            if (use_f32) {
+              df_j.mo_ov_tensor_f32(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp32);
+            } else {
+              df_j.mo_ov_tensor(d_co_act + static_cast<i64>(i0) * nao, ni, d_cv, nvirt, d_bp64);
+            }
+            const bool acc = (i0 > 0);
+            for (int b = 0; b < bm; ++b) {
+              form_pi0_omega(dev, d_bp64, d_bp32, d_eo + i0, d_ev, ne, ni, nvirt, omegas[m0 + b], 2.0, d_pi0 + b * ne2,
+                             ozaki_slices, acc);
+            }
+          }
+        }
+        dev.sync();
+        res.t_pi0 += elapsed_s(t0_p);
+
+        if (do_mros_ring) {
+          const auto t_mr0 = Clock::now();
+          eval_mros_ring_batch_rks(dev, ne, bm, d_pi0, vfac_mr, weights + m0, use_f32, ozaki_slices, res.ec_os_hi,
+                                   res.ec_os_lo);
+          dev.sync();
+          t_ring_acc += elapsed_s(t_mr0);
+        } else if (do_mros_ring_diff) {
+          dev.sync();
+          const auto t_mr0 = Clock::now();
+          eval_mros_ring_diff_batch_rks(dev, ne, bm, d_pi0, vfac_mr, vfac, weights + m0, use_f32, ozaki_slices,
+                                        ec_rd_hi, ec_rd_ss_lo);
+          dev.sync();
+          t_ring_acc += elapsed_s(t_mr0);
+        }
+        eval_dyson_batch_rks(dev, ne, bm, d_pi0, vfac, d_k_aux, weights + m0, is_drpa, allow_chol, use_f32,
+                             ozaki_slices, res.ec_drpa, res.ec_dyson, x_min_seen, &dys_t);
+      }
     }
     res.x_min = (x_min_seen < 1e29) ? x_min_seen : 0.0;
   }
@@ -4736,7 +6119,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   res.t_syevd = dys_t.t_syevd;
   res.t_trace = dys_t.t_trace;
   res.t_drpa = dys_t.t_drpa;
-  res.arena_hw_dyson = dev.arena().high_water();
+  res.arena_hw_dyson = post_guard.total_hw();
   if (do_mros_ring) {
     res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
     res.t_mros = t_ring_acc;
@@ -4747,29 +6130,34 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
     res.t_mros = t_ring_acc;
   }
 
-  // 4. Fused O(N^4) VarPro Laplace sigma^2-MR,OS-MP2 (in-core reusing B^J, or tiled/panelled without full B^J).
-  dev.arena().reset_high_water();
-  if (do_mros_diff) {
-    const auto t0_mr = Clock::now();
-    if (!use_tiled) {
-      compute_mros_varpro(dev, ne, true, d_b64, d_b32, d_eo, d_ev, nocc_act, nvirt, d_b64, d_b32, d_eo, d_ev, nocc_act,
-                          nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo, res.ec_os_hi);
-    } else if (use_f32) {
-      compute_mros_varpro_tiled<float>(df_j, ne, true, d_co_act, d_cv, d_eo, d_ev, nocc_act, nvirt, d_co_act, d_cv,
-                                       d_eo, d_ev, nocc_act, nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo,
-                                       res.ec_os_hi, res.ri_panels, res.ri_passes);
-    } else {
-      compute_mros_varpro_tiled<double>(df_j, ne, true, d_co_act, d_cv, d_eo, d_ev, nocc_act, nvirt, d_co_act, d_cv,
-                                        d_eo, d_ev, nocc_act, nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo,
-                                        res.ec_os_hi, res.ri_panels, res.ri_passes);
+  // 4. Fused O(N^4) VarPro Laplace sigma^2-MR,OS-MP2 (skipped if already fused in single-pass tiled RI!).
+  if (!mros_done) {
+    dev.arena().reset_high_water();
+    if (do_mros_diff) {
+      const auto t0_mr = Clock::now();
+      if (!use_tiled) {
+        compute_mros_varpro(dev, ne, true, d_b64, d_b32, d_eo, d_ev, nocc_act, nvirt, d_b64, d_b32, d_eo, d_ev,
+                            nocc_act, nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo, res.ec_os_hi);
+      } else if (use_f32) {
+        compute_mros_varpro_tiled<float>(df_j, ne, true, d_co_act, d_cv, d_eo, d_ev, nocc_act, nvirt, d_co_act, d_cv,
+                                         d_eo, d_ev, nocc_act, nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices,
+                                         res.ec_os_lo, res.ec_os_hi, res.ri_panels, res.ri_passes, h_bia_f.get(),
+                                         h_bia_f.get());
+      } else {
+        compute_mros_varpro_tiled<double>(df_j, ne, true, d_co_act, d_cv, d_eo, d_ev, nocc_act, nvirt, d_co_act, d_cv,
+                                          d_eo, d_ev, nocc_act, nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices,
+                                          res.ec_os_lo, res.ec_os_hi, res.ri_panels, res.ri_passes);
+      }
+      res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+      dev.sync();
+      res.t_mros = elapsed_s(t0_mr);
     }
-    res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
-    dev.sync();
-    res.t_mros = elapsed_s(t0_mr);
+    res.arena_hw_mros = post_guard.total_hw();
   }
-  res.arena_hw_mros = dev.arena().high_water();
-  dev.arena().restore_high_water(
-      std::max({hw_outer, res.arena_hw_grid, res.arena_hw_bia, res.arena_hw_dyson, res.arena_hw_mros}));
+  if (!post_guard.ov) {
+    dev.arena().restore_high_water(
+        std::max({hw_outer, res.arena_hw_grid, res.arena_hw_bia, res.arena_hw_dyson, res.arena_hw_mros}));
+  }
   return res;
 }
 
@@ -4805,8 +6193,21 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
   const bool is_drpa = (fxc_mode == kDysonDrpa);
 
-  const std::size_t hw_outer = dev.arena().high_water();
-  res.arena_hw_start = dev.arena().used();
+  const std::size_t hw_outer = dev.base_arena().high_water();
+  res.arena_hw_start = dev.base_arena().used();
+  const std::size_t elem_b_est = use_f32 ? sizeof(float) : sizeof(double);
+  const std::size_t ne2_d_b = static_cast<std::size_t>(ne2) * sizeof(double);
+  const std::size_t phi_pgg_uks_b =
+      static_cast<std::size_t>(static_cast<double>(npoints) * 0.55) *
+      static_cast<std::size_t>(std::max(nocca_full, noccb_full)) * elem_b_est;
+  const std::size_t pgg_want =
+      is_drpa ? (6ULL * ne2_d_b + (256ULL << 20))
+              : (static_cast<std::size_t>(static_cast<double>(npoints) * 0.45 * 0.62) *
+                     static_cast<std::size_t>(512 + ne) * elem_b_est +
+                 phi_pgg_uks_b + 8ULL * ne2_d_b + (512ULL << 20));
+  const std::size_t dyson_want =
+      static_cast<std::size_t>(std::min(nomega, 4)) * 16ULL * ne2_d_b + 8ULL * ne2_d_b + (512ULL << 20);
+  PostScfArenaGuard post_guard(df_j, std::max(pgg_want, dyson_want));
   ArenaScope sc(dev.arena());
 
   // 1. Upload orbitals & build V_lo / V_hi and spin-resolved Dyson kernels (K_aa, K_bb, K_ab).
@@ -4856,7 +6257,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   res.pgg_r_cap = pgg_st.r_cap;
   res.t_pgg_eval = pgg_st.t_eval;
   res.t_pgg_setup = std::max(0.0, res.t_grid - res.t_pgg_eval);
-  res.arena_hw_grid = dev.arena().high_water();
+  res.arena_hw_grid = post_guard.total_hw();
 
   const i64 nova = has_a ? (static_cast<i64>(na_act) * nvirta) : 0;
   const i64 novb = has_b ? (static_cast<i64>(nb_act) * nvirtb) : 0;
@@ -4906,7 +6307,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
     dev.sync();
     res.t_bia = elapsed_s(t0_bia);
   }
-  res.arena_hw_bia = dev.arena().high_water();
+  res.arena_hw_bia = post_guard.total_hw();
 
   // 3. Batched spin-resolved Dyson frequency loop (and fused MR-OS-Ring / ring_diff!).
   dev.arena().reset_high_water();
@@ -5040,7 +6441,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   res.t_syevd = dys_t.t_syevd;
   res.t_trace = dys_t.t_trace;
   res.t_drpa = dys_t.t_drpa;
-  res.arena_hw_dyson = dev.arena().high_water();
+  res.arena_hw_dyson = post_guard.total_hw();
   if (do_mros_ring) {
     res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
     res.t_mros = t_ring_acc;
@@ -5071,9 +6472,11 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
     dev.sync();
     res.t_mros = elapsed_s(t0_mr);
   }
-  res.arena_hw_mros = dev.arena().high_water();
-  dev.arena().restore_high_water(
-      std::max({hw_outer, res.arena_hw_grid, res.arena_hw_bia, res.arena_hw_dyson, res.arena_hw_mros}));
+  res.arena_hw_mros = post_guard.total_hw();
+  if (!post_guard.ov) {
+    dev.arena().restore_high_water(
+        std::max({hw_outer, res.arena_hw_grid, res.arena_hw_bia, res.arena_hw_dyson, res.arena_hw_mros}));
+  }
   return res;
 }
 

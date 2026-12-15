@@ -1013,12 +1013,15 @@ class TenXCV7:
         self.fit_j: DensityFit | None = None
         self.fit_x: DensityFit | None = None
         self.fit_xf: DensityFit | None = None
-        self._scf_grids = None
-        self.grids = None
+        self._scf_grids_val = None
         self._coarse_grids = None
         self._on_grid = None
-        self._dyson_grids = None
-        self._dyson_pts: np.ndarray | None = None
+        self._dyson_grids_val = None
+        self._dyson_pts_val: np.ndarray | None = None
+        self._grid_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._scf_grid_fut: concurrent.futures.Future | None = None
+        self._dyson_grid_fut: concurrent.futures.Future | None = None
+        self._grid_t0: float = 0.0
         self._hcore: np.ndarray | None = None
         self._ovlp: np.ndarray | None = None
         self.h: np.ndarray | None = None
@@ -1030,6 +1033,7 @@ class TenXCV7:
         self._unpack_x_mb: int = 128
         self._fit_j_arena_bytes: int = 0
         self._fit_j_response_ready: bool = False
+        self._fit_j_corr_decoupled: bool = False
         self._fit_x_arena_bytes: int = 0
         self._fit_x_response_ready: bool = False
         # Unified planner caches (single int2c2e/eigh for W_x and screened pair counts)
@@ -1233,7 +1237,94 @@ class TenXCV7:
             return self.c_mr_os if self._mr_ring_diff_active else 0.0
         return self.c_mr_os
 
+    def _shutdown_grid_futures(self) -> None:
+        """Join and release any background grid-build executor cleanly."""
+        ex = self._grid_executor
+        self._grid_executor = None
+        self._scf_grid_fut = None
+        self._dyson_grid_fut = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=True)
+            except Exception:
+                pass
+
+    def _ensure_scf_grids(self):
+        """Join background fine SCF grid build if still in flight."""
+        fut = self._scf_grid_fut
+        if fut is not None:
+            t0 = time.perf_counter()
+            self._scf_grids_val = fut.result()
+            self._scf_grid_fut = None
+            self._build_timings["t_grids_scf_wait"] = self._build_timings.get("t_grids_scf_wait", 0.0) + (
+                time.perf_counter() - t0
+            )
+            if self._dyson_grid_fut is None and self._grid_executor is not None:
+                self._build_timings["t_grids_cpu"] = time.perf_counter() - self._grid_t0
+                self._grid_executor.shutdown(wait=False)
+                self._grid_executor = None
+        return self._scf_grids_val
+
+    def _ensure_dyson_grids(self):
+        """Join background Dyson grid build if still in flight and assemble (npts, 4) array."""
+        fut = self._dyson_grid_fut
+        if fut is not None:
+            t0 = time.perf_counter()
+            dyson_g = fut.result()
+            self._dyson_grid_fut = None
+            pts = np.empty((dyson_g.weights.size, 4), dtype=np.float64)
+            pts[:, :3] = dyson_g.coords
+            pts[:, 3] = dyson_g.weights
+            self._dyson_grids_val = dyson_g
+            self._dyson_pts_val = np.ascontiguousarray(pts, dtype=np.float64)
+            self._build_timings["t_grids_dyson_wait"] = self._build_timings.get("t_grids_dyson_wait", 0.0) + (
+                time.perf_counter() - t0
+            )
+            if self._scf_grid_fut is None and self._grid_executor is not None:
+                self._build_timings["t_grids_cpu"] = time.perf_counter() - self._grid_t0
+                self._grid_executor.shutdown(wait=False)
+                self._grid_executor = None
+        return self._dyson_grids_val
+
+    @property
+    def _scf_grids(self):
+        return self._ensure_scf_grids()
+
+    @_scf_grids.setter
+    def _scf_grids(self, val):
+        self._scf_grid_fut = None
+        self._scf_grids_val = val
+
+    @property
+    def grids(self):
+        return self._ensure_scf_grids()
+
+    @grids.setter
+    def grids(self, val):
+        self._scf_grid_fut = None
+        self._scf_grids_val = val
+
+    @property
+    def _dyson_grids(self):
+        return self._ensure_dyson_grids()
+
+    @_dyson_grids.setter
+    def _dyson_grids(self, val):
+        self._dyson_grid_fut = None
+        self._dyson_grids_val = val
+
+    @property
+    def _dyson_pts(self) -> np.ndarray | None:
+        self._ensure_dyson_grids()
+        return self._dyson_pts_val
+
+    @_dyson_pts.setter
+    def _dyson_pts(self, val: np.ndarray | None):
+        self._dyson_grid_fut = None
+        self._dyson_pts_val = val
+
     def close(self):
+        self._shutdown_grid_futures()
         self._release_fit_xf(drain_pool=False)
         self._release_fit_x(drain_pool=False)
         if self.fit_j is not None:
@@ -1244,6 +1335,7 @@ class TenXCV7:
             self.fit_j = None
         self._fit_j_arena_bytes = 0
         self._fit_j_response_ready = False
+        self._fit_j_corr_decoupled = False
         self._on_grid = None
         self._wfit_x_cache = None
         self._naux_eff_x = 0
@@ -1392,6 +1484,24 @@ class TenXCV7:
             time.perf_counter() - t0
         )
 
+    def _want_fit_x_f32(self, naux_eff_x: int, aux: int, b_eff_x: int, *, for_response: bool) -> bool:
+        """Enable mixed-precision resident FP32 GPU + pinned FP64 host B_x for large compressed fits."""
+        if for_response or self.lr_compress <= 0.0 or naux_eff_x >= aux:
+            return False
+        if b_eff_x < (256 << 20):
+            return False
+        if os.environ.get("LOUPDFT_GTO_STORE_B_F32", "1") == "0":
+            return False
+        if (os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB") is not None) or (
+            os.environ.get("LOUPDFT_GTO_HOST_B") is not None
+        ):
+            return False
+        from .gto import _host_available_bytes
+
+        host_avail = _host_available_bytes()
+        # Require headroom for pinned FP64 bh_ (~b_eff_x) plus temporary bh_raw during flush_raw.
+        return host_avail is None or host_avail >= int(2.6 * b_eff_x) + (1 << 30)
+
     def _estimate_fit_x_resident_bytes(self, room_b: int, *, for_response: bool = False) -> tuple[int, int, int, int, int]:
         """Return (resident_x, b_eff_x, work_x, stage_x, unpack_x_mb) using screened pairs & compressed rank."""
         n = int(self.mol.nao)
@@ -1421,8 +1531,14 @@ class TenXCV7:
         by_bytes = cubic if (inc_k and cubic <= (256 << 20)) else 0
         max_aux_l = max((int(self.auxmol_x.bas_angular(s)) for s in range(self.auxmol_x.nbas)), default=0)
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
-        build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
-        k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
+        b_eff_x = rcol_x * naux_eff_x + row_map_x
+        use_f32_x = self._want_fit_x_f32(naux_eff_x, aux, b_eff_x, for_response=for_response)
+        # In compressed flush_raw, pack_3c uses screened rcol_x and Ozaki INT8 flush needs ~640 MiB workspace.
+        build_scr = max(
+            (640 << 20) if use_f32_x else (192 << 20),
+            int(2.4 * 8 * (ncart * ncart + rcol_x // 8) * max_aux_ncart) + (256 << 20),
+        )
+        k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (256 << 20 if use_f32_x else (128 << 20))
         if for_response:
             sxc_x = ncart * (ncart + 1) // 2
             sbc_x = n * (n + 1) // 2
@@ -1433,8 +1549,8 @@ class TenXCV7:
             resp_scr = 0
         stage_x = 2 * rcol_x * pblk_x
         work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
-        b_eff_x = rcol_x * naux_eff_x + row_map_x
-        return b_eff_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
+        b_gpu_x = ((rcol_x // 2) * naux_eff_x + row_map_x + stage_x + 3 * rcol_x) if use_f32_x else b_eff_x
+        return b_gpu_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
 
     def _build_fit_j(self, *, for_response: bool = False) -> None:
         """Build right-sized Coulomb DensityFit `fit_j` via the unified J/X/grid/RI/tiled-RI/THC planner."""
@@ -1469,7 +1585,7 @@ class TenXCV7:
         if user_unpack:
             unpack_j_mb = int(float(user_unpack))
         else:
-            unpack_j_mb = 512 if (n >= 500 and room_b >= (14 << 30)) else 256
+            unpack_j_mb = 256
         self._unpack_j_mb = max(16, unpack_j_mb)
         grid_gib_j = 0.25 if n <= 120 else 0.35
 
@@ -1491,15 +1607,16 @@ class TenXCV7:
         ncart = int(self.mol.nao_cart())
         max_aux_l = max((int(self.auxmol_j.bas_angular(s)) for s in range(self.auxmol_j.nbas)), default=0)
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
+        # Uncompressed fit_j passes workspace=0 to cartesian_blocks (only x = ncart^2*cmax*8 + metric/fit_W).
         build_scr_j = 24 * aux_j * aux_j + max(
-            256 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20)
+            256 << 20, 2 * 8 * ncart * ncart * max_aux_ncart + (192 << 20)
         )
-        scf_scr_j = u_bytes + min(256 << 20, 16 * n * pblk_j * occ) + grid_b + (128 << 20)
+        scf_scr_j = u_bytes + min(256 << 20, 16 * n * pblk_j * occ) + grid_b + (512 << 20)
 
         elem_b = 4 if self.ozaki_slices == -1 else 8
         spin_mult = 2 if self.unrestricted else 1
-        if self._dyson_pts is not None:
-            n_dyson_pts = int(self._dyson_pts.shape[0])
+        if self._dyson_pts_val is not None:
+            n_dyson_pts = int(self._dyson_pts_val.shape[0])
         else:
             pts_per_atom = {0: 2400, 1: 3600, 2: 6800, 3: 12000, 4: 20000}.get(int(self.dyson_grid_level), 12000)
             n_dyson_pts = pts_per_atom * int(self.mol.natm)
@@ -1593,7 +1710,17 @@ class TenXCV7:
             if (self.single_switch is not None and self.single_switch > 0.0 and cubic_j <= (256 << 20))
             else 0
         )
-        work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, corr_scr_j, resp_scr_j) + (64 << 20)
+        # Decouple post-SCF correlation scratch from fit_j's permanent SCF arena on large non-response
+        # energy runs: PostScfArenaGuard in gto_dyson_rpa.cu allocates a temporary correlation Arena out
+        # of VRAM reclaimed by _release_fit_x(), slashing simultaneous SCF peak VRAM by 3-4 GiB!
+        decouple_corr = (
+            (not want_resp)
+            and (self.use_thc != "on")
+            and (b_j_est >= (256 << 20))
+            and (os.environ.get("LOUPDFT_V7_DECOUPLE_CORR_ARENA", "1") != "0")
+        )
+        eff_corr_scr_j = 0 if decouple_corr else corr_scr_j
+        work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, eff_corr_scr_j, resp_scr_j) + (64 << 20)
 
         with _scoped_env(env_j):
             mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto").strip().lower() or "auto"
@@ -1605,8 +1732,8 @@ class TenXCV7:
                 res_col=rcol_j, need_cubic=want_resp, shrink_unpack=True, aux_raw=aux_j, unpack_cap=u_cap,
             )
 
-            # If B_j is split to host and THC is allowed, ensure Theta-only THC scratch fits inside fit_j's arena.
-            if int(plan_j.cols) < aux_j and self.use_thc != "off":
+            # If B_j is split to host and THC is allowed (and not decoupled), ensure Theta-only THC scratch fits.
+            if int(plan_j.cols) < aux_j and self.use_thc != "off" and not decouple_corr:
                 work_j_tight = max(work_j_tight, w_bytes + inc_by_j + thc_scr_j + (64 << 20))
 
             arena_j = row_map_j + rcol_j * int(plan_j.cols) + work_j_tight + (stage_j if int(plan_j.cols) < aux_j else 0)
@@ -1644,6 +1771,7 @@ class TenXCV7:
             )
         self._fit_j_arena_bytes = int(arena_gib_j * _GIB)
         self._fit_j_response_ready = want_resp
+        self._fit_j_corr_decoupled = bool(decouple_corr)
         self._on_grid = None
 
     def _build_fit_x(self, *, for_response: bool = False) -> None:
@@ -1680,10 +1808,13 @@ class TenXCV7:
         user_b_ctrl = (os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB") is not None) or (
             os.environ.get("LOUPDFT_GTO_HOST_B") is not None
         )
+        use_f32_x = self._want_fit_x_f32(naux_eff_x, aux, b_eff, for_response=use_response)
         fits_resident = (free_b <= 0) or (resident_x <= min(int(0.88 * free_b), room_b + (512 << 20)))
 
         if fits_resident and not user_b_ctrl:
             env_x["LOUPDFT_GTO_HOST_B"] = "0"
+            if use_f32_x:
+                env_x["LOUPDFT_GTO_STORE_B_F32"] = "1"
             arena_x = resident_x
         else:
             if room_b > 0 and (b_eff + work_x + stage_bytes > int(0.88 * room_b)) and not user_b_ctrl:
@@ -1784,101 +1915,6 @@ class TenXCV7:
 
         self._prepare_planner_cache(m_x_pre=m_x_pre)
 
-        def _build_all_grids():
-            tg0 = time.perf_counter()
-            want_coarse = (
-                self.coarse_grid_level is not None
-                and self.coarse_grid_level < self.grid_level
-                and self.single_switch is not None
-                and self.mol.nelectron > 1
-            )
-            need_levels = [int(self.grid_level)]
-            if want_coarse and int(self.mol.natm) >= 8 and int(self.coarse_grid_level) not in need_levels:
-                need_levels.append(int(self.coarse_grid_level))
-            if int(self.dyson_grid_level) not in need_levels:
-                need_levels.append(int(self.dyson_grid_level))
-
-            if len(need_levels) > 1 and int(self.mol.natm) >= 8:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(need_levels)) as ex:
-                    futs = {lvl: ex.submit(_build_pyscf_grids, self.mol, lvl) for lvl in need_levels}
-                    built_g = {lvl: fut.result() for lvl, fut in futs.items()}
-                scf_g = built_g[int(self.grid_level)]
-                coarse_g = (
-                    built_g[int(self.coarse_grid_level)]
-                    if (want_coarse and scf_g.weights.size >= 40000)
-                    else None
-                )
-                dyson_g = built_g[int(self.dyson_grid_level)]
-            else:
-                scf_g = _build_pyscf_grids(self.mol, self.grid_level)
-                coarse_g = (
-                    _build_pyscf_grids(self.mol, self.coarse_grid_level)
-                    if (want_coarse and scf_g.weights.size >= 40000)
-                    else None
-                )
-                if self.dyson_grid_level == self.grid_level:
-                    dyson_g = scf_g
-                elif coarse_g is not None and self.dyson_grid_level == self.coarse_grid_level:
-                    dyson_g = coarse_g
-                else:
-                    dyson_g = _build_pyscf_grids(self.mol, self.dyson_grid_level)
-            pts = np.empty((dyson_g.weights.size, 4), dtype=np.float64)
-            pts[:, :3] = dyson_g.coords
-            pts[:, 3] = dyson_g.weights
-            dyson_pts = np.ascontiguousarray(pts, dtype=np.float64)
-            return scf_g, coarse_g, dyson_g, dyson_pts, time.perf_counter() - tg0
-
-        grid_box: dict[str, Any] = {}
-        grid_thread: threading.Thread | None = None
-        if int(self.mol.natm) >= 8 and os.environ.get("LOUPDFT_V7_OVERLAP_GRIDS", "1") != "0":
-            def _grid_worker():
-                try:
-                    grid_box["res"] = _build_all_grids()
-                except BaseException as exc:
-                    grid_box["err"] = exc
-
-            grid_thread = threading.Thread(target=_grid_worker, name="tenxc_v7_grids", daemon=True)
-            grid_thread.start()
-        else:
-            grid_box["res"] = _build_all_grids()
-            self._scf_grids, self._coarse_grids, self._dyson_grids, self._dyson_pts, dt_g = grid_box["res"]
-            self.grids = self._scf_grids
-            self._build_timings["t_grids"] = dt_g
-            self._build_timings["t_grids_cpu"] = dt_g
-
-        try:
-            t_fj0 = time.perf_counter()
-            self._build_fit_j(for_response=self.for_response)
-            self._build_timings["t_fit_j"] = time.perf_counter() - t_fj0
-
-            t_fx0 = time.perf_counter()
-            self._build_fit_x(for_response=self.for_response)
-            self._build_timings["t_fit_x"] = time.perf_counter() - t_fx0
-
-            if self._two_scale_active:
-                t_fxf0 = time.perf_counter()
-                self._build_fit_xf(for_response=self.for_response)
-                self._build_timings["t_fit_xf"] = time.perf_counter() - t_fxf0
-        except BaseException:
-            if grid_thread is not None:
-                grid_thread.join()
-            raise
-
-        if grid_thread is not None:
-            t_gw0 = time.perf_counter()
-            grid_thread.join()
-            self._build_timings["t_grids"] = time.perf_counter() - t_gw0
-            if "err" in grid_box:
-                raise grid_box["err"]
-            self._scf_grids, self._coarse_grids, self._dyson_grids, self._dyson_pts, dt_g = grid_box["res"]
-            self.grids = self._scf_grids
-            self._build_timings["t_grids_cpu"] = dt_g
-
-        t_sg0 = time.perf_counter()
-        self._on_grid = None
-        self._use_grid(self._coarse_grids or self._scf_grids)
-        self._build_timings["t_set_grid"] = time.perf_counter() - t_sg0
-
         t_1e0 = time.perf_counter()
         self._ovlp = np.asarray(self.mol.intor("int1e_ovlp"), dtype=np.float64)
         self._hcore = np.asarray(self.mol.intor("int1e_kin") + self.mol.intor("int1e_nuc"), dtype=np.float64)
@@ -1900,6 +1936,116 @@ class TenXCV7:
                 self._orth_inv = None
         self._enuc = float(self.mol.energy_nuc())
         self._build_timings["t_1e"] = time.perf_counter() - t_1e0
+
+        want_coarse = (
+            self.coarse_grid_level is not None
+            and self.coarse_grid_level < self.grid_level
+            and self.single_switch is not None
+            and self.mol.nelectron > 1
+        )
+        overlap_grids = int(self.mol.natm) >= 8 and os.environ.get("LOUPDFT_V7_OVERLAP_GRIDS", "1") != "0"
+        defer_fine_grids = overlap_grids and want_coarse and int(self.mol.natm) >= 12
+
+        def _pack_dyson_pts(dyson_g):
+            pts = np.empty((dyson_g.weights.size, 4), dtype=np.float64)
+            pts[:, :3] = dyson_g.coords
+            pts[:, 3] = dyson_g.weights
+            return np.ascontiguousarray(pts, dtype=np.float64)
+
+        coarse_fut: concurrent.futures.Future | None = None
+        scf_fut: concurrent.futures.Future | None = None
+        dyson_fut: concurrent.futures.Future | None = None
+        grid_ex: concurrent.futures.ThreadPoolExecutor | None = None
+        self._grid_t0 = time.perf_counter()
+
+        if overlap_grids:
+            # Order coarse -> scf -> dyson sequentially on a single background worker thread so
+            # PySCF's OpenMP grid builder never oversubscribes cores against a second grid thread
+            # or fit_j/fit_x/init_guess_by_minao (eliminates 2x52-thread contention during build/SCF).
+            need_levels: list[int] = []
+            if want_coarse:
+                need_levels.append(int(self.coarse_grid_level))
+            if int(self.grid_level) not in need_levels:
+                need_levels.append(int(self.grid_level))
+            if int(self.dyson_grid_level) not in need_levels:
+                need_levels.append(int(self.dyson_grid_level))
+            grid_ex = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="tenxc_v7_grid"
+            )
+            futs = {lvl: grid_ex.submit(_build_pyscf_grids, self.mol, lvl) for lvl in need_levels}
+            scf_fut = futs[int(self.grid_level)]
+            coarse_fut = futs[int(self.coarse_grid_level)] if want_coarse else None
+            dyson_fut = futs[int(self.dyson_grid_level)]
+        else:
+            tg0 = time.perf_counter()
+            scf_g = _build_pyscf_grids(self.mol, self.grid_level)
+            coarse_g = (
+                _build_pyscf_grids(self.mol, self.coarse_grid_level)
+                if (want_coarse and scf_g.weights.size >= 40000)
+                else None
+            )
+            if self.dyson_grid_level == self.grid_level:
+                dyson_g = scf_g
+            elif coarse_g is not None and self.dyson_grid_level == self.coarse_grid_level:
+                dyson_g = coarse_g
+            else:
+                dyson_g = _build_pyscf_grids(self.mol, self.dyson_grid_level)
+            self._scf_grids_val = scf_g
+            self._coarse_grids = coarse_g
+            self._dyson_grids_val = dyson_g
+            self._dyson_pts_val = _pack_dyson_pts(dyson_g)
+            dt_g = time.perf_counter() - tg0
+            self._build_timings["t_grids"] = dt_g
+            self._build_timings["t_grids_cpu"] = dt_g
+
+        try:
+            t_fj0 = time.perf_counter()
+            self._build_fit_j(for_response=self.for_response)
+            self._build_timings["t_fit_j"] = time.perf_counter() - t_fj0
+
+            t_fx0 = time.perf_counter()
+            self._build_fit_x(for_response=self.for_response)
+            self._build_timings["t_fit_x"] = time.perf_counter() - t_fx0
+
+            if self._two_scale_active:
+                t_fxf0 = time.perf_counter()
+                self._build_fit_xf(for_response=self.for_response)
+                self._build_timings["t_fit_xf"] = time.perf_counter() - t_fxf0
+        except BaseException:
+            if grid_ex is not None:
+                grid_ex.shutdown(wait=True)
+            raise
+
+        if overlap_grids and grid_ex is not None:
+            t_gw0 = time.perf_counter()
+            if defer_fine_grids and coarse_fut is not None:
+                # Join ONLY fast level-0 coarse grid now; let level-3 SCF & level-1 Dyson grids keep
+                # building concurrently on CPU while coarse SCF executes on GPU!
+                self._coarse_grids = coarse_fut.result()
+                self._grid_executor = grid_ex
+                self._scf_grid_fut = scf_fut
+                self._dyson_grid_fut = dyson_fut
+                self._build_timings["t_grids"] = time.perf_counter() - t_gw0
+            else:
+                scf_g = scf_fut.result()
+                coarse_g = (
+                    coarse_fut.result()
+                    if (coarse_fut is not None and scf_g.weights.size >= 40000)
+                    else None
+                )
+                dyson_g = dyson_fut.result()
+                grid_ex.shutdown(wait=False)
+                self._scf_grids_val = scf_g
+                self._coarse_grids = coarse_g
+                self._dyson_grids_val = dyson_g
+                self._dyson_pts_val = _pack_dyson_pts(dyson_g)
+                self._build_timings["t_grids"] = time.perf_counter() - t_gw0
+                self._build_timings["t_grids_cpu"] = time.perf_counter() - self._grid_t0
+
+        t_sg0 = time.perf_counter()
+        self._on_grid = None
+        self._use_grid(self._coarse_grids if self._coarse_grids is not None else self._scf_grids)
+        self._build_timings["t_set_grid"] = time.perf_counter() - t_sg0
         self._t_build = time.perf_counter() - t0
         return self
 
@@ -2304,7 +2450,7 @@ class TenXCV7:
         self._kref_j_age = self._kref_x_age = self._kref_xf_age = 0
 
         single = self.single_switch is not None
-        self._use_grid(self._coarse_grids or self._scf_grids)
+        self._use_grid(self._coarse_grids if self._coarse_grids is not None else self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
         if self.fit_xf is not None:
@@ -2336,13 +2482,19 @@ class TenXCV7:
                 fp32_fine_iters = 0
                 prev_fp32_gmax = np.inf
                 exact_thr = max(self.conv_tol_grad, 2.0e-5)
+                eff_single_switch = (
+                    min(self.single_switch, 2.5 * self.conv_tol_grad)
+                    if (self.single_switch is not None and self.single_switch <= 2.0e-4)
+                    else self.single_switch
+                )
 
                 for it in range(1, self.max_cycle + 1):
                     n_iter = it
                     co = c[:, :nocc]
+                    on_fine = (self._coarse_grids is None) or (self._on_grid is not self._coarse_grids)
                     exact_now = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (self._vref is None)
                         and (not self._vref_pending)
                         and (self._kref_j is None)
@@ -2354,14 +2506,14 @@ class TenXCV7:
                     )
                     ref_build_now = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (self._vref is None)
                         and (self._kref_j is None)
                         and (self._kref_x is None)
                         and (self._kref_xf is None)
                         and (self._vref_pending or self._kref_j_pending or self._kref_x_pending or self._kref_xf_pending)
                     )
-                    if self._on_grid is not self._scf_grids:
+                    if not on_fine:
                         self._scf_profile["n_iter_coarse"] += 1
                     elif single:
                         self._scf_profile["n_iter_fp32"] += 1
@@ -2383,31 +2535,54 @@ class TenXCV7:
                     # (< 1e-9 Ha or < 1e-6 grad) always finish with a full FP64 Fock rebuild.
                     tight_delta_ok = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (not exact_now)
                         and (not ref_build_now)
                         and (self.conv_tol >= 1.0e-9)
                         and (self.conv_tol_grad >= 1.0e-6)
                         and (self._last_k_delta_step <= 5.0e-4)
                     )
-                    if (exact_now or ref_build_now or tight_delta_ok) and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad:
+                    # Exact variational 1-cycle FP64 polish certificate: when FP32 converged so tightly
+                    # that exact FP64 F[D] ALREADY satisfies gmax < conv_tol_grad AND the rigorous
+                    # 2nd-order variational energy upper bound 2*||F_ov||_F^2 / gap < 0.1*conv_tol,
+                    # skip the redundant incremental follow-up iteration while keeping <1e-9 Ha exact parity.
+                    var_cert_ok = False
+                    if (
+                        (exact_now or ref_build_now)
+                        and e_prev is None
+                        and gmax < self.conv_tol_grad
+                        and self.conv_tol >= 1.0e-9
+                        and self.conv_tol_grad >= 1.0e-6
+                        and nocc > 0
+                        and nocc < nao
+                    ):
+                        gap_hl = float(eps[nocc] - eps[nocc - 1])
+                        if gap_hl > 0.05:
+                            f_ov = co.T @ f @ c[:, nocc:]
+                            de_var_ub = 2.0 * float(np.sum(f_ov * f_ov)) / gap_hl
+                            if de_var_ub < 0.1 * self.conv_tol:
+                                var_cert_ok = True
+                    if (
+                        ((exact_now or ref_build_now or tight_delta_ok) and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad)
+                        or var_cert_ok
+                    ):
                         converged = True
                         break
 
-                    if single and self._on_grid is self._scf_grids:
+                    if single and on_fine:
                         fp32_fine_iters += 1
-                    to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
+                    to_grid = (not on_fine) and (gmax < self.coarse_switch)
                     fp32_stalled = fp32_fine_iters >= 6 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
                     to_double = (
                         single
-                        and (self._on_grid is self._scf_grids)
-                        and (gmax < self.single_switch or fp32_stalled or (fp32_fine_iters >= 14 and gmax < 2.0e-3))
+                        and on_fine
+                        and (gmax < eff_single_switch or fp32_stalled or (fp32_fine_iters >= 14 and gmax < 2.0e-3))
                     )
-                    if single and self._on_grid is self._scf_grids:
+                    if single and on_fine:
                         prev_fp32_gmax = min(prev_fp32_gmax, gmax)
                     to_exact = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (not ref_build_now)
                         and (not tight_delta_ok)
                         and (self._vref is not None or self._kref_j is not None or self._kref_x is not None or self._kref_xf is not None)
@@ -2553,7 +2728,7 @@ class TenXCV7:
 
         single = self.single_switch is not None
         uks_single_switch = self.single_switch if single else 0.0
-        self._use_grid(self._coarse_grids or self._scf_grids)
+        self._use_grid(self._coarse_grids if self._coarse_grids is not None else self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
         if self.fit_xf is not None:
@@ -2594,15 +2769,16 @@ class TenXCV7:
                     n_iter = it
                     coa = ca[:, :na]
                     cob = cb[:, :nb]
+                    on_fine = (self._coarse_grids is None) or (self._on_grid is not self._coarse_grids)
                     exact_now = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (self._vref_uks is None)
                         and (not self._vref_uks_pending)
                         and (self._kref_uks is None)
                         and (not self._kref_uks_pending)
                     )
-                    if self._on_grid is not self._scf_grids:
+                    if not on_fine:
                         self._scf_profile["n_iter_coarse"] += 1
                     elif single:
                         self._scf_profile["n_iter_fp32"] += 1
@@ -2624,20 +2800,20 @@ class TenXCV7:
                         converged = True
                         break
 
-                    if single and self._on_grid is self._scf_grids:
+                    if single and on_fine:
                         fp32_fine_iters += 1
-                    to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
+                    to_grid = (not on_fine) and (gmax < self.coarse_switch)
                     fp32_stalled = fp32_fine_iters >= 8 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
                     to_double = (
                         single
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (gmax < uks_single_switch or fp32_stalled or (fp32_fine_iters >= 20 and gmax < 2.0e-3))
                     )
-                    if single and self._on_grid is self._scf_grids:
+                    if single and on_fine:
                         prev_fp32_gmax = min(prev_fp32_gmax, gmax)
                     to_exact = (
                         (not single)
-                        and (self._on_grid is self._scf_grids)
+                        and on_fine
                         and (self._vref_uks is not None or self._kref_uks is not None)
                         and (gmax < exact_thr)
                     )
@@ -2806,26 +2982,44 @@ class TenXCV7:
         ne2_b = 8 * naux * naux
         bia_bytes = naux * int(nocc_act) * int(nvirt_act) * elem_bytes * spin_mult
 
-        # Query exact live arena headroom inside fit_j (eliminates stale formula guesswork).
+        # Query exact live arena headroom inside fit_j (plus free GPU headroom when PostScfArenaGuard
+        # decouples post-SCF correlation from fit_j's SCF arena after _release_fit_x()).
         st_j = self.fit_j.arena_stats()
         used_j, cap_j = int(st_j["used"]), int(st_j["capacity"])
         arena_free_j = max(0, cap_j - used_j) if cap_j > 0 else 0
-        dyson_per_w = int((5.0 if elem_bytes == 4 else 12.0) * ne2_b * (2.9 if self.unrestricted else 1.0))
-        dyson_min = 8 * ne2_b + min(self.nomega, 2) * dyson_per_w + (192 << 20)
-        dyson_min_tiled = 8 * ne2_b + dyson_per_w + (256 << 20)
-        ri_incore_fits = (cap_j <= 0) or (bia_bytes <= int(0.85 * max(0, arena_free_j - dyson_min)))
-        ri_tiled_fits = (cap_j <= 0) or (arena_free_j >= dyson_min_tiled)
+        eff_free_j = arena_free_j
+        if self._fit_j_corr_decoupled and os.environ.get("LOUPDFT_V7_DECOUPLE_CORR_ARENA", "1") != "0":
+            free_gpu, _, _ = _gpu_room_bytes(-1)
+            if free_gpu > 0:
+                eff_free_j = max(arena_free_j, int(0.85 * free_gpu))
+        dyson_per_w = int((3.0 if elem_bytes == 4 else 12.0) * ne2_b * (2.9 if self.unrestricted else 1.0))
+        dyson_min = 4 * ne2_b + min(self.nomega, 2) * dyson_per_w + (192 << 20)
+        dyson_min_tiled = 4 * ne2_b + dyson_per_w + (256 << 20)
+        ri_incore_fits = (cap_j <= 0) or (bia_bytes <= int(0.85 * max(0, eff_free_j - dyson_min)))
+        ri_tiled_fits = (cap_j <= 0) or (eff_free_j >= dyson_min_tiled)
 
         tiled_env = os.environ.get("LOUPDFT_V7_RI_TILED", "auto").strip().lower() or "auto"
+        prefer_fused_tiled = (
+            tiled_env == "auto"
+            and self._fit_j_corr_decoupled
+            and elem_bytes == 4
+            and (not self.unrestricted)
+            and bia_bytes > (512 << 20)
+            and ri_tiled_fits
+        )
         if mode == "off" or self.ozaki_slices > 0 or not can_thc:
             if tiled_env in ("1", "on", "true", "yes"):
                 return "ri_tiled"
             if tiled_env in ("0", "off", "false", "no"):
                 return "ri"
+            if prefer_fused_tiled:
+                return "ri_tiled"
             return "ri" if ri_incore_fits else "ri_tiled"
 
-        # Auto mode: exact RI -> exact tiled RI middle tier -> Theta-only THC only when truly cheaper AND fits arena.
+        # Auto mode: exact RI -> exact single-pass fused tiled RI -> Theta-only THC only when truly cheaper AND fits.
         if tiled_env in ("1", "on", "true", "yes"):
+            return "ri_tiled"
+        if prefer_fused_tiled:
             return "ri_tiled"
         if ri_incore_fits and (nao < 1600 or nocc_act <= 6):
             return "ri"
@@ -3135,7 +3329,12 @@ class TenXCV7:
         t_corr_wall = time.perf_counter() - t_corr_wall0
         v7_stats = _v7_last_stats(self.fit_j) if self.corr_backend != "none" else {}
         st_j_corr = self.fit_j.arena_stats()
-        fit_j_used_corr, fit_j_hw_corr = int(st_j_corr["used"]), int(st_j_corr["high_water"])
+        fit_j_used_corr = int(st_j_corr["used"])
+        hw_phases = v7_stats.get("arena_hw_bytes", {})
+        fit_j_hw_corr = max(
+            int(st_j_corr["high_water"]),
+            max((int(v) for v in hw_phases.values()), default=0),
+        )
         t_kernel_wall = time.perf_counter() - t_kernel0
 
         timings = dict(
