@@ -1,6 +1,6 @@
 # Performance Benchmarks
 
-Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (through **`TenXC v7.1`** `380717b` and `TenXC v6` Wave-2 `2197f42`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
+Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (through **`TenXC v7.2`**, `TenXC v7.1` `380717b`, and `TenXC v6` Wave-2 `2197f42`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
 
 ---
 
@@ -279,6 +279,25 @@ Alanine (`def2-TZVP` / `def2-universal-jkfit`, 228 AOs, Murphy RTX 4000 Ada, 4 C
 | Caffeine (`pcSseg-2`) | 24 / 644 / 1,242 | **Ozaki INT8→FP64** / Native FP64 | 8.14 / 11.66 | **2.02** / 6.72 | **14.58** / 24.43 | 15,997 |
 | Ala₄ (`def2-TZVP`) | 43 / 783 / 1,989 | **Ozaki INT8→FP64** / Native FP64 | 20.53 / 34.09 | **5.82** / 31.30 | **37.68** / 78.04 | 19,567 |
 | Ala₈ (`def2-TZVP`, host-$B$ stream) | 83 / 1,523 / 3,865 | **Ozaki INT8→FP64** | 137.69 | 133.26 | **365.53** | 15,673 |
+
+---
+
+## TenXC v7.2 Speed & VRAM Improvements (Molecular + Periodic)
+
+Mirrored `ABBA`/`ABBABAAB` benchmarks against `3cde4a7` (`TenXC v7.1`) with zero functional-parameter change on flagship `v7_1`/`v7_2` (exact RI / tiled RI, $\Theta$-only THC, 1-direction magnetic NMR streaming, periodic frequency tiling `16 → 4`, and Sylvester determinant-lemma G-space reduction):
+
+| Workload | GPU | `v7.1` (`3cde4a7`) | `v7.2` Measured | Speedup / VRAM Delta | Parity |
+| --- | --- | ---: | ---: | ---: | --- |
+| `C36H74 / def2-SVP` (`auto`) | RTX 4000 Ada (`sm_89`, 20 GiB) | `40.32 s` / `17.58 GiB` | **`29.52 s` / `10.36 GiB`** (`leeloo`: `28.84 s`) | **`1.37×`** / **`-7.22 GiB`** | `0.11 µHa` (exact RI) |
+| `C48H98 / def2-SVP` (`auto`) | RTX 4000 Ada (`sm_89`, 20 GiB) | `166.97 s` / `19.46 GiB` (RSS `38.2 GiB`) | **`77.08 s` / `13.27 GiB`** (`leeloo`: `73.91 s`, RSS `1.92 GiB`) | **`2.17×–2.32×`** / **`-6.19 GiB`** | `0.01 µHa` (exact RI) |
+| `C48H98 / def2-SVP` (`auto`) | RTX A4000 (`sm_86`, **16 GiB**) | host spill / THC | **`13.26 GiB`** (resident exact RI) | Fits cleanly on 16 GiB | Exact RI |
+| `C52H106` & `C60H122 / SVP` | RTX 4000 Ada (`sm_89`, 20 GiB) | **OOM** | **`96.38 s / 15.59 GiB`** (`ri`), **`175.41 s / 17.16 GiB`** (`ri_tiled`) | OOM → resident exact RI | Exact RI / tiled RI |
+| `Caffeine / pcSseg-1` NMR (`ralda_mode=0`) | RTX A4000 (`sm_86`, 16 GiB) | `439.97 s` / `13.10 GiB` | **`199.95 s` / `9.84 GiB`** (`sm_89`: **`154.43 s`**) | **`2.20×`** / **`-3.26 GiB`** | `5.12e-5 ppm` |
+| `Benzene / pcSseg-2` NMR (`ralda_mode=0`) | RTX A4000 (`sm_86`, 16 GiB) | `133.07 s` | **`54.75 s` / `5.43 GiB`** | **`2.43×`** | `3.50e-5 ppm` |
+| Periodic `Si 4×4×4 a25` (postproc) | RTX A4000 (`sm_86`, 16 GiB) | `87.93 s` / `3,859 MiB` NVML | **`18.33 s` / `1,655 MiB`** NVML | **`4.80×`** / **`-57.1%`** NVML (`-60.7%` arena) | `0.027 µHa/at` |
+| Periodic `Ice VIII 2×2×2` (postproc) | RTX A4000 (`sm_86`, 16 GiB) | `33.49 s` / `2,439 MiB` NVML | **`9.97 s` / `1,749 MiB`** NVML | **`3.36×`** / **`-28.3%`** NVML (`-31.0%` arena) | `0.008 µHa/at` |
+| Periodic `LiCoO2 3×3×3 ring` (postproc) | RTX A4000 (`sm_86`, 16 GiB) | `228.80 s` / `5,745 MiB` NVML | **`41.17 s` / `1,857 MiB`** NVML | **`5.56×`** / **`-67.7%`** NVML (`-71.0%` arena) | `0.15 µHa/at` |
+| Periodic `LiMn2O4 2×2×2 none` (postproc) | RTX A4000 (`sm_86`, 16 GiB) | `518.63 s` | **`138.24 s`** | **`3.75×`** | `0.081 µHa/at` |
 
 ---
 

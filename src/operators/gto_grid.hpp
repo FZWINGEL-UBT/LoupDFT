@@ -59,10 +59,10 @@ struct GtoXc {
   double omega_c_lo = 0.0;   // TenXC-v7: LR Dyson cutoff omega_lo (if <= 0, falls back to omega)
   double omega_c_hi = 1.5;   // TenXC-v7: MR OS cutoff omega_hi (bohr^-1)
   double c_mr_os = 0.65;     // TenXC-v7: MR OS-MP2 coupling weight
-  // TenXC-v8 opt-in extensions (default 0 -> identical to v7):
+  // TenXC-v7.2 opt-in extensions (default 0 -> identical to v7):
   // - Two-scale SR exchange (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)):
   //   adds x_sr2_scale * E_x^{SR-ITYH-r2SCAN}(omega_x2) to the semilocal exchange channel.
-  // - mr_mode_xc: 0 = legacy v7 signed omega_c_hi convention; 3 = v8 ring_diff UEG complement.
+  // - mr_mode_xc: 0 = legacy v7 signed omega_c_hi convention; 3 = v7.2 ring_diff UEG complement.
   double x_sr2_scale = 0.0;
   double omega_x2 = 0.0;
   int mr_mode_xc = 0;

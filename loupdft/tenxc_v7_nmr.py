@@ -226,7 +226,7 @@ def _v7_nmr_response_rks(
     return_mk: bool = False,
     mr_mode_int: int = 0,
 ):
-    """Call native GPU ldft_gto_v7_nmr_response(_ex) / ldft_gto_v8_nmr_response on fit_j (single J-metric pass)."""
+    """Call native GPU ldft_gto_v7_nmr_response(_ex) / ldft_gto_v72_nmr_response on fit_j (single J-metric pass)."""
     c_lib = _bind_v7_nmr_api(_raw_lib())
     fn_ex = getattr(c_lib, "ldft_gto_v7_nmr_response_ex", None)
     use_ex = (fn_ex is not None) and (return_mk or ralda_mode == 2)
@@ -262,10 +262,10 @@ def _v7_nmr_response_rks(
     out_e = np.zeros(4, dtype=np.float64)
 
     if int(mr_mode_int) != 0:
-        fn_v8 = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
-        if fn_v8 is None:
-            raise NotImplementedError("ldft_gto_v8_nmr_response is not compiled in this libloupdft.so")
-        rc = fn_v8(
+        fn_v72 = getattr(c_lib, "ldft_gto_v72_nmr_response", None)
+        if fn_v72 is None:
+            raise NotImplementedError("ldft_gto_v72_nmr_response is not compiled in this libloupdft.so")
+        rc = fn_v72(
             fit_j._h,
             _opt_ptr(co_f),
             nocc_full,
@@ -306,7 +306,7 @@ def _v7_nmr_response_rks(
             _opt_ptr(m_k_aux),
             _ptr(out_e),
         )
-        _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
+        _check_v7(rc, c_lib, "ldft_gto_v72_nmr_response")
     else:
         args = [
             fit_j._h,
@@ -748,14 +748,14 @@ def giao_shielding(
         c_mr_os=c_mr_os_xc,
     )
 
-    # Ensure exact FP64 mode and v8 XC extensions on fits before NMR response.
+    # Ensure exact FP64 mode and v7.2 XC extensions on fits before NMR response.
     fit_j.set_k_single(False)
     fit_j.set_xc_mode(0)
     fit_x.set_k_single(False)
     if fit_xf is not None:
         fit_xf.set_k_single(False)
-    if hasattr(tx, "_sync_v8_xc"):
-        tx._sync_v8_xc(fit_j)
+    if hasattr(tx, "_sync_v72_xc"):
+        tx._sync_v72_xc(fit_j)
 
     tol = float(tol)
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-8 else "0") != "0"
@@ -900,7 +900,7 @@ def giao_shielding(
         c_mr_os_resp = float(tx.c_mr_os)
 
     if not (do_dyson or do_mros):
-        fit_j.set_v8_xc(0.0, 0.0, 0)
+        fit_j.set_v72_xc(0.0, 0.0, 0)
         timings["total"] = time.perf_counter() - t_all
         if return_parts:
             z = np.zeros_like(sig_gks)
@@ -1359,7 +1359,7 @@ def giao_shielding(
 
     sig_corr = (dia_corr + para_corr) * ppm
     sig_tot = sig_gks + sig_corr
-    fit_j.set_v8_xc(0.0, 0.0, 0)
+    fit_j.set_v72_xc(0.0, 0.0, 0)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
 

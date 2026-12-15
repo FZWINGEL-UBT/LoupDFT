@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Multi-Seed Open-Shell Spin-State Protocol for TenXC v8.
+"""Deterministic Multi-Seed Open-Shell Spin-State Protocol for TenXC v7.2.
 
 Eliminates initial-guess dependence and SCF local-minimum traps on 3d transition-metal
 spin-state and bond-dissociation benchmarks (PLAN.md §1, §6 Milestone 0 & 3):
@@ -51,8 +51,8 @@ for _p in (str(_REPO_ROOT), str(_TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from v8_audit_manifest import KCAL_PER_HA, MR_REFS, NI_REFS, TM5_REFS  # noqa: E402
-from v8_bench_logger import (  # noqa: E402
+from v72_audit_manifest import KCAL_PER_HA, MR_REFS, NI_REFS, TM5_REFS  # noqa: E402
+from v72_bench_logger import (  # noqa: E402
     append_jsonl_record,
     canonical_geometry_hash,
     collect_environment_metadata,
@@ -723,7 +723,7 @@ def _make_tenxc_v7(
         return TenXCV7.v7_1(mol, **common)
     if preset_name == "v7_1_tm":
         return TenXCV7.v7_1_tm(mol, **common)
-    # Explicit parameterized config (e.g. m8_a25, sc_a42_45, or custom v8 candidate)
+    # Explicit parameterized config (e.g. m8_a25, sc_a42_45, or custom v7.2 candidate)
     kw = dict(common)
     kw.update(cfg)
     return TenXCV7(mol, **kw)
@@ -1160,7 +1160,7 @@ def _preset_specs(names: list[str]) -> list[tuple[str, dict[str, Any]]]:
 def main(argv: list[str] | None = None) -> int:
     from pyscf import gto
 
-    ap = argparse.ArgumentParser(description="TenXC v8 Deterministic Multi-Seed Open-Shell Spin-State Protocol")
+    ap = argparse.ArgumentParser(description="TenXC v7.2 Deterministic Multi-Seed Open-Shell Spin-State Protocol")
     ap.add_argument("--mode", choices=["precompute_seeds", "nigh2_repair", "ni_all7", "tm_suite", "feo_deep", "cu2o2_bs", "all"], required=True)
     ap.add_argument("--presets", default="v7_0,v7_1,v7_1_tm")
     ap.add_argument("--species", default="", help="Optional comma-separated species subset filter")

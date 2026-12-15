@@ -2095,7 +2095,7 @@ struct DysonAuxSolver {
       symmetrize_cm(device, naux, d_wc0);
     }
 
-    // 3b) Fused MR-OS-Ring (do_mr_ring) or v8 Design B ring_diff = c*[R_OS(V_hi) - R_OS(V_lo)] (do_mr_ring_diff).
+    // 3b) Fused MR-OS-Ring (do_mr_ring) or v7.2 Design B ring_diff = c*[R_OS(V_hi) - R_OS(V_lo)] (do_mr_ring_diff).
     auto accum_os_ring_term = [&](const double* d_vh, double alpha_s, double w_ring, double* d_mv_pos, double* d_mv_neg,
                                   double* w_dst1, double* w_dst2, double& e_tot_acc, double& e_ss_acc) {
       v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_pi0, naux, 0.0, d_tmpp, naux, oz);

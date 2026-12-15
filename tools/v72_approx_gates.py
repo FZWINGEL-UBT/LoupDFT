@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Approximation Error Budget & Smoothness Gate Suite for TenXC v8 (PLAN.md §4, §6).
+"""Approximation Error Budget & Smoothness Gate Suite for TenXC v7.2 (PLAN.md §4, §6).
 
 Quantifies approximation errors of TenXC v7.1 (frozen physics) against matched dense RI:
   1. Reaction-energy THC - RI errors across isomers, noncovalent dimers,
@@ -44,8 +44,8 @@ for _p in (str(_REPO_ROOT), str(_TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from v8_audit_manifest import KCAL_PER_HA, MAIN_GROUP_16  # noqa: E402
-from v8_bench_logger import (  # noqa: E402
+from v72_audit_manifest import KCAL_PER_HA, MAIN_GROUP_16  # noqa: E402
+from v72_bench_logger import (  # noqa: E402
     assert_backend_match,
     canonical_geometry_hash,
     collect_environment_metadata,
@@ -726,7 +726,7 @@ def run_compression_precision_aux_gates() -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="TenXC v8 Approximation Error Budget & Smoothness Gates")
+    ap = argparse.ArgumentParser(description="TenXC v7.2 Approximation Error Budget & Smoothness Gates")
     ap.add_argument("--suite", choices=["thc_rxns", "smoothness", "compress_aux_nmr", "all"], default="all")
     ap.add_argument("--no-coronene", action="store_true")
     ap.add_argument("--only-coronene", action="store_true")

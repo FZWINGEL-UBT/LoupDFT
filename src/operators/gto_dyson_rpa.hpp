@@ -25,7 +25,7 @@ enum DysonFxcMode : int {
 
 enum MrCorrMode : int {
   kMrLegacy = 0,     // Legacy signed-sigma2 dispatch (>0: sigma^2-OS-MP2 diff, <0: R_OS(alpha*(V_hi - V_lo)), 0: none)
-  kMrRingDiff = 3,   // TenXC v8 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
+  kMrRingDiff = 3,   // TenXC v7.2 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
 };
 
 // Unified C^inf shifted-SiLU rALDA positive-part smoother shared identically by energy (dyson_f_scalar)
@@ -51,7 +51,7 @@ struct DysonV7Result {
   double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor (or THC X_o/X_v)
   double t_dyson = 0.0;    // Wall time (s) in Dyson frequency loop
   double t_mros = 0.0;     // Wall time (s) in contour-shifted Laplace sigma^2-OS-MP2 loop
-  // Detailed v8 phase & resource telemetry:
+  // Detailed v7.2 phase & resource telemetry:
   double t_thc_ao_build = 0.0;  // Lazy THC AO-factor build (ensure_ao_built)
   double t_vfac = 0.0;          // V_lo / V_mr spectral factorizations
   double t_pi0 = 0.0;           // Pi_0(iw) formation (RI chunks, tiled RI panels, or THC space-time)

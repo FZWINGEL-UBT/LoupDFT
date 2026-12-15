@@ -1,4 +1,4 @@
-"""Unit and parity tests for TenXC v8-engine (Milestone 2 resource & performance engineering on frozen v7.1 physics)."""
+"""Unit and parity tests for TenXC v7.2-engine (Milestone 2 resource & performance engineering on frozen v7.1 physics)."""
 
 from __future__ import annotations
 

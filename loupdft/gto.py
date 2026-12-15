@@ -938,20 +938,20 @@ class DensityFit:
         from ._lib import check, lib
         check(lib().ldft_gto_set_xc_mode(self._h, int(mode)))
 
-    def set_v8_xc(self, x_sr2_scale=0.0, omega_x2=0.0, mr_mode_xc=0):
-        """Configure TenXC v8 opt-in XC extensions (two-scale SR exchange and ring_diff complement)."""
+    def set_v72_xc(self, x_sr2_scale=0.0, omega_x2=0.0, mr_mode_xc=0):
+        """Configure TenXC v7.2 opt-in XC extensions (two-scale SR exchange and ring_diff complement)."""
         import ctypes
         from ._lib import check, lib
         c_lib = lib()
-        fn = getattr(c_lib, "ldft_gto_set_v8_xc", None)
+        fn = getattr(c_lib, "ldft_gto_set_v72_xc", None)
         if fn is None:
             if float(x_sr2_scale) != 0.0 or int(mr_mode_xc) != 0:
-                raise NotImplementedError("ldft_gto_set_v8_xc is not compiled in this libloupdft.so")
+                raise NotImplementedError("ldft_gto_set_v72_xc is not compiled in this libloupdft.so")
             return
-        if not getattr(c_lib, "_ldft_v8_xc_bound", False):
+        if not getattr(c_lib, "_ldft_v72_xc_bound", False):
             fn.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_int]
             fn.restype = ctypes.c_int
-            c_lib._ldft_v8_xc_bound = True
+            c_lib._ldft_v72_xc_bound = True
         check(fn(self._h, float(x_sr2_scale), float(omega_x2), int(mr_mode_xc)))
 
     def set_j_mode(self, mode):

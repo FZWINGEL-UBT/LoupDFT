@@ -53,7 +53,7 @@ for _p in (str(_REPO_ROOT), str(_TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from v8_audit_manifest import (  # noqa: E402
+from v72_audit_manifest import (  # noqa: E402
     AROMATICS_SPEC,
     KCAL_PER_HA,
     M8_SUBSETS,
@@ -61,7 +61,7 @@ from v8_audit_manifest import (  # noqa: E402
     W4_CANARY_SPECIES,
     load_gmtkn55_subset_defs,
 )
-from v8_bench_logger import (  # noqa: E402
+from v72_bench_logger import (  # noqa: E402
     append_jsonl_record,
     collect_environment_metadata,
     compute_s2,
@@ -181,7 +181,7 @@ def _octahedral_ph3(metal: str, r_mp: float) -> str:
 
 def build_tm_holdout_catalog() -> tuple[dict[str, tuple[str, int, int]], list[dict[str, Any]]]:
     """Build strictly disjoint 3d-TM holdout reactions (NOT in TM5, MR, or Ni TZ4)."""
-    from v8_spin_protocol import _octahedral_h2o, _octahedral_nh3
+    from v72_spin_protocol import _octahedral_h2o, _octahedral_nh3
 
     mols = {
         "CO":             ("C 0 0 0; O 0 0 1.128", 0, 0),
@@ -371,7 +371,7 @@ def load_holdout_gmtkn55_reactions(gmtkn_root: str | Path, subset_key: str) -> t
 
 
 def verify_holdout_disjointness(gmtkn_root: str | Path | None = None) -> dict[str, Any]:
-    """Programmatically verify ZERO overlap between v7.1 dev panels and v8 blind holdout panels."""
+    """Programmatically verify ZERO overlap between v7.1 dev panels and v7.2 blind holdout panels."""
     violations: list[str] = []
 
     # 1. GMTKN55 subset / slice check
@@ -567,7 +567,7 @@ def evaluate_milestone6_scorecard(
     holdout_panels: dict[str, list[dict[str, Any]]],
     *,
     control_name: str = "v7.1",
-    candidate_name: str = "v8_candidate",
+    candidate_name: str = "v72_candidate",
     n_boot: int = 10000,
     seed: int = 20261215,
 ) -> dict[str, Any]:
@@ -609,7 +609,7 @@ def evaluate_milestone6_scorecard(
 
 
 # ---------------------------------------------------------------------------
-# Runner for Blind Holdout Energy Execution (ready for frozen v8 candidates!)
+# Runner for Blind Holdout Energy Execution (ready for frozen v7.2 candidates!)
 # ---------------------------------------------------------------------------
 def _load_converged_cache(out_jsonl: Path) -> dict[str, dict[str, Any]]:
     """Load already-converged species records from an append-only holdout JSONL (order-independent)."""
@@ -899,7 +899,7 @@ def run_holdout_tm_suite(
 ) -> dict[str, Any]:
     """Execute the 5 strictly disjoint 3d-TM holdout reactions using the multi-seed spin protocol."""
     from pyscf import gto
-    from v8_spin_protocol import _load_existing_seed_records, run_protocol_for_system
+    from v72_spin_protocol import _load_existing_seed_records, run_protocol_for_system
 
     if check_gpu_preflight:
         preflight_gpu_check()
@@ -964,7 +964,7 @@ def score_holdout_tm_jsonl(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="TenXC v8 Strictly Disjoint Holdout Suite & Bootstrap Scorer")
+    ap = argparse.ArgumentParser(description="TenXC v7.2 Strictly Disjoint Holdout Suite & Bootstrap Scorer")
     ap.add_argument("--verify-only", action="store_true", help="Audit holdout definitions and disjointness without running GPU jobs")
     ap.add_argument("--gmtkn-root", default="/mnt/homes/zwingel/loupdft/gmtkn55")
     ap.add_argument("--run-subsets", default="", help="Comma-separated holdout GMTKN55 subset keys to execute")

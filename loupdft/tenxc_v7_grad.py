@@ -278,10 +278,10 @@ def _v7_nmr_response_grad_rks(
     out_e = np.zeros(4, dtype=np.float64)
 
     if int(mr_mode_int) != 0:
-        fn_v8 = getattr(c_lib, "ldft_gto_v8_nmr_response", None)
-        if fn_v8 is None:
-            raise NotImplementedError("ldft_gto_v8_nmr_response is not compiled in this libloupdft.so")
-        rc = fn_v8(
+        fn_v72 = getattr(c_lib, "ldft_gto_v72_nmr_response", None)
+        if fn_v72 is None:
+            raise NotImplementedError("ldft_gto_v72_nmr_response is not compiled in this libloupdft.so")
+        rc = fn_v72(
             fit_j._h,
             _opt_ptr(co_f),
             int(co_f.shape[1]),
@@ -322,7 +322,7 @@ def _v7_nmr_response_grad_rks(
             _opt_ptr(m_k_aux),
             _ptr(out_e),
         )
-        _check_v7(rc, c_lib, "ldft_gto_v8_nmr_response")
+        _check_v7(rc, c_lib, "ldft_gto_v72_nmr_response")
     else:
         args = [
             fit_j._h,
@@ -641,7 +641,7 @@ def _quad_endpoint_derivs_rks(
     corr_omega_hi = float(getattr(tx, "_corr_omega_hi", tx.omega_hi))
     corr_sigma2 = float(getattr(tx, "_corr_sigma2", tx.sigma2))
     corr_mr_weight = float(getattr(tx, "_corr_mr_weight", tx.c_mr_os))
-    mr_mode_int = int(getattr(tx, "_v8_mr_mode_int", 0))
+    mr_mode_int = int(getattr(tx, "_v72_mr_mode_int", 0))
     use_fast_corr = (not do_dyson) or (tx.fxc_mode == -1) or (ralda_mode == 2)
 
     def _eval(lo, hi):
@@ -775,8 +775,8 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
     tx.fit_j.set_k_single(False)
     tx.fit_x.set_k_single(False)
     tx.fit_j.set_xc_mode(0)
-    if hasattr(tx, "_sync_v8_xc"):
-        tx._sync_v8_xc(tx.fit_j)
+    if hasattr(tx, "_sync_v72_xc"):
+        tx._sync_v72_xc(tx.fit_j)
     g = tx._scf_grids
     coords = mol.atom_coords()
     radii = becke_radii_table(g)
@@ -865,7 +865,7 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
         de += gxc
         t3 = time.perf_counter()
 
-    tx.fit_j.set_v8_xc(0.0, 0.0, 0)
+    tx.fit_j.set_v72_xc(0.0, 0.0, 0)
     if timings is not None:
         timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=t3 - t0)
     return de
@@ -929,7 +929,7 @@ def nuc_grad_correlated(
     do_dyson = bool(include_dyson)
     do_mros = bool(include_mros) and (corr_mr_weight != 0.0) and (corr_omega_hi > 0.0)
     do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff"))
-    mr_mode_int = int(getattr(tx, "_v8_mr_mode_int", 0))
+    mr_mode_int = int(getattr(tx, "_v72_mr_mode_int", 0))
     if (not do_dyson and not do_mros) or noc <= 0 or nv <= 0:
         g = nuc_grad_scf(tx, timings=timings)
         return (g, {"g_scf": g, "g_corr": np.zeros_like(g)}) if return_parts else g
@@ -948,8 +948,8 @@ def nuc_grad_correlated(
     fit_j.set_k_single(False)
     fit_x.set_k_single(False)
     fit_j.set_xc_mode(0)
-    if hasattr(tx, "_sync_v8_xc"):
-        tx._sync_v8_xc(fit_j)
+    if hasattr(tx, "_sync_v72_xc"):
+        tx._sync_v72_xc(fit_j)
 
     co = c[:, :nocc]
     cv = c[:, nocc:]
@@ -1319,7 +1319,7 @@ def nuc_grad_correlated(
         radii_a=becke_radii_table(g),
     )
     de += gxc + de_corr_df + de_2c + de_pgg
-    fit_j.set_v8_xc(0.0, 0.0, 0)
+    fit_j.set_v72_xc(0.0, 0.0, 0)
     t5 = time.perf_counter()
 
     if timings is not None:

@@ -23,7 +23,7 @@ Tests:
      - Independent 4-point complex finite-field verification (< 1e-4 ppm) on HF and H2O,
      - Exact response tensor & (m_v_hi, m_v_lo) gradient helper invariants (b0_ia=None, need_mag=False,
        c_mr_os invariance, exact dRPA(alpha*V_mr) - 2*dRPA(0.5*alpha*V_mr) parity, and central FD dE/dV_mr).
-  7. TenXC v8 Unified Smooth-X NMR (Fix #2, ralda_mode=2 default), fused SCF+NMR (for_response=True),
+  7. TenXC v7.2 Unified Smooth-X NMR (Fix #2, ralda_mode=2 default), fused SCF+NMR (for_response=True),
      and Theorem-3 AO-LS-THC GIAO NMR pullback (use_thc=True):
      - < 1e-12 Ha zero-field energy parity and < 1e-6 ppm +100 Bohr gauge invariance (current_mgga=False/True),
      - <= 1e-4 ppm match vs full 4-point complex total-energy FF (including dynamic GIAO F_x^PGG(B, m),
@@ -1298,17 +1298,17 @@ def test_v7_nmr_mr_os_ring_grad_helpers_and_mv_exactness():
 
 
 # ---------------------------------------------------------------------------
-# 7. TenXC v8 Unified Smooth-X NMR (Fix #2, ralda_mode=2), Fused SCF+NMR,
+# 7. TenXC v7.2 Unified Smooth-X NMR (Fix #2, ralda_mode=2), Fused SCF+NMR,
 #    and Theorem-3 AO-LS-THC GIAO NMR Pullback
 # ---------------------------------------------------------------------------
 
-_V8_SMOOTH_EPS = 2.0e-5
-_V8_SMOOTH_SHIFT = 42.0 * _V8_SMOOTH_EPS
+_V72_SMOOTH_EPS = 2.0e-5
+_V72_SMOOTH_SHIFT = 42.0 * _V72_SMOOTH_EPS
 
 
 def _f_sh_cplx_ref(z):
     z = np.asarray(z, dtype=np.complex128)
-    t = (z + _V8_SMOOTH_SHIFT) / _V8_SMOOTH_EPS
+    t = (z + _V72_SMOOTH_SHIFT) / _V72_SMOOTH_EPS
     tr = np.real(t)
     t_c = np.clip(tr, -42.0, 42.0) + 1j * np.imag(t)
     p = np.where(
@@ -1428,7 +1428,7 @@ def _build_k_aux_complex_giao_ref(
         ("H2CO", "C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587", "diff"),
     ],
 )
-def test_v8_nmr_ralda_mode2_energy_parity_and_gauge_invariance(mol_name, atom, mr_mode, monkeypatch):
+def test_v72_nmr_ralda_mode2_energy_parity_and_gauge_invariance(mol_name, atom, mr_mode, monkeypatch):
     """Fix #2: unified smooth-X ralda_mode=2 matches zero-field kernel energy (< 1e-12 Ha)
     and achieves < 1e-6 ppm +100 Bohr gauge-origin invariance for both current_mgga=False/True."""
     monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
@@ -1465,7 +1465,7 @@ def test_v8_nmr_ralda_mode2_energy_parity_and_gauge_invariance(mol_name, atom, m
         ("F2_stretch", "F 0 0 0; F 0 0 2.200", False, [(0, 2, 2)]),
     ],
 )
-def test_v8_nmr_ralda_mode2_vs_total_energy_4pt_ff(mol_name, atom, cmgga, checks, monkeypatch):
+def test_v72_nmr_ralda_mode2_vs_total_energy_4pt_ff(mol_name, atom, cmgga, checks, monkeypatch):
     """Fix #2: analytic ralda_mode=2 matches independent 4-pt complex total-energy FF (including
     dynamic GIAO F_x^PGG(B, m), orbital relaxation, quadrature endpoints, and negative-x_min F2) <= 1e-4 ppm."""
     monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
@@ -1671,7 +1671,7 @@ def test_v8_nmr_ralda_mode2_vs_total_energy_4pt_ff(mol_name, atom, cmgga, checks
             )
 
 
-def test_v8_nmr_for_response_fused_scf_parity(monkeypatch):
+def test_v72_nmr_for_response_fused_scf_parity(monkeypatch):
     """Fused for_response=True + run_scf_only() retains fit_x and matches kernel() -> giao_shielding < 1e-10 ppm."""
     monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
     monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
@@ -1698,7 +1698,7 @@ def test_v8_nmr_for_response_fused_scf_parity(monkeypatch):
         ("H2CO", "C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587"),
     ],
 )
-def test_v8_nmr_thc_pullback_parity_and_gauge(mol_name, atom, monkeypatch):
+def test_v72_nmr_thc_pullback_parity_and_gauge(mol_name, atom, monkeypatch):
     """Theorem-3 AO-LS-THC GIAO NMR pullback: < 1e-6 ppm +100 Bohr gauge invariance and <= 0.02 ppm vs dense RI."""
     from loupdft._lib import lib as _raw_lib
 

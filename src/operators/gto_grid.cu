@@ -396,7 +396,7 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   vr = xc.x_scale * dx + xc.c_scale * dc;
   vs = xc.x_scale * sx + xc.c_scale * sc;
   vt = xc.x_scale * tx + xc.c_scale * tc;
-  // TenXC v8 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f)
+  // TenXC v7.2 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f)
   // (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
   if (xc.kind == kGtoSrR2ScanItyhV7 && xc.x_sr2_scale != 0.0 && xc.omega_x2 > 0.0) {
     double ex2 = 0.0, dx2 = 0.0, sx2 = 0.0, tx2 = 0.0;
@@ -513,7 +513,7 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
   vta = xc.x_scale * txa + xc.c_scale * dtc;
   vtb = xc.x_scale * txb + xc.c_scale * dtc;
 
-  // TenXC v8 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f) with exact
+  // TenXC v7.2 Design A: two-scale SR exchange +delta * E_x^{SR-ITYH-r2SCAN}(omega_f) with exact
   // Oliver-Perdew spin scaling (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
   if (xc.kind == kGtoSrR2ScanItyhV7 && xc.x_sr2_scale != 0.0 && xc.omega_x2 > 0.0) {
     if (ra > 0.5 * vac) {

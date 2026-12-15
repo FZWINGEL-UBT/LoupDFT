@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark, provenance, and timing logger for TenXC v8 validation.
+"""Reproducible benchmark, provenance, and timing logger for TenXC v7.2 validation.
 
-Captures complete run metadata required by TenXC v8 PLAN.md (§4, §6 Milestone 0):
+Captures complete run metadata required by TenXC v7.2 PLAN.md (§4, §6 Milestone 0):
   - Git SHA, branch, dirty state, and exact SHA-256 digest of ``libloupdft.so``
   - Hardware telemetry via ``nvidia-smi`` (GPU name, driver, clocks, power, VRAM)
     plus CPU count, thread environment, and host RSS peak (``VmHWM``)
@@ -405,7 +405,7 @@ def assert_backend_match(requested_use_thc: Any, actual_used_thc: bool, context:
 class BenchmarkRecord:
     """Schema-validated record emitted by ``run_logged_tenxc_v7``."""
 
-    schema_version: str = "tenxc_v8_bench_v1"
+    schema_version: str = "tenxc_v72_bench_v1"
     run_id: str = ""
     case_id: str = ""
     preset: str = ""

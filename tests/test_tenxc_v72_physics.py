@@ -1,8 +1,8 @@
-"""Verification suite for TenXC v8 molecular physics extensions:
+"""Verification suite for TenXC v7.2 molecular physics extensions:
   1) sigma^2 == 4.0 complement consistency lock (Shee et al., JPCL 12, 12084 (2021)).
   2) Design A: Two-scale exact exchange a_8(r) = a_sr + (1-a_sr)*erf(omega_x*r) - delta*erfc(omega_f*r)
      (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
-  3) Design B: Difference of resummed opposite-spin rings E_MR^{v8} = c * [R_OS(V_hi) - R_OS(V_lo)]
+  3) Design B: Difference of resummed opposite-spin rings E_MR^{v7.2} = c * [R_OS(V_hi) - R_OS(V_lo)]
      with matched 3D UEG short-range complement (Perdew & Wang PRB 1992; Toulouse et al. PRA 2004).
 """
 
@@ -124,6 +124,14 @@ def test_sigma2_consistency_lock_and_intact_presets():
     assert (ctm.a_sr, ctm.omega_x, ctm.omega_lo, ctm.omega_hi, ctm.mr_mode, ctm.alpha_mr_ring, ctm.delta_srx) == (
         0.25, 0.38, 0.52, 2.20, "ring", 1.0, 0.0
     )
+    c2 = TenXCV7.v7_2(mol)
+    assert (c2.a_sr, c2.omega_x, c2.omega_lo, c2.omega_hi, c2.c_mr_os, c2.sigma2, c2.mr_mode, c2.delta_srx, c2.omega_f) == (
+        0.35, 0.40, 0.45, 2.60, 0.65, 4.0, "diff", 0.0, 0.0
+    )
+    c2tm = TenXCV7.v7_2_tm(mol)
+    assert (c2tm.a_sr, c2tm.omega_x, c2tm.omega_lo, c2tm.omega_hi, c2tm.c_mr_os, c2tm.sigma2, c2tm.mr_mode, c2tm.delta_srx) == (
+        0.25, 0.38, 0.52, 2.20, 1.0, 0.0, "ring_diff", 0.0
+    )
 
     # Reject inconsistent sigma2 != 4.0 when mr_mode='diff' has active mid-range coupling
     for bad_s2 in (0.0, 1.0, 2.5, 8.0, -1.0):
@@ -159,7 +167,7 @@ def test_two_scale_xc_derivatives_and_exact_identity():
     dx /= np.linalg.norm(dx)
 
     with TenXCV7(mol, a_sr=0.35, omega_x=0.40, delta_srx=0.10, omega_f=0.80, grid_level=1, dyson_grid_level=0).build() as tx:
-        tx._sync_v8_xc()
+        tx._sync_v72_xc()
         v0, e0, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.65, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
         h = 1e-6
         _, ep, _ = _vxc_v7_rks(tx.fit_j, x0 + h * dx, x_scale=0.65, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
@@ -169,9 +177,9 @@ def test_two_scale_xc_derivatives_and_exact_identity():
         assert abs(fd - an) < 1e-7 * max(1.0, abs(an)), f"Two-scale RKS XC deriv mismatch: fd={fd:.10f}, an={an:.10f}"
 
         # Exact identity when omega_f == omega_x: (x_scale=0.65, delta=0.10, omega_f=0.40) == (x_scale=0.75, delta=0.0)
-        tx.fit_j.set_v8_xc(0.10, 0.40, 0)
+        tx.fit_j.set_v72_xc(0.10, 0.40, 0)
         v_2s, e_2s, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.65, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
-        tx.fit_j.set_v8_xc(0.0, 0.0, 0)
+        tx.fit_j.set_v72_xc(0.0, 0.0, 0)
         v_1s, e_1s, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.75, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
         assert abs(e_2s - e_1s) < 1e-13, f"omega_f==omega_x E mismatch: {abs(e_2s - e_1s):.3e}"
         assert float(np.max(np.abs(v_2s - v_1s))) < 1e-13, "omega_f==omega_x V mismatch"
@@ -183,7 +191,7 @@ def test_two_scale_xc_derivatives_and_exact_identity():
     dxa = rng.standard_normal(xa.shape); dxa /= np.linalg.norm(dxa)
     dxb = rng.standard_normal(xb.shape); dxb /= np.linalg.norm(dxb)
     with TenXCV7(mol_o2, a_sr=0.35, omega_x=0.40, delta_srx=0.10, omega_f=1.20, grid_level=1, dyson_grid_level=0, unrestricted=True).build() as txu:
-        txu._sync_v8_xc()
+        txu._sync_v72_xc()
         va0, vb0, _, _ = _vxc_v7_uks(txu.fit_j, xa, xb, x_scale=0.65, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
         h = 1e-6
         _, _, epu, _ = _vxc_v7_uks(txu.fit_j, xa + h * dxa, xb + h * dxb, x_scale=0.65, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
@@ -257,7 +265,7 @@ def test_ring_diff_exact_reference_invariants_and_thc():
     rng = np.random.default_rng(23)
     dx = rng.standard_normal(x0.shape); dx /= np.linalg.norm(dx)
     with TenXCV7.v7_1(mol_w, mr_mode="ring_diff", sigma2=0.0, grid_level=1, dyson_grid_level=0).build() as tx:
-        tx._sync_v8_xc()
+        tx._sync_v72_xc()
         vc, _, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.0, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
         h = 1e-7
         _, ep, _ = _vxc_v7_rks(tx.fit_j, x0 + h * dx, x_scale=0.0, c_scale=1.0, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65)
@@ -344,7 +352,7 @@ def test_ring_diff_exact_reference_invariants_and_thc():
     assert e_curve[0] < e_curve[1] < e_curve[2] < e_curve[3], f"Non-monotonic H2 dissociation: {e_curve}"
 
 
-def test_v8_giao_nmr_gauge_invariance_and_ring_diff_grad_fd():
+def test_v72_giao_nmr_gauge_invariance_and_ring_diff_grad_fd():
     """Verify GIAO NMR gauge-origin invariance for Design A & Design B, and exact analytic nuclear gradient for Design B."""
     # 1) GIAO NMR gauge-origin invariance on HF for both Design A (two-scale) and Design B (ring_diff)
     mol0 = gto.M(atom="H 0 0 0; F 0 0 0.917", basis="def2-svp", verbose=0)

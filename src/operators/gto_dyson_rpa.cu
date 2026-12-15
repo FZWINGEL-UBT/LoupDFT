@@ -3067,8 +3067,8 @@ void eval_mros_ring_batch_uks(Device& dev, int n, int bm, const double* d_pia_ba
   ec_os_lo += eval_drpa_cholesky_batch(dev, rmr, bm, d_mb, weights_b);
 }
 
-// Evaluate one frequency batch [0..bm) of TenXC v8 Design B ring_diff for closed-shell RKS:
-//   E_c^{MR,v8} = c * [R_OS(V_hi) - R_OS(V_lo)],
+// Evaluate one frequency batch [0..bm) of TenXC v7.2 Design B ring_diff for closed-shell RKS:
+//   E_c^{MR,v7.2} = c * [R_OS(V_hi) - R_OS(V_lo)],
 //   R_OS(V) = E_c^{dRPA}(V, Pi_tot) - 2 * E_c^{dRPA}(0.5 * V, Pi_tot).
 // Reuses d_pi0_batch (non-destructively), vfac_lo (already built for Dyson), and the LR total-spin
 // dRPA term E_c^{dRPA}(V_lo, Pi_tot) already accumulated into res.ec_drpa by eval_dyson_batch_rks
@@ -3100,7 +3100,7 @@ void eval_mros_ring_diff_batch_rks(Device& dev, int n, int bm, const double* d_p
   }
 }
 
-// Evaluate one frequency batch [0..bm) of TenXC v8 Design B ring_diff for spin-polarized UKS (both spins active):
+// Evaluate one frequency batch [0..bm) of TenXC v7.2 Design B ring_diff for spin-polarized UKS (both spins active):
 //   R_OS(V) = E_c^{dRPA}(V, Pi_a + Pi_b) - E_c^{dRPA}(V, Pi_a) - E_c^{dRPA}(V, Pi_b).
 // Reuses d_pia_batch, d_pib_batch, vfac_lo, and res.ec_drpa = E_c^{dRPA}(V_lo, Pi_a + Pi_b) from Dyson
 // (5 extra FP64 Cholesky log-determinants per frequency; exact 0.0 for 1-e / fully spin-polarized systems;

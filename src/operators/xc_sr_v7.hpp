@@ -28,11 +28,11 @@ namespace ldft::gto {
 // Python TenXCV7 validates sigma2 == kV7DiffSigma2 whenever mr_mode=="diff" has active mid-range coupling.
 constexpr double kV7DiffSigma2 = 4.0;
 
-// Mid-range correlation dispatch modes for TenXC v7/v8 XC complement and post-SCF kernels.
-// 0 preserves the legacy v7 signed omega_hi / sigma2 conventions; 3 selects v8 ring_diff.
-enum V8MrMode : int {
-  kV8MrLegacy = 0,
-  kV8MrRingDiff = 3,
+// Mid-range correlation dispatch modes for TenXC v7/v7.2 XC complement and post-SCF kernels.
+// 0 preserves the legacy v7 signed omega_hi / sigma2 conventions; 3 selects v7.2 ring_diff.
+enum V72MrMode : int {
+  kV72MrLegacy = 0,
+  kV72MrRingDiff = 3,
 };
 
 // 2nd-order forward-mode jet {v, d1, d2} for exact analytical d^2/dn^2 of LR-UEG energy density.
@@ -734,7 +734,7 @@ LDFT_HD inline void ueg_os_ring_single(double rs, double z, double omega, double
   dec_dz = damp_dz * g + amp * dg_dz;
 }
 
-// TenXC v8 Design B: UEG difference of resummed opposite-spin rings
+// TenXC v7.2 Design B: UEG difference of resummed opposite-spin rings
 //   e_c^{ring_diff}(rs, zeta; omega_lo, omega_hi) = e_c^{OS-Ring}(rs, zeta; omega_hi) - e_c^{OS-Ring}(rs, zeta; omega_lo).
 // Strictly negative for omega_hi > omega_lo, |zeta| < 1; exact 0 at |zeta| = 1 or omega_hi <= omega_lo.
 LDFT_HD inline void ueg_mr_os_ring_diff(double rs, double z, double omega_lo, double omega_hi, double& ec,
@@ -750,18 +750,18 @@ LDFT_HD inline void ueg_mr_os_ring_diff(double rs, double z, double omega_lo, do
   dec_dz = dz_hi - dz_lo;
 }
 
-// Unpolarized TenXC v7/v7.1/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives:
+// Unpolarized TenXC v7/v7.1/v7.2 short-range meta-GGA r2SCAN correlation with exact analytical derivatives:
 //   e_c^{SR-v7}(rho, sigma, tau; omega_lo, omega_hi, c_mr_os) = e_c^{r2SCAN}(rho, sigma, tau) * eta(rs; ...)
 // Mode dispatch (mr_mode_xc):
-//   - mr_mode_xc == kV8MrLegacy (0): zero-ABI-change sign convention on omega_hi:
+//   - mr_mode_xc == kV72MrLegacy (0): zero-ABI-change sign convention on omega_hi:
 //       * omega_hi > 0.0: v7-diff (eta = 1 - g_LR - c_mr_os * ec_mr_os_mp2_diff(omega_lo, omega_hi, kV7DiffSigma2) / ec_PW92)
 //       * omega_hi < 0.0: MR-OS-Ring (oh = -omega_hi, alpha = c_mr_os; eta = 1 - g_LR - ec_mr_os_ring(alpha, ol, oh) / ec_PW92)
 //       * omega_hi == 0.0: pure LR-only (eta = 1 - g_LR).
-//   - mr_mode_xc == kV8MrRingDiff (3): v8 Design B ring_diff
+//   - mr_mode_xc == kV72MrRingDiff (3): v7.2 Design B ring_diff
 //       (oh = |omega_hi|; eta = 1 - g_LR - c_mr_os * ec_mr_os_ring_diff(ol, oh) / ec_PW92).
 LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, double omega_lo, double omega_hi,
                                        double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau,
-                                       int mr_mode_xc = kV8MrLegacy) {
+                                       int mr_mode_xc = kV72MrLegacy) {
   e = d_rho = d_sigma = d_tau = 0.0;
   if (rho <= 1e-20) return;
   constexpr double kRsC = 0.62035049089940001667;
@@ -776,7 +776,7 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
   r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
-  const bool is_ring_diff = (mr_mode_xc == kV8MrRingDiff);
+  const bool is_ring_diff = (mr_mode_xc == kV72MrRingDiff);
   const bool is_ring = (!is_ring_diff) && (omega_hi < 0.0);
   const double oh_eff = (is_ring || is_ring_diff) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);
@@ -825,12 +825,12 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   d_tau = dt * eta;
 }
 
-// Spin-polarized TenXC v7/v7.1/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
-// Supports mr_mode_xc == kV8MrLegacy (0: >0 diff with kV7DiffSigma2, <0 ring, ==0 none) and kV8MrRingDiff (3).
+// Spin-polarized TenXC v7/v7.1/v7.2 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
+// Supports mr_mode_xc == kV72MrLegacy (0: >0 diff with kV7DiffSigma2, <0 ring, ==0 none) and kV72MrRingDiff (3).
 // Exact 1-electron self-correlation freedom (ec == 0 for |zeta|=1, tau == tau_W); matches RKS identically at ra == rb.
 LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, double tau, double omega_lo,
                                            double omega_hi, double c_mr_os, double& e, double& d_ra, double& d_rb,
-                                           double& d_sigma, double& d_tau, int mr_mode_xc = kV8MrLegacy) {
+                                           double& d_sigma, double& d_tau, int mr_mode_xc = kV72MrLegacy) {
   e = d_ra = d_rb = d_sigma = d_tau = 0.0;
   const double rt = ra + rb;
   if (rt <= 1e-20) return;
@@ -853,7 +853,7 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   r2scan_clipped_derivatives(n, sigma, sig_eff, tau, tau_w, dn, ds, dt);
   const double da_c = dn + (1.0 - z) * (dz / n);
   const double db_c = dn - (1.0 + z) * (dz / n);
-  const bool is_ring_diff = (mr_mode_xc == kV8MrRingDiff);
+  const bool is_ring_diff = (mr_mode_xc == kV72MrRingDiff);
   const bool is_ring = (!is_ring_diff) && (omega_hi < 0.0);
   const double oh_eff = (is_ring || is_ring_diff) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);

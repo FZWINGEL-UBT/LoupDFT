@@ -40,8 +40,8 @@ from .tenxc import imaginary_freq_quadrature, num_core_orbitals, prune_auxmol_lr
 _GIB = 1 << 30
 # Locked sigma^2 value matched by the v7-diff UEG complement in src/operators/xc_sr_v7.hpp (Shee et al., JPCL 12, 12084 (2021)).
 V7_DIFF_SIGMA2 = 4.0
-_V8_MR_MODE_LEGACY = 0
-_V8_MR_MODE_RING_DIFF = 3
+_V72_MR_MODE_LEGACY = 0
+_V72_MR_MODE_RING_DIFF = 3
 
 
 @contextlib.contextmanager
@@ -133,24 +133,24 @@ def _bind_v7_api(c_lib):
             [vp, dp, ci, ip, ci, ctypes.POINTER(ctypes.c_ulonglong), ci],
             ci,
         ),
-        "ldft_gto_set_v8_xc": ([vp, cd, cd, ci], ci),
-        "ldft_gto_v8_corr": (
+        "ldft_gto_set_v72_xc": ([vp, cd, cd, ci], ci),
+        "ldft_gto_v72_corr": (
             [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
-        "ldft_gto_v8_corr_uks": (
+        "ldft_gto_v72_corr_uks": (
             [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
-        "ldft_gto_thc_v8_corr": (
+        "ldft_gto_thc_v72_corr": (
             [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
-        "ldft_gto_thc_v8_corr_uks": (
+        "ldft_gto_thc_v72_corr_uks": (
             [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
-        "ldft_gto_v8_nmr_response": (
+        "ldft_gto_v72_nmr_response": (
             [
                 vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
                 cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci, ci,
@@ -371,7 +371,7 @@ def _resolve_mr_mode(mode: str) -> str:
 
 
 def _mr_mode_to_c_int(mr_mode: str) -> int:
-    return _V8_MR_MODE_RING_DIFF if mr_mode == "ring_diff" else _V8_MR_MODE_LEGACY
+    return _V72_MR_MODE_RING_DIFF if mr_mode == "ring_diff" else _V72_MR_MODE_LEGACY
 
 
 def _resolve_use_thc(use_thc) -> str:
@@ -482,7 +482,7 @@ def _v7_corr_rks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
-    mr_mode_int: int = _V8_MR_MODE_LEGACY,
+    mr_mode_int: int = _V72_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -494,10 +494,10 @@ def _v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_v8_corr", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_v72_corr", None)
         if fn is None:
-            raise NotImplementedError("ldft_gto_v8_corr is not compiled in this libloupdft.so")
+            raise NotImplementedError("ldft_gto_v72_corr is not compiled in this libloupdft.so")
         rc = fn(
             fit_j._h,
             _ptr(co_f),
@@ -522,7 +522,7 @@ def _v7_corr_rks(
             _ptr(out_e),
             _ptr(out_t),
         )
-        _check_v7(rc, c_lib, "ldft_gto_v8_corr")
+        _check_v7(rc, c_lib, "ldft_gto_v72_corr")
         return _pack_corr_out(out_e, out_t)
     rc = c_lib.ldft_gto_v7_corr_ex(
         fit_j._h,
@@ -572,7 +572,7 @@ def _v7_corr_uks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
-    mr_mode_int: int = _V8_MR_MODE_LEGACY,
+    mr_mode_int: int = _V72_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -588,10 +588,10 @@ def _v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_v8_corr_uks", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_v72_corr_uks", None)
         if fn is None:
-            raise NotImplementedError("ldft_gto_v8_corr_uks is not compiled in this libloupdft.so")
+            raise NotImplementedError("ldft_gto_v72_corr_uks is not compiled in this libloupdft.so")
         rc = fn(
             fit_j._h,
             _opt_ptr(coa_f),
@@ -623,7 +623,7 @@ def _v7_corr_uks(
             _ptr(out_e),
             _ptr(out_t),
         )
-        _check_v7(rc, c_lib, "ldft_gto_v8_corr_uks")
+        _check_v7(rc, c_lib, "ldft_gto_v72_corr_uks")
         return _pack_corr_out(out_e, out_t)
     rc = c_lib.ldft_gto_v7_corr_uks_ex(
         fit_j._h,
@@ -676,7 +676,7 @@ def _thc_v7_corr_rks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
-    mr_mode_int: int = _V8_MR_MODE_LEGACY,
+    mr_mode_int: int = _V72_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -688,10 +688,10 @@ def _thc_v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_thc_v8_corr", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_thc_v72_corr", None)
         if fn is None:
-            raise NotImplementedError("ldft_gto_thc_v8_corr is not compiled in this libloupdft.so")
+            raise NotImplementedError("ldft_gto_thc_v72_corr is not compiled in this libloupdft.so")
         rc = fn(
             fit_j._h,
             thc_j._require_handle(),
@@ -717,7 +717,7 @@ def _thc_v7_corr_rks(
             _ptr(out_e),
             _ptr(out_t),
         )
-        _check_v7(rc, c_lib, "ldft_gto_thc_v8_corr")
+        _check_v7(rc, c_lib, "ldft_gto_thc_v72_corr")
         return _pack_corr_out(out_e, out_t)
     fn = getattr(c_lib, "ldft_gto_thc_v7_corr", None)
     if fn is None:
@@ -772,7 +772,7 @@ def _thc_v7_corr_uks(
     ozaki_slices: int = -1,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
-    mr_mode_int: int = _V8_MR_MODE_LEGACY,
+    mr_mode_int: int = _V72_MR_MODE_LEGACY,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -788,10 +788,10 @@ def _thc_v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V8_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_thc_v8_corr_uks", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
+        fn = getattr(c_lib, "ldft_gto_thc_v72_corr_uks", None)
         if fn is None:
-            raise NotImplementedError("ldft_gto_thc_v8_corr_uks is not compiled in this libloupdft.so")
+            raise NotImplementedError("ldft_gto_thc_v72_corr_uks is not compiled in this libloupdft.so")
         rc = fn(
             fit_j._h,
             thc_j._require_handle(),
@@ -824,7 +824,7 @@ def _thc_v7_corr_uks(
             _ptr(out_e),
             _ptr(out_t),
         )
-        _check_v7(rc, c_lib, "ldft_gto_thc_v8_corr_uks")
+        _check_v7(rc, c_lib, "ldft_gto_thc_v72_corr_uks")
         return _pack_corr_out(out_e, out_t)
     fn = getattr(c_lib, "ldft_gto_thc_v7_corr_uks", None)
     if fn is None:
@@ -1119,6 +1119,27 @@ class TenXCV7:
         defaults.update(kwargs)
         return cls(mol, **defaults)
 
+    @classmethod
+    def v7_2(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v7.2 flagship default (v7.1 physics on the accelerated/exact-response v7.2 engine)."""
+        return cls.v7_1(mol, **kwargs)
+
+    @classmethod
+    def v7_2_tm(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v7.2-TM (zero-sigma^2 ring_diff = R_OS(V_hi) - R_OS(V_lo) + Iso-PGG; 3d-TM specialist)."""
+        defaults: dict[str, Any] = dict(
+            a_sr=0.25,
+            omega_x=0.38,
+            omega_lo=0.52,
+            omega_hi=2.20,
+            c_mr_os=1.0,
+            sigma2=0.0,
+            mr_mode="ring_diff",
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
     def _validate_sigma2_consistency(self) -> None:
         """Lock sigma2 == 4.0 when v7-diff MR complement is active so SCF, post-SCF, grad, and NMR never diverge."""
         if (
@@ -1146,18 +1167,18 @@ class TenXCV7:
         return self.mr_mode == "ring_diff" and self.c_mr_os != 0.0 and self.omega_hi > self.omega_lo
 
     @property
-    def _v8_mr_mode_int(self) -> int:
-        return _V8_MR_MODE_RING_DIFF if self.mr_mode == "ring_diff" else _V8_MR_MODE_LEGACY
+    def _v72_mr_mode_int(self) -> int:
+        return _V72_MR_MODE_RING_DIFF if self.mr_mode == "ring_diff" else _V72_MR_MODE_LEGACY
 
-    def _sync_v8_xc(self, fit: DensityFit | None = None) -> None:
-        """Apply opt-in TenXC v8 XC state (two-scale SR exchange + ring_diff complement) on `fit`."""
+    def _sync_v72_xc(self, fit: DensityFit | None = None) -> None:
+        """Apply opt-in TenXC v7.2 XC state (two-scale SR exchange + ring_diff complement) on `fit`."""
         target = self.fit_j if fit is None else fit
         if target is None:
             return
         dx = self.delta_srx if self._two_scale_active else 0.0
         omf = self.omega_f if self._two_scale_active else 0.0
-        mr_i = self._v8_mr_mode_int if self._mr_ring_diff_active else _V8_MR_MODE_LEGACY
-        target.set_v8_xc(dx, omf, mr_i)
+        mr_i = self._v72_mr_mode_int if self._mr_ring_diff_active else _V72_MR_MODE_LEGACY
+        target.set_v72_xc(dx, omf, mr_i)
 
     @property
     def _xc_omega_hi(self) -> float:
@@ -2096,7 +2117,7 @@ class TenXCV7:
             ca = x_rks @ (w_p @ vt_p)
             vref_mode = 3
             v_arg = (ca - cr, ca + cr)
-        self._sync_v8_xc()
+        self._sync_v72_xc()
         self.fit_j.set_xc_mode(vref_mode)
         try:
             vxc, e_xc, _ = _vxc_v7_rks(
@@ -2111,7 +2132,7 @@ class TenXCV7:
             )
         finally:
             self.fit_j.set_xc_mode(0)
-            self.fit_j.set_v8_xc(0.0, 0.0, 0)
+            self.fit_j.set_v72_xc(0.0, 0.0, 0)
         if vref_mode == 1:
             self._vref = (vxc.copy(), x_rks.copy())
             self._vref_pending = False
@@ -2204,7 +2225,7 @@ class TenXCV7:
                 cbb = cob @ (wb @ vtb)
                 fb_arg = (cbb - crb, cbb + crb)
             vref_mode = 3
-        self._sync_v8_xc()
+        self._sync_v72_xc()
         self.fit_j.set_xc_mode(vref_mode)
         try:
             va_xc, vb_xc, e_xc, _ = _vxc_v7_uks(
@@ -2220,7 +2241,7 @@ class TenXCV7:
             )
         finally:
             self.fit_j.set_xc_mode(0)
-            self.fit_j.set_v8_xc(0.0, 0.0, 0)
+            self.fit_j.set_v72_xc(0.0, 0.0, 0)
         if vref_mode == 1:
             self._vref_uks = (va_xc.copy(), vb_xc.copy(), coa.copy(), cob.copy())
             self._vref_uks_pending = False
@@ -2999,7 +3020,7 @@ class TenXCV7:
                                 ozaki_slices=self.ozaki_slices,
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
-                                mr_mode_int=self._v8_mr_mode_int,
+                                mr_mode_int=self._v72_mr_mode_int,
                             )
                             thc_info = thc_j.info_ex()
                     else:
@@ -3021,7 +3042,7 @@ class TenXCV7:
                                 ozaki_slices=self.ozaki_slices,
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
-                                mr_mode_int=self._v8_mr_mode_int,
+                                mr_mode_int=self._v72_mr_mode_int,
                             )
                 else:
                     corr = dict(empty_corr)
@@ -3079,7 +3100,7 @@ class TenXCV7:
                                 ozaki_slices=self.ozaki_slices,
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
-                                mr_mode_int=self._v8_mr_mode_int,
+                                mr_mode_int=self._v72_mr_mode_int,
                             )
                             thc_info = thc_j.info_ex()
                     else:
@@ -3106,7 +3127,7 @@ class TenXCV7:
                                 ozaki_slices=self.ozaki_slices,
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
-                                mr_mode_int=self._v8_mr_mode_int,
+                                mr_mode_int=self._v72_mr_mode_int,
                             )
                 else:
                     corr = dict(empty_corr)

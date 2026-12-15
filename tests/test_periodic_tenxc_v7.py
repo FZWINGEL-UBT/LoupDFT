@@ -433,7 +433,7 @@ def test_honest_sex_convergence_reporting():
     assert abs(r_conv["gap_sex_1shot"] - r_1s["gap_sex_1shot"]) < 1e-8
 
 
-def test_v8_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
+def test_v72_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
     """Deliverable 2 parity gate:
     - Dynamic frequency tiling (4 vs 16) matches to < 1e-11 Ha on every component.
     - Sylvester determinant-lemma G-space body + q=0 Schur wing reduction (1 vs 0) matches to < 1e-10 Ha

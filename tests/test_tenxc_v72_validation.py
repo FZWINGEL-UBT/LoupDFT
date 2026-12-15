@@ -1,11 +1,11 @@
-"""Unit and integration verification tests for TenXC v8 validation infrastructure.
+"""Unit and integration verification tests for TenXC v7.2 validation infrastructure.
 
 Covers:
-  1. Milestone 0 data audit & schema-validated manifest generator (tools/v8_audit_manifest.py)
-  2. Reproducible benchmark logger & backend assertions (tools/v8_bench_logger.py)
-  3. Deterministic multi-seed open-shell spin-state protocol (tools/v8_spin_protocol.py)
-  4. Approximation error budget & smoothness/rotation invariants (tools/v8_approx_gates.py)
-  5. Strictly disjoint holdout suite & paired cluster bootstrap scorer (tools/v8_holdout_suite.py)
+  1. Milestone 0 data audit & schema-validated manifest generator (tools/v72_audit_manifest.py)
+  2. Reproducible benchmark logger & backend assertions (tools/v72_bench_logger.py)
+  3. Deterministic multi-seed open-shell spin-state protocol (tools/v72_spin_protocol.py)
+  4. Approximation error budget & smoothness/rotation invariants (tools/v72_approx_gates.py)
+  5. Strictly disjoint holdout suite & paired cluster bootstrap scorer (tools/v72_holdout_suite.py)
   6. GPU end-to-end backend assertion, smoothness, and compression parity (guarded by LOUPDFT_SKIP_GPU_TESTS)
 """
 
@@ -25,11 +25,11 @@ TOOLS_DIR = ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import v8_approx_gates as ag
-import v8_audit_manifest as am
-import v8_bench_logger as bl
-import v8_holdout_suite as hs
-import v8_spin_protocol as sp
+import v72_approx_gates as ag
+import v72_audit_manifest as am
+import v72_bench_logger as bl
+import v72_holdout_suite as hs
+import v72_spin_protocol as sp
 
 _SKIP_GPU = os.environ.get("LOUPDFT_SKIP_GPU_TESTS", "0").strip().lower() in ("1", "true", "yes")
 
@@ -143,7 +143,7 @@ def test_backend_match_assertion_and_abba_summary(tmp_path: Path):
         bl.assert_backend_match(False, True)
 
     f = tmp_path / "dummy.bin"
-    f.write_bytes(b"loupdft-v8")
+    f.write_bytes(b"loupdft-v7.2")
     digest = bl.sha256_file(f)
     assert len(digest) == 64
 
@@ -347,11 +347,11 @@ def test_holdout_nmr_jsonl_scorer_enforces_convergence_and_dedup(tmp_path):
             iso_k[idx] = float(ref) + (3.0 if nuc != "1H" else 0.1)
         rows.append({"key": f"v7_1|HOLDOUT_NMR|pcSseg-2|{m}", "rec": {"converged": True, "e_scf": -100.0, "isotropic_ppm": iso_c}})
         # Add an unconverged attempt with wild shielding — must be ignored!
-        rows.append({"key": f"v8_cand|HOLDOUT_NMR|pcSseg-2|{m}", "rec": {"converged": False, "e_scf": -999.0, "isotropic_ppm": [9999.0] * n_at}})
-        rows.append({"key": f"v8_cand|HOLDOUT_NMR|pcSseg-2|{m}", "rec": {"converged": True, "e_scf": -100.5, "isotropic_ppm": iso_k}})
+        rows.append({"key": f"v72_cand|HOLDOUT_NMR|pcSseg-2|{m}", "rec": {"converged": False, "e_scf": -999.0, "isotropic_ppm": [9999.0] * n_at}})
+        rows.append({"key": f"v72_cand|HOLDOUT_NMR|pcSseg-2|{m}", "rec": {"converged": True, "e_scf": -100.5, "isotropic_ppm": iso_k}})
     jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
-    scored = hs.score_holdout_nmr_jsonl(jsonl, control_preset="v7_1", candidate_preset="v8_cand", n_boot=1000, seed=7)
+    scored = hs.score_holdout_nmr_jsonl(jsonl, control_preset="v7_1", candidate_preset="v72_cand", n_boot=1000, seed=7)
     assert scored["heavy_nuclei"]["n_excluded"] == 0
     assert scored["heavy_nuclei"]["n_clusters"] == 8
     assert scored["heavy_nuclei"]["delta_mae"] == pytest.approx(-2.0, abs=1e-4)

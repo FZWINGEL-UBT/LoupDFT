@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Milestone 0 Data Audit & Schema-Validated Manifest Generator for TenXC v8.
+"""Milestone 0 Data Audit & Schema-Validated Manifest Generator for TenXC v7.2.
 
 Replaces the ad-hoc shard loader in archived ``analyze_v71_sc.py`` with a strict,
 order-independent manifest auditor that:
@@ -16,7 +16,7 @@ order-independent manifest auditor that:
      swallowing malformed JSON lines).
   4. Enforces ``converged=True`` on every scored energy and NMR metric.
   5. Can audit archived prototype shards in ``parquet-proto/results/``,
-     archived ``v71_sc`` sweep summaries/evidence, or new TenXC v8 JSONL shards.
+     archived ``v71_sc`` sweep summaries/evidence, or new TenXC v7.2 JSONL shards.
 
 References:
   - Goerigk et al., Phys. Chem. Chem. Phys. 19, 32184 (2017) (GMTKN55).
@@ -420,7 +420,7 @@ class AttemptRecord:
 
 
 def validate_energy_record(rec: Any) -> list[str]:
-    """Validate an energy JSONL record payload against the TenXC v8 schema."""
+    """Validate an energy JSONL record payload against the TenXC v7.2 schema."""
     errs: list[str] = []
     if not isinstance(rec, dict):
         return ["rec is not a JSON object"]
@@ -436,7 +436,7 @@ def validate_energy_record(rec: Any) -> list[str]:
 
 
 def validate_nmr_record(rec: Any, expected_natm: int | None = None) -> list[str]:
-    """Validate an NMR JSONL record payload against the TenXC v8 schema."""
+    """Validate an NMR JSONL record payload against the TenXC v7.2 schema."""
     errs: list[str] = []
     if not isinstance(rec, dict):
         return ["rec is not a JSON object"]
@@ -895,7 +895,7 @@ def score_ni_suite_strict(accepted_energy: dict[str, dict[str, Any]], config: st
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="TenXC v8 Milestone 0 Data Audit & Manifest Generator")
+    ap = argparse.ArgumentParser(description="TenXC v7.2 Milestone 0 Data Audit & Manifest Generator")
     ap.add_argument("--gmtkn-root", default="/mnt/homes/zwingel/loupdft/gmtkn55")
     ap.add_argument("--nmr-ref", default="/mnt/homes/zwingel/loupdft/parquet-proto/nmr/refs/nmr_ccsdt_pcsseg2.json")
     ap.add_argument("--parquet-results", default="/mnt/homes/zwingel/loupdft/parquet-proto/results")
