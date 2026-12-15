@@ -524,6 +524,13 @@ struct PeriodicIsdfV7 {
   // Fast lookup map from full-box linear index -> index in [0, ng_act), or -1
   std::vector<int> fft_to_act;        // [n1 * n2 * n3]
 
+  // Optional prebuilt MR-OS-Ring Coulomb matrix V_mr_q[nk * nmu * nmu] streamed from extra
+  // reciprocal shells (pcut_lr < |G| <= pcut_mr) so zeta_g_act stays compact at the LR cutoff.
+  bool has_v_mr = false;
+  double v_mr_omega_lo = 0.0;
+  double v_mr_omega_hi = 0.0;
+  std::vector<c64> V_mr_q;
+
   // k-mesh bookkeeping matching periodic_rpa_gspace / periodic_isdf_xring
   std::vector<std::array<int, 3>> kpos;  // [nk]
   std::vector<int> kslot;                // [nk] 3D code -> k_idx
@@ -531,11 +538,25 @@ struct PeriodicIsdfV7 {
 };
 
 // Build PeriodicIsdfV7 from parent orbitals `psi_full` (full-sphere complex [nspin][nk][nb][npw_pad])
-// on `*s.wfft` / `*s.grid`. `pcut_cache` is the maximum |G| cached in `zeta_g_act` (if > 0, caches
-// all |G| <= pcut_cache; if MR-OS-Ring is active, caches the full active MR cutoff sphere).
+// on `*s.wfft` / `*s.grid`. `pcut_lr_cache` caps the persistent LR Fourier table `zeta_g_act`.
+// When `build_mr_v == true`, extra reciprocal shells (pcut_lr < |G| <= pcut_mr) are streamed in
+// bounded GPU chunks directly into `V_mr_q` without inflating host or device `zeta_g_act`.
 PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const double* occ,
                                       const double* rho_fine, const std::array<int, 3>& mesh,
-                                      int nmu_req, double pcut_cache);
+                                      int nmu_req, double pcut_lr_cache,
+                                      bool build_mr_v = false,
+                                      double omega_lo_mr = 0.45, double omega_hi_mr = 2.20,
+                                      const std::vector<int>* fixed_idx = nullptr);
+
+// Residual-checked Bloch-ISDF rank diagnostic (Yeh & Morales, J. Chem. Theory Comput. 19, 6197 (2023),
+// arXiv:2306.04880): compares V^{1/2} Pi_G^{ISDF}(q, i*w_probe) V^{1/2} against exact-FFT
+// V^{1/2} Pi_G^{exact}(q, i*w_probe) V^{1/2} at up to 2 representative q-points (q = 0 and max-|q|)
+// and returns the maximum relative Frobenius error.
+double check_isdf_rank_residual_v7(System& s, const PeriodicIsdfV7& isdf,
+                                   const c64* psi_full, const c64* d_u_rot,
+                                   const double* energies, const double* occ,
+                                   const double* dos_weight, const std::array<int, 3>& mesh,
+                                   double omega_lo, double pcut_sigma, int ncore);
 
 // Build exact Hermitian Bloch-ISDF Coulomb interaction V_q[nk][nmu x nmu] (col-major per q) on GPU:
 //   kernel_type: 0 = "lr" (with q=0, G=0 Broqvist zero mode), 1 = "lr_no0" (G+q != 0 only),
@@ -561,6 +582,7 @@ struct PeriodicDysonV7Options {
   double c_s = 1.0;                // gradient-tail damper 1/(1 + c_s s^2)^2 for PGG+UEG
   int ncore = 0;                   // lowest frozen bands per (spin, k)
   int nomega = 16;                 // Gauss-Legendre imaginary-frequency quadrature nodes
+  int freq_tile = 4;               // dynamic frequency tile size (0 = all nomega at once; 4 cuts dynamic Pi VRAM 75%)
   double pcut_sigma = 7.5;         // LR G-sphere cutoff in units of omega_lo
   int use_isdf_pi = -1;            // -1 auto (ISDF for full_pgg, exact-FFT for pgg_ueg/iso_pgg/drpa), 0 FFT, 1 ISDF
   bool static_only = false;        // true: evaluate ONLY static W_0 / eps_inf (SEX-1shot build)
