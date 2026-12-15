@@ -42,6 +42,17 @@ _GIB = 1 << 30
 V7_DIFF_SIGMA2 = 4.0
 _V72_MR_MODE_LEGACY = 0
 _V72_MR_MODE_RING_DIFF = 3
+_V72_MR_MODE_LOG_RPA = 4
+_SOSEX_MODE_MAP = {
+    "none": 0,
+    "off": 0,
+    "false": 0,
+    "0": 0,
+    "vh_res_w2": 1,
+    "on": 1,
+    "true": 1,
+    "1": 1,
+}
 
 
 @contextlib.contextmanager
@@ -134,6 +145,7 @@ def _bind_v7_api(c_lib):
             ci,
         ),
         "ldft_gto_set_v72_xc": ([vp, cd, cd, ci], ci),
+        "ldft_gto_set_v8_xc": ([vp, cd, cd, ci, cd], ci),
         "ldft_gto_v72_corr": (
             [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
@@ -142,12 +154,20 @@ def _bind_v7_api(c_lib):
             [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
+        "ldft_gto_v8_corr_uks": (
+            [vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, ci, dp, dp],
+            ci,
+        ),
         "ldft_gto_thc_v72_corr": (
             [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
             ci,
         ),
         "ldft_gto_thc_v72_corr_uks": (
             [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, dp],
+            ci,
+        ),
+        "ldft_gto_thc_v8_corr_uks": (
+            [vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, ci, ci, dp, ci, dp, dp, dp, ci, cd, cd, cd, dp, dp, ci, ci, ci, cd, ci, dp, ci, dp, dp],
             ci,
         ),
         "ldft_gto_v72_nmr_response": (
@@ -377,7 +397,7 @@ def _resolve_fxc_mode(mode) -> int:
     return _FXC_MODE_MAP[key]
 
 
-_MR_MODE_SET = ("diff", "ring", "ring_diff", "none")
+_MR_MODE_SET = ("diff", "ring", "ring_diff", "log_rpa", "none")
 
 
 def _resolve_mr_mode(mode: str) -> str:
@@ -387,8 +407,25 @@ def _resolve_mr_mode(mode: str) -> str:
     return key
 
 
+def _resolve_sosex_mode(mode) -> int:
+    if isinstance(mode, bool):
+        return 1 if mode else 0
+    if isinstance(mode, (int, np.integer)):
+        if int(mode) not in (0, 1):
+            raise ValueError(f"Invalid unpaired_sosex int: {mode!r}; expected 0 or 1")
+        return int(mode)
+    key = str(mode).strip().lower()
+    if key not in _SOSEX_MODE_MAP:
+        raise ValueError(f"Invalid unpaired_sosex={mode!r}; expected 'none'/'off' or 'vh_res_w2'/True")
+    return _SOSEX_MODE_MAP[key]
+
+
 def _mr_mode_to_c_int(mr_mode: str) -> int:
-    return _V72_MR_MODE_RING_DIFF if mr_mode == "ring_diff" else _V72_MR_MODE_LEGACY
+    if mr_mode == "log_rpa":
+        return _V72_MR_MODE_LOG_RPA
+    if mr_mode == "ring_diff":
+        return _V72_MR_MODE_RING_DIFF
+    return _V72_MR_MODE_LEGACY
 
 
 def _resolve_use_thc(use_thc) -> str:
@@ -412,6 +449,7 @@ def _pack_corr_out(out_e: np.ndarray, out_t: np.ndarray) -> dict[str, float]:
         ec_os_hi=float(out_e[3]),
         ec_os_lo=float(out_e[4]),
         x_min=float(out_e[5]),
+        ec_sosex=float(out_e[6]) if out_e.size >= 7 else 0.0,
         t_grid=float(out_t[0]),
         t_bia=float(out_t[1]),
         t_dyson=float(out_t[2]),
@@ -590,6 +628,8 @@ def _v7_corr_uks(
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
+    s_ao: np.ndarray | None = None,
+    sosex_mode: int = 0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -603,8 +643,48 @@ def _v7_corr_uks(
     p = np.ascontiguousarray(pts, dtype=np.float64)
     om = np.ascontiguousarray(omegas, dtype=np.float64)
     wt = np.ascontiguousarray(weights, dtype=np.float64)
-    out_e = np.zeros(6, dtype=np.float64)
+    out_e = np.zeros(7, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(sosex_mode) != 0:
+        fn = getattr(c_lib, "ldft_gto_v8_corr_uks", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_v8_corr_uks is not compiled in this libloupdft.so")
+        s_f = None if s_ao is None else np.asfortranarray(s_ao, dtype=np.float64)
+        rc = fn(
+            fit_j._h,
+            _opt_ptr(coa_f),
+            int(coa_f.shape[1]),
+            int(ncore_a),
+            _opt_ptr(cva_f),
+            int(cva_f.shape[1]),
+            _opt_ptr(eoa),
+            _opt_ptr(eva),
+            _opt_ptr(cob_f),
+            int(cob_f.shape[1]),
+            int(ncore_b),
+            _opt_ptr(cvb_f),
+            int(cvb_f.shape[1]),
+            _opt_ptr(eob),
+            _opt_ptr(evb),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _opt_ptr(s_f),
+            int(sosex_mode),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_v8_corr_uks")
+        return _pack_corr_out(out_e, out_t)
     if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
         fn = getattr(c_lib, "ldft_gto_v72_corr_uks", None)
         if fn is None:
@@ -790,6 +870,8 @@ def _thc_v7_corr_uks(
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
+    s_ao: np.ndarray | None = None,
+    sosex_mode: int = 0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -803,8 +885,49 @@ def _thc_v7_corr_uks(
     p = np.ascontiguousarray(pts, dtype=np.float64)
     om = np.ascontiguousarray(omegas, dtype=np.float64)
     wt = np.ascontiguousarray(weights, dtype=np.float64)
-    out_e = np.zeros(6, dtype=np.float64)
+    out_e = np.zeros(7, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
+    if int(sosex_mode) != 0:
+        fn = getattr(c_lib, "ldft_gto_thc_v8_corr_uks", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_thc_v8_corr_uks is not compiled in this libloupdft.so")
+        s_f = None if s_ao is None else np.asfortranarray(s_ao, dtype=np.float64)
+        rc = fn(
+            fit_j._h,
+            thc_j._require_handle(),
+            _opt_ptr(coa_f),
+            int(coa_f.shape[1]),
+            int(ncore_a),
+            _opt_ptr(cva_f),
+            int(cva_f.shape[1]),
+            _opt_ptr(eoa),
+            _opt_ptr(eva),
+            _opt_ptr(cob_f),
+            int(cob_f.shape[1]),
+            int(ncore_b),
+            _opt_ptr(cvb_f),
+            int(cvb_f.shape[1]),
+            _opt_ptr(eob),
+            _opt_ptr(evb),
+            _ptr(p),
+            int(p.shape[0]),
+            float(omega_lo),
+            float(omega_hi),
+            float(sigma2),
+            _ptr(om),
+            _ptr(wt),
+            int(om.size),
+            int(ozaki_slices),
+            int(fxc_mode),
+            float(pgg_rho_cut),
+            int(mr_mode_int),
+            _opt_ptr(s_f),
+            int(sosex_mode),
+            _ptr(out_e),
+            _ptr(out_t),
+        )
+        _check_v7(rc, c_lib, "ldft_gto_thc_v8_corr_uks")
+        return _pack_corr_out(out_e, out_t)
     if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
         fn = getattr(c_lib, "ldft_gto_thc_v72_corr_uks", None)
         if fn is None:
@@ -938,6 +1061,7 @@ class TenXCV7Result:
     mo_energy: Any
     mo_coeff: Any
     timings: dict
+    e_c_sosex: float = 0.0
 
 
 class TenXCV7:
@@ -955,6 +1079,8 @@ class TenXCV7:
         sigma2: float = 4.0,
         mr_mode: str = "diff",
         alpha_mr_ring: float = 1.0,
+        mr_beta: float = 1.0,
+        unpaired_sosex: str | bool | int = "none",
         fxc_mode: str | int = "iso_pgg",
         pgg_rho_cut: float = 1e-6,
         auxbasis: str | None = None,
@@ -991,6 +1117,8 @@ class TenXCV7:
         self.alpha_mr_ring = float(alpha_mr_ring)
         if not np.isfinite(self.alpha_mr_ring) or self.alpha_mr_ring < 0.0:
             raise ValueError(f"alpha_mr_ring must be finite and >= 0.0, got {alpha_mr_ring!r}")
+        self.mr_beta = float(mr_beta)
+        self.unpaired_sosex = "vh_res_w2" if _resolve_sosex_mode(unpaired_sosex) == 1 else "none"
         self.delta_srx = float(delta_srx)
         self.omega_f = float(omega_f)
         if not np.isfinite(self.delta_srx) or not np.isfinite(self.omega_f):
@@ -1002,6 +1130,7 @@ class TenXCV7:
             raise ValueError(f"srx_fit_mode must be 'direct' or 'dense', got {srx_fit_mode!r}")
         self.srx_fit_mode = srx_mode
         self._validate_sigma2_consistency()
+        self._validate_mr_beta_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
         self.auxbasis = auxbasis
@@ -1161,6 +1290,56 @@ class TenXCV7:
         defaults.update(kwargs)
         return cls(mol, **defaults)
 
+    @classmethod
+    def v8(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v8 (universal molecular functional: Log-RPA OS-MR + virtual-hole LR-AC-SOSEX + Iso-PGG).
+
+        Combines strictly-concave cross-spin Log-RPA opposite-spin mid-range correlation
+        (mr_beta=0.85, zero sigma^2, universal beta-scaled 3D-UEG complement; Perdew & Wang,
+        PRB 45, 13244 (1992); Wang & Perdew, PRB 43, 8911 (1991); Toulouse, Colonna & Savin,
+        PRA 70, 062505 (2004)) with strict O(N^3) symmetric virtual-hole unpaired-spin
+        LR-AC-SOSEX (unpaired_sosex='vh_res_w2'; Gruneis et al., JCP 131, 154115 (2009);
+        Amos & Hall, Proc. R. Soc. A 263, 483 (1961)) and Iso-PGG LR response
+        (Petersilka, Gossmann & Gross, PRL 76, 1212 (1996)).
+        """
+        defaults: dict[str, Any] = dict(
+            a_sr=0.40,
+            omega_x=0.35,
+            omega_lo=0.45,
+            omega_hi=2.60,
+            c_mr_os=1.0,
+            sigma2=0.0,
+            mr_mode="log_rpa",
+            mr_beta=0.85,
+            unpaired_sosex="vh_res_w2",
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
+    @classmethod
+    def v8_tm(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v8-TM (3d transition-metal specialist: canonical mr_beta=1.00 Log-RPA OS-MR + 1A-i).
+
+        Uses canonical mr_beta=1.00 strictly-concave Log-RPA OS-MR screening with a_sr=0.45,
+        omega_x=0.28, unpaired_sosex='vh_res_w2', and Iso-PGG LR response for high-spin/low-spin
+        and ligand-dissociation accuracy across 3d transition-metal complexes.
+        """
+        defaults: dict[str, Any] = dict(
+            a_sr=0.45,
+            omega_x=0.28,
+            omega_lo=0.45,
+            omega_hi=2.60,
+            c_mr_os=1.0,
+            sigma2=0.0,
+            mr_mode="log_rpa",
+            mr_beta=1.00,
+            unpaired_sosex="vh_res_w2",
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
     def _validate_sigma2_consistency(self) -> None:
         """Lock sigma2 == 4.0 when v7-diff MR complement is active so SCF, post-SCF, grad, and NMR never diverge."""
         if (
@@ -1172,8 +1351,14 @@ class TenXCV7:
             raise ValueError(
                 f"TenXCV7 mr_mode='diff' UEG complement in xc_sr_v7.hpp is matched exclusively to "
                 f"sigma2={V7_DIFF_SIGMA2} (Shee et al., JPCL 12, 12084 (2021)), got sigma2={self.sigma2!r}. "
-                f"Use sigma2={V7_DIFF_SIGMA2}, mr_mode='none', or mr_mode='ring'/'ring_diff'."
+                f"Use sigma2={V7_DIFF_SIGMA2}, mr_mode='none', or mr_mode='ring'/'ring_diff'/'log_rpa'."
             )
+
+    def _validate_mr_beta_consistency(self) -> None:
+        """Guard universal Log-RPA mr_beta > 0 so SCF xc_sr_v7 and post-SCF/response kernels never diverge."""
+        if self.mr_mode == "log_rpa":
+            if not np.isfinite(self.mr_beta) or self.mr_beta <= 0.0:
+                raise ValueError(f"TenXCV7 mr_mode='log_rpa' requires finite mr_beta > 0.0, got {self.mr_beta!r}")
 
     @property
     def _two_scale_active(self) -> bool:
@@ -1188,39 +1373,60 @@ class TenXCV7:
         return self.mr_mode == "ring_diff" and self.c_mr_os != 0.0 and self.omega_hi > self.omega_lo
 
     @property
+    def _mr_log_rpa_active(self) -> bool:
+        return self.mr_mode == "log_rpa" and self.c_mr_os != 0.0 and self.omega_hi > self.omega_lo
+
+    @property
+    def sosex_mode(self) -> int:
+        return _resolve_sosex_mode(getattr(self, "unpaired_sosex", "none"))
+
+    @property
     def _v72_mr_mode_int(self) -> int:
-        return _V72_MR_MODE_RING_DIFF if self.mr_mode == "ring_diff" else _V72_MR_MODE_LEGACY
+        if self.mr_mode == "log_rpa":
+            return _V72_MR_MODE_LOG_RPA
+        if self.mr_mode == "ring_diff":
+            return _V72_MR_MODE_RING_DIFF
+        return _V72_MR_MODE_LEGACY
 
     def _sync_v72_xc(self, fit: DensityFit | None = None) -> None:
-        """Apply opt-in TenXC v7.2 XC state (two-scale SR exchange + ring_diff complement) on `fit`."""
+        """Apply opt-in TenXC v7.2/v8 XC state (two-scale SR exchange + ring_diff/log_rpa complement) on `fit`."""
+        self._validate_mr_beta_consistency()
         target = self.fit_j if fit is None else fit
         if target is None:
             return
         dx = self.delta_srx if self._two_scale_active else 0.0
         omf = self.omega_f if self._two_scale_active else 0.0
-        mr_i = self._v72_mr_mode_int if self._mr_ring_diff_active else _V72_MR_MODE_LEGACY
-        target.set_v72_xc(dx, omf, mr_i)
+        if self._mr_log_rpa_active:
+            target.set_v8_xc(dx, omf, _V72_MR_MODE_LOG_RPA, self.mr_beta)
+        elif self._mr_ring_diff_active:
+            target.set_v72_xc(dx, omf, _V72_MR_MODE_RING_DIFF)
+        else:
+            target.set_v72_xc(dx, omf, _V72_MR_MODE_LEGACY)
 
     @property
     def _xc_omega_hi(self) -> float:
-        """Signed omega_c_hi passed to xc_sr_v7 kernels (>0 diff/ring_diff, <0 MR-OS-Ring, 0 none)."""
+        """Signed omega_c_hi passed to xc_sr_v7 kernels (>0 diff/ring_diff/log_rpa, <0 MR-OS-Ring, 0 none)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return -abs(self.omega_hi) if self._mr_ring_active else 0.0
         if self.mr_mode == "ring_diff":
             return abs(self.omega_hi) if self._mr_ring_diff_active else 0.0
+        if self.mr_mode == "log_rpa":
+            return abs(self.omega_hi) if self._mr_log_rpa_active else 0.0
         return abs(self.omega_hi)
 
     @property
     def _xc_c_mr_os(self) -> float:
-        """Coupling parameter passed as c_mr_os to xc_sr_v7 kernels (c_mr_os for diff/ring_diff, alpha for ring)."""
+        """Coupling parameter passed as c_mr_os to xc_sr_v7 kernels (c_mr_os for diff/ring_diff/log_rpa, alpha for ring)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return self.alpha_mr_ring if self._mr_ring_active else 0.0
         if self.mr_mode == "ring_diff":
             return self.c_mr_os if self._mr_ring_diff_active else 0.0
+        if self.mr_mode == "log_rpa":
+            return self.c_mr_os if self._mr_log_rpa_active else 0.0
         return self.c_mr_os
 
     @property
@@ -1232,26 +1438,33 @@ class TenXCV7:
             return abs(self.omega_hi) if self._mr_ring_active else 0.0
         if self.mr_mode == "ring_diff":
             return abs(self.omega_hi) if self._mr_ring_diff_active else 0.0
+        if self.mr_mode == "log_rpa":
+            return abs(self.omega_hi) if self._mr_log_rpa_active else 0.0
         return abs(self.omega_hi)
 
     @property
     def _corr_sigma2(self) -> float:
-        """Signed sigma2 passed to post-SCF RI/THC/NMR correlation kernels (>0 diff, -alpha ring, 0 ring_diff/none)."""
+        """Parameter passed in sigma2 slot to post-SCF RI/THC/NMR kernels (>0 diff, -alpha ring, mr_beta log_rpa, 0 ring_diff/none)."""
         if self._mr_ring_active:
             return -abs(self.alpha_mr_ring)
+        if self.mr_mode == "log_rpa":
+            self._validate_mr_beta_consistency()
+            return self.mr_beta
         if self.mr_mode == "ring_diff" or self.mr_mode == "none":
             return 0.0
         return self.sigma2
 
     @property
     def _corr_mr_weight(self) -> float:
-        """Weight multiplying corr['ec_mr_os'] in e_tot (c_mr_os for diff/ring_diff, 1.0 for ring, 0.0 for none)."""
+        """Weight multiplying corr['ec_mr_os'] in e_tot (c_mr_os for diff/ring_diff/log_rpa, 1.0 for ring, 0.0 for none)."""
         if self.mr_mode == "none" or self.omega_hi <= 0.0:
             return 0.0
         if self.mr_mode == "ring":
             return 1.0 if self._mr_ring_active else 0.0
         if self.mr_mode == "ring_diff":
             return self.c_mr_os if self._mr_ring_diff_active else 0.0
+        if self.mr_mode == "log_rpa":
+            return self.c_mr_os if self._mr_log_rpa_active else 0.0
         return self.c_mr_os
 
     def _shutdown_grid_futures(self) -> None:
@@ -3211,6 +3424,7 @@ class TenXCV7:
             ec_os_hi=0.0,
             ec_os_lo=0.0,
             x_min=0.0,
+            ec_sosex=0.0,
             t_grid=0.0,
             t_bia=0.0,
             t_dyson=0.0,
@@ -3338,6 +3552,8 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                s_ao=self._ovlp if self.sosex_mode != 0 else None,
+                                sosex_mode=self.sosex_mode,
                             )
                             thc_info = thc_j.info_ex()
                     else:
@@ -3365,6 +3581,8 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                s_ao=self._ovlp if self.sosex_mode != 0 else None,
+                                sosex_mode=self.sosex_mode,
                             )
                 else:
                     corr = dict(empty_corr)
@@ -3417,7 +3635,7 @@ class TenXCV7:
             scf_grad_max=float(self.last_scf_grad_max),
         )
 
-        e_tot = e_scf + corr["ec_dyson"] + self._corr_mr_weight * corr["ec_mr_os"]
+        e_tot = e_scf + corr["ec_dyson"] + corr["ec_sosex"] + self._corr_mr_weight * corr["ec_mr_os"]
         self.e_scf = e_scf
         self.e_tot = e_tot
         self.result = TenXCV7Result(
@@ -3435,6 +3653,7 @@ class TenXCV7:
             mo_energy=mo_e,
             mo_coeff=mo_c,
             timings=timings,
+            e_c_sosex=corr["ec_sosex"],
         )
         return self.result
 

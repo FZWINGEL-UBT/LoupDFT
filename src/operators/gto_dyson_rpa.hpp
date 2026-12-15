@@ -26,7 +26,13 @@ enum DysonFxcMode : int {
 enum MrCorrMode : int {
   kMrLegacy = 0,     // Legacy signed-sigma2 dispatch (>0: sigma^2-OS-MP2 diff, <0: R_OS(alpha*(V_hi - V_lo)), 0: none)
   kMrRingDiff = 3,   // TenXC v7.2 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
-  kMrLogRpa = 4,     // TenXC v8 Log-RPA OS-MR: (1/(2 s^2)) Tr[ln(1+s*M)-s*M], s = 0.5*mr_beta, M = V^{1/2} Pi_tot V^{1/2}
+  kMrLogRpa = 4,     // TenXC v8: strictly-concave cross-spin Log-RPA OS-MR diff (sigma2 carries mr_beta > 0)
+};
+
+// TenXC v8 open-shell unpaired-spin LR-AC-SOSEX modes (exact 0.0 on RKS, 1e, and He2+; strictly O(N^3)).
+enum SosexV8Mode : int {
+  kSosexNone = 0,     // Off (legacy v7 / v7.2)
+  kSosexVhResW2 = 1,  // Symmetric virtual-hole LR-AC-SOSEX with Iso-PGG residual K_{ss}^{res} = V_LR + F_{x,s}^{Iso-PGG}
 };
 
 // Unified C^inf shifted-SiLU rALDA positive-part smoother shared identically by energy (dyson_f_scalar)
@@ -44,9 +50,10 @@ constexpr double kDysonSmoothShift = 42.0 * kDysonSmoothEps;
 struct DysonV7Result {
   double ec_drpa = 0.0;    // Long-range dRPA correlation energy at omega_lo (Eh)
   double ec_dyson = 0.0;   // Analytic-Nlam=0 Dyson LR-RPA + F_xc correlation energy at omega_lo (Eh)
-  double ec_mr_os = 0.0;   // Mid-range opposite-spin term: sigma^2-OS-MP2 diff (sigma2>0) or MR-OS-Ring (sigma2<0) (Eh)
-  double ec_os_hi = 0.0;   // OS-MP2(omega_hi) [sigma2>0] or dRPA(alpha*V_mr, Pi_tot) [sigma2<0] (Eh)
-  double ec_os_lo = 0.0;   // OS-MP2(omega_lo) [sigma2>0] or dRPA(alpha*V_mr, Pi_a)+dRPA(alpha*V_mr, Pi_b) [sigma2<0] (Eh)
+  double ec_mr_os = 0.0;   // Mid-range opposite-spin term: sigma^2-OS-MP2, MR-OS-Ring, ring_diff, or Log-RPA (Eh)
+  double ec_os_hi = 0.0;   // OS(omega_hi) term (Eh)
+  double ec_os_lo = 0.0;   // OS(omega_lo) term (Eh)
+  double ec_sosex = 0.0;   // TenXC v8 unpaired-spin virtual-hole LR-AC-SOSEX energy (Eh; exact 0 on RKS)
   double x_min = 0.0;      // Minimum eigenvalue of X(iw) before rALDA floor / Stoner guard
   double t_grid = 0.0;     // Wall time (s) building auxiliary-projected F_xc kernel on GPU
   double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor (or THC X_o/X_v)
@@ -153,7 +160,8 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                              const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg,
-                             double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
+                             double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy, const double* s_ao = nullptr,
+                             int sosex_mode = kSosexNone);
 
 // Strict O(N^3), O(N^2)-VRAM AO-LS-THC TenXC v7 post-SCF correlation (RKS & UKS) reusing thc_j built on fit_j:
 //   - Never allocates the O(N^3) B^J_{P, ia} tensor.
@@ -172,6 +180,7 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
                               const double* cv_b, int nvirtb, const double* eps_ob_act, const double* eps_vb,
                               const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                               const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
-                              int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
+                              int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy,
+                              const double* s_ao = nullptr, int sosex_mode = kSosexNone);
 
 }  // namespace ldft::gto

@@ -792,6 +792,8 @@ def giao_shielding(
         raise ValueError(
             f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', 'log_rpa', or 'none'"
         )
+    if hasattr(tx, "_validate_mr_beta_consistency"):
+        tx._validate_mr_beta_consistency()
     alpha_mr_ring = float(getattr(tx, "alpha_mr_ring", 1.0))
     mr_beta = float(getattr(tx, "mr_beta", 1.0))
     if mr_mode == "log_rpa" and not (mr_beta > 0.0):

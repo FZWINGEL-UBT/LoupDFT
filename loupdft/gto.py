@@ -954,6 +954,23 @@ class DensityFit:
             c_lib._ldft_v72_xc_bound = True
         check(fn(self._h, float(x_sr2_scale), float(omega_x2), int(mr_mode_xc)))
 
+    def set_v8_xc(self, x_sr2_scale=0.0, omega_x2=0.0, mr_mode_xc=0, mr_beta=1.0):
+        """Configure TenXC v8 XC extensions (two-scale SR exchange, ring_diff, or universal Log-RPA mr_beta > 0)."""
+        import ctypes
+        from ._lib import check, lib
+        c_lib = lib()
+        fn = getattr(c_lib, "ldft_gto_set_v8_xc", None)
+        if fn is None:
+            if int(mr_mode_xc) == 4:
+                raise NotImplementedError("ldft_gto_set_v8_xc is not compiled in this libloupdft.so")
+            self.set_v72_xc(x_sr2_scale, omega_x2, mr_mode_xc)
+            return
+        if not getattr(c_lib, "_ldft_v8_xc_bound", False):
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_double]
+            fn.restype = ctypes.c_int
+            c_lib._ldft_v8_xc_bound = True
+        check(fn(self._h, float(x_sr2_scale), float(omega_x2), int(mr_mode_xc), float(mr_beta)))
+
     def set_j_mode(self, mode):
         """LDF direct J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J."""
         from ._lib import check, lib

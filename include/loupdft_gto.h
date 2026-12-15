@@ -689,10 +689,14 @@ int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
                                  double* m_k_aux, double* l_j_aux, double* grad_df_ao, double* grad_df_aux,
                                  double* grad_thc_atoms, double* out_e);
 
-/* TenXC v7.2 opt-in physics extensions (two-scale SR exchange + ring_diff mid-range correlation):
+/* TenXC v7.2 / v8 opt-in physics extensions (two-scale SR exchange + ring_diff / log_rpa OS-MR + 1A-i SOSEX):
  * - ldft_gto_set_v72_xc configures opt-in (x_sr2_scale, omega_x2, mr_mode_xc) applied by all ldft_gto_*_v7 grid calls.
- * - ldft_gto_*_v72* forward explicit mr_mode (0=legacy v7 signed sigma2, 3=ring_diff) with zero ABI change to v7 APIs. */
+ * - ldft_gto_set_v8_xc additionally sets mr_beta > 0 for mr_mode_xc == 4 (Log-RPA OS-MR).
+ * - ldft_gto_*_v72* forward explicit mr_mode (0=legacy v7 signed sigma2, 3=ring_diff, 4=log_rpa with mr_beta in sigma2)
+ *   with zero ABI change to existing v7/v7.2 APIs.
+ * - ldft_gto_[thc_]v8_corr_uks additionally accept s_ao + sosex_mode (0=none, 1=vh_res_w2) and write out_e[6] = ec_sosex. */
 int ldft_gto_set_v72_xc(ldft_gto* g, double x_sr2_scale, double omega_x2, int mr_mode_xc);
+int ldft_gto_set_v8_xc(ldft_gto* g, double x_sr2_scale, double omega_x2, int mr_mode_xc, double mr_beta);
 int ldft_gto_v72_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                      const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
                      double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
@@ -703,6 +707,13 @@ int ldft_gto_v72_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, 
                          const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
                          double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
                          int fxc_mode, double pgg_rho_cut, int mr_mode, double* out_e, double* out_t);
+int ldft_gto_v8_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
+                         int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
+                         int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
+                         const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
+                         double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
+                         int fxc_mode, double pgg_rho_cut, int mr_mode, const double* s_ao, int sosex_mode,
+                         double* out_e, double* out_t);
 int ldft_gto_thc_v72_corr(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
                          const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
                          const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
@@ -715,6 +726,13 @@ int ldft_gto_thc_v72_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
                              int mr_mode, double* out_e, double* out_t);
+int ldft_gto_thc_v8_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_full, int nocca_full, int ncore_a,
+                             const double* cv_a, int nvirta, const double* eps_oa_act, const double* eps_va,
+                             const double* co_b_full, int noccb_full, int ncore_b, const double* cv_b, int nvirtb,
+                             const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
+                             double omega_lo, double omega_hi, double sigma2, const double* omegas,
+                             const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
+                             int mr_mode, const double* s_ao, int sosex_mode, double* out_e, double* out_t);
 int ldft_gto_v72_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                              const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
                              const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
