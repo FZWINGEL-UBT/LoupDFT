@@ -182,9 +182,9 @@ int potrf_real(Device& dev, double* a, int n) {
 void potrs_right_real(Device& dev, const double* u, int n, int m, double* b) {
   if (n <= 0 || m <= 0) return;
   const double one = 1.0;
-  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.blas(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_none,
+  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.solver(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_none,
                                     rocblas_diagonal_non_unit, m, n, &one, u, n, b, m));
-  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.blas(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_transpose,
+  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.solver(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_transpose,
                                     rocblas_diagonal_non_unit, m, n, &one, u, n, b, m));
 }
 
