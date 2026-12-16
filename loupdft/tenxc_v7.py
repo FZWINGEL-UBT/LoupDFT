@@ -1062,6 +1062,8 @@ class TenXCV7Result:
     mo_coeff: Any
     timings: dict
     e_c_sosex: float = 0.0
+    e_solv: float = 0.0
+    e_emb: float = 0.0
 
 
 class TenXCV7:
@@ -1103,6 +1105,8 @@ class TenXCV7:
         delta_srx: float = 0.0,
         omega_f: float = 0.0,
         srx_fit_mode: str = "direct",
+        solvent=None,
+        embedding=None,
     ):
         self.mol = mol
         self.a_sr = float(a_sr)
@@ -1154,6 +1158,10 @@ class TenXCV7:
         self.use_thc = _resolve_use_thc(use_thc)
         self.unrestricted = (mol.spin != 0) if unrestricted is None else bool(unrestricted)
         self.for_response = bool(for_response)
+        self.solvent = solvent
+        self.embedding = embedding
+        self._last_e_solv: float = 0.0
+        self._last_e_emb: float = 0.0
 
         self.auxmol_j = None
         self.auxmol_x = None
@@ -1534,6 +1542,11 @@ class TenXCV7:
     @property
     def grids(self):
         return self._ensure_scf_grids()
+
+    @property
+    def auxmol(self):
+        """Alias for ``auxmol_j`` so ``Embedding`` far-field RI binds directly to ``TenXCV7``."""
+        return self.auxmol_j
 
     @grids.setter
     def grids(self, val):
@@ -2256,6 +2269,10 @@ class TenXCV7:
             t_fj0 = time.perf_counter()
             self._build_fit_j(for_response=self.for_response)
             self._build_timings["t_fit_j"] = time.perf_counter() - t_fj0
+            if self.solvent is not None:
+                self.solvent.bind(self)
+            if self.embedding is not None:
+                self.embedding.bind(self)
 
             t_fx0 = time.perf_counter()
             self._build_fit_x(for_response=self.for_response)
@@ -2540,13 +2557,32 @@ class TenXCV7:
             vxc = self._vref[0] + vxc
         prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
+        e_solv = 0.0
+        e_emb = 0.0
+        v_env = None
+        if self.solvent is not None:
+            es, vs = self.solvent.energy_vmat(dm, is_final=False)
+            e_solv = float(es)
+            v_env = np.asarray(vs, dtype=np.float64)
+        if self.embedding is not None:
+            ee, ve = self.embedding.energy_vmat(dm, is_final=False)
+            e_emb = float(ee)
+            ve_arr = np.asarray(ve, dtype=np.float64)
+            v_env = ve_arr if v_env is None else (v_env + ve_arr)
+        self._last_e_solv = e_solv
+        self._last_e_emb = e_emb
+
         f = self._hcore + j_mat - k_eff + vxc
+        if v_env is not None:
+            f = f + v_env
         e_scf = (
             self._enuc
             + float(np.einsum("ij,ji->", dm, self._hcore))
             + 0.5 * float(np.einsum("ij,ji->", dm, j_mat))
             - 0.5 * float(np.einsum("ij,ji->", dm, k_eff))
             + e_xc
+            + e_solv
+            + e_emb
         )
         return f, e_scf, e_xc, dm
 
@@ -2650,8 +2686,26 @@ class TenXCV7:
             vb_xc = self._vref_uks[1] + vb_xc
         prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
+        e_solv = 0.0
+        e_emb = 0.0
+        v_env = None
+        if self.solvent is not None:
+            es, vs = self.solvent.energy_vmat(dmt, is_final=False)
+            e_solv = float(es)
+            v_env = np.asarray(vs, dtype=np.float64)
+        if self.embedding is not None:
+            ee, ve = self.embedding.energy_vmat(dmt, is_final=False)
+            e_emb = float(ee)
+            ve_arr = np.asarray(ve, dtype=np.float64)
+            v_env = ve_arr if v_env is None else (v_env + ve_arr)
+        self._last_e_solv = e_solv
+        self._last_e_emb = e_emb
+
         fa = self._hcore + j_mat - ka_eff + va_xc
         fb = self._hcore + j_mat - kb_eff + vb_xc
+        if v_env is not None:
+            fa = fa + v_env
+            fb = fb + v_env
         e_scf = (
             self._enuc
             + float(np.einsum("ij,ji->", dmt, self._hcore))
@@ -2659,6 +2713,8 @@ class TenXCV7:
             - 0.5 * float(np.einsum("ij,ji->", dma, ka_eff))
             - 0.5 * float(np.einsum("ij,ji->", dmb, kb_eff))
             + e_xc
+            + e_solv
+            + e_emb
         )
         return fa, fb, e_scf, e_xc, dma, dmb
 
@@ -2943,6 +2999,17 @@ class TenXCV7:
             f, e_scf, e_xc, dm_f = self._fock_rks(c[:, :nocc])
             fds = f @ (dm_f @ self._ovlp)
             gmax = float(np.max(np.abs(fds - fds.T)))
+        # Finalize solvent/embedding state at converged density (includes SMD non-electrostatic e_cds & polarizer final).
+        if self.solvent is not None or self.embedding is not None:
+            dm_fin = 2.0 * (c[:, :nocc] @ c[:, :nocc].T)
+            if self.solvent is not None:
+                es_fin, _ = self.solvent.energy_vmat(dm_fin, is_final=True)
+                e_scf += float(es_fin) - self._last_e_solv
+                self._last_e_solv = float(es_fin)
+            if self.embedding is not None:
+                ee_fin, _ = self.embedding.energy_vmat(dm_fin, is_final=True)
+                e_scf += float(ee_fin) - self._last_e_emb
+                self._last_e_emb = float(ee_fin)
         f_mo = c.T @ f @ c
         eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
         if nocc < self.mol.nao:
@@ -3175,6 +3242,19 @@ class TenXCV7:
             fads = fa @ (dma_f @ self._ovlp)
             fbds = fb @ (dmb_f @ self._ovlp)
             gmax = max(float(np.max(np.abs(fads - fads.T))), float(np.max(np.abs(fbds - fbds.T))))
+        # Finalize solvent/embedding state at converged density (includes SMD non-electrostatic e_cds & polarizer final).
+        if self.solvent is not None or self.embedding is not None:
+            dma_fin = ca[:, :na] @ ca[:, :na].T if na > 0 else np.zeros((nao, nao), dtype=np.float64)
+            dmb_fin = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
+            dmt_fin = dma_fin + dmb_fin
+            if self.solvent is not None:
+                es_fin, _ = self.solvent.energy_vmat(dmt_fin, is_final=True)
+                e_scf += float(es_fin) - self._last_e_solv
+                self._last_e_solv = float(es_fin)
+            if self.embedding is not None:
+                ee_fin, _ = self.embedding.energy_vmat(dmt_fin, is_final=True)
+                e_scf += float(ee_fin) - self._last_e_emb
+                self._last_e_emb = float(ee_fin)
         ca = ca.copy()
         cb = cb.copy()
         eps_a = eps_a.copy()
@@ -3325,6 +3405,11 @@ class TenXCV7:
         """Compatibility wrapper returning True iff `_select_corr_backend` selects AO-LS-THC."""
         return self._select_corr_backend(nocc_act, nvirt_act) == "thc"
 
+    @property
+    def fit(self):
+        """Alias for fit_j so ImplicitSolvent and Embedding interoperate with TenXCV7."""
+        return self.fit_j
+
     def make_rdm1(self) -> np.ndarray:
         """Return converged AO 1-RDM: (nao, nao) for RKS or (2, nao, nao) [dm_a, dm_b] for UKS."""
         if self.mo_coeff is None:
@@ -3384,6 +3469,8 @@ class TenXCV7:
             mo_energy=mo_e,
             mo_coeff=mo_c,
             timings=dict(t_build=self._t_build, t_scf=t_scf, t_grid=0.0, t_bia=0.0, t_dyson=0.0, t_mros=0.0),
+            e_solv=self._last_e_solv,
+            e_emb=self._last_e_emb,
         )
         return e_scf
 
@@ -3673,6 +3760,8 @@ class TenXCV7:
             mo_coeff=mo_c,
             timings=timings,
             e_c_sosex=corr["ec_sosex"],
+            e_solv=self._last_e_solv,
+            e_emb=self._last_e_emb,
         )
         return self.result
 

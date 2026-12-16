@@ -833,9 +833,38 @@ def giao_shielding(
     tol = float(tol)
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-8 else "0") != "0"
 
+    solvent = getattr(tx, "solvent", None)
+    embedding = getattr(tx, "embedding", None)
+    if solvent is not None and getattr(solvent, "_engine", None) is None:
+        solvent.bind(tx)
+    if embedding is not None and getattr(embedding, "_engine", None) is None:
+        embedding.bind(tx)
+    emb_has_polarizer = (embedding is not None and getattr(embedding, "polarizer", None) is not None)
+    emb_has_pe = (
+        embedding is not None
+        and not emb_has_polarizer
+        and getattr(embedding, "polarizabilities", None) is not None
+    )
+    has_env_resp = (solvent is not None) or emb_has_pe or emb_has_polarizer
+    c_ext_far = embedding.far_field_cfit(dm0) if embedding is not None else None
+    dm0_norm = max(float(np.linalg.norm(dm0)), 1.0)
+    polar_fd_rel = 1.0e-3
+    v_solv_0 = h1_solv_0 = None
+    v_emb_0 = h1_emb_0 = None
+
     # ---- Step 1: GKS GIAO integrals, magnetic CPHF, and exact first-order orbitals C^(1),x ----
     t0 = time.perf_counter()
     h1_1e, s1 = _one_electron_giao_fields(mol, fit_j)
+    if solvent is not None:
+        _, v_s0 = solvent.energy_vmat(dm0, is_final=True)
+        v_solv_0 = np.asarray(v_s0, dtype=np.float64)
+        h1_solv_0 = np.asarray(solvent.giao_h1(dm0), dtype=np.float64)
+        h1_1e = h1_1e + h1_solv_0
+    if embedding is not None:
+        _, v_e0 = embedding.energy_vmat(dm0, is_final=True)
+        v_emb_0 = np.asarray(v_e0, dtype=np.float64)
+        h1_emb_0 = np.asarray(embedding.giao_h1(dm0), dtype=np.float64)
+        h1_1e = h1_1e + h1_emb_0
     X_rks = np.sqrt(2.0) * Co
     ao_cap_env = {"LOUPDFT_GTO_AOCACHE_GIB": "0.5"} if not os.environ.get("LOUPDFT_GTO_AOCACHE_GIB") else {}
     with _scoped_env(ao_cap_env):
@@ -846,7 +875,7 @@ def giao_shielding(
         with _scoped_env(ao_cap_env):
             vxc1 = vxc1 + _v7_vxc_giao_current_rhs(fit_j, X_rks, l_oo, **xc_kw)
 
-    vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, need_j=True, need_k=(a_sr != 0.0))
+    vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, c_ext_far=c_ext_far, need_j=True, need_k=(a_sr != 0.0))
     h1 = h1_1e + vxc1 + vj1
     if a_sr != 0.0 and vk1_j is not None:
         h1 = h1 - 0.5 * a_sr * vk1_j
@@ -1342,6 +1371,29 @@ def giao_shielding(
         # Scale-invariant linear action required for PCG convergence when search direction ||p|| -> 1e-12
         return norm * _v7_fxc_apply_ov_right(fit_j, cx / norm, Co, 1.0e-6, **xc_kw)
 
+    def env_apply_sym(mat):
+        """Linear response d(V_solv + V_emb)/dD [mat] for a real symmetric AO density perturbation."""
+        if not has_env_resp:
+            return 0.0
+        norm = float(np.linalg.norm(mat))
+        if norm < 1e-18:
+            return np.zeros_like(mat)
+        out = np.zeros_like(mat)
+        if solvent is not None:
+            s = dm0_norm / norm
+            _, vp = solvent.energy_vmat(dm0 + s * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - v_solv_0) / s
+        if emb_has_pe:
+            s = dm0_norm / norm
+            _, vp = embedding.energy_vmat(dm0 + s * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - v_emb_0) / s
+        elif emb_has_polarizer:
+            h = polar_fd_rel * dm0_norm / norm
+            _, vp = embedding.energy_vmat(dm0 + h * mat, is_final=False)
+            _, vm = embedding.energy_vmat(dm0 - h * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - np.asarray(vm, dtype=np.float64)) / (2.0 * h)
+        return 0.5 * (out + out.T)
+
     k_chunk = max(16, min(nocc, 64))
     giao_chunk = max(8, min(nocc, 32))
 
@@ -1353,7 +1405,7 @@ def giao_shielding(
     if fit_xf is not None and delta_srx != 0.0:
         k0_unrel += 0.5 * delta_srx * _k_sym(fit_xf, d_unrel_0, max_cols=k_chunk)
     k0_unrel = 0.5 * (k0_unrel + k0_unrel.T)
-    a0_unrel = fit_j.get_j(d_unrel_0) + fxc_apply_sym(d_unrel_0) + k0_unrel
+    a0_unrel = fit_j.get_j(d_unrel_0) + fxc_apply_sym(d_unrel_0) + env_apply_sym(d_unrel_0) + k0_unrel
     a0_unrel = 0.5 * (a0_unrel + a0_unrel.T)
     rhs_z0 = -(l0_ai + 2.0 * (Cv.T @ a0_unrel @ Co))
 
@@ -1363,6 +1415,8 @@ def giao_shielding(
         dm_z = cx @ Co.T
         dm_z = dm_z + dm_z.T
         h_z_co = fit_j.get_j(dm_z) @ Co + fxc_apply_ov_right(z_mat, cx)
+        if has_env_resp:
+            h_z_co = h_z_co + env_apply_sym(dm_z) @ Co
         for fk, wk in k_fits:
             kz = fk.get_k_right([cx], anti=False)[0]
             h_z_co -= 0.5 * wk * ((kz + kz.T) @ Co)
@@ -1393,7 +1447,7 @@ def giao_shielding(
     for fk, wk in k_fits:
         kz0 = fk.get_k_right([cx_z0], anti=False)[0]
         k0_tot -= 0.5 * wk * (kz0 + kz0.T)
-    a0_tot = fit_j.get_j(d_corr_0) + fxc_apply_sym(d_corr_0) + k0_tot
+    a0_tot = fit_j.get_j(d_corr_0) + fxc_apply_sym(d_corr_0) + env_apply_sym(d_corr_0) + k0_tot
     a0_tot = 0.5 * (a0_tot + a0_tot.T)
     timings["zvec_real"] = time.perf_counter() - t0
     timings["zvec_real_iterations"] = it_z0
@@ -1442,6 +1496,22 @@ def giao_shielding(
     m0_norm = float(np.linalg.norm(d_corr_0))
     if m0_norm > 1e-18:
         a1_known += m0_norm * _v7_fxc_giao(fit_j, d_corr_0 / m0_norm, 1.0e-6, **xc_kw)
+        if solvent is not None:
+            s = dm0_norm / m0_norm
+            h1_sp = np.asarray(solvent.giao_h1(dm0 + s * d_corr_0), dtype=np.float64)
+            a1_known += (h1_sp - h1_solv_0) / s
+        if emb_has_pe:
+            s = dm0_norm / m0_norm
+            embedding.energy_vmat(dm0 + s * d_corr_0, is_final=False)
+            h1_ep = np.asarray(embedding.giao_h1(dm0 + s * d_corr_0), dtype=np.float64)
+            a1_known += (h1_ep - h1_emb_0) / s
+        elif emb_has_polarizer:
+            hp = polar_fd_rel * dm0_norm / m0_norm
+            embedding.energy_vmat(dm0 + hp * d_corr_0, is_final=False)
+            h1_ep = np.asarray(embedding.giao_h1(dm0 + hp * d_corr_0), dtype=np.float64)
+            embedding.energy_vmat(dm0 - hp * d_corr_0, is_final=False)
+            h1_em = np.asarray(embedding.giao_h1(dm0 - hp * d_corr_0), dtype=np.float64)
+            a1_known += (h1_ep - h1_em) / (2.0 * hp)
 
     # Antisymmetric M1_known exchange response
     for x in range(3):
@@ -1502,6 +1572,11 @@ def giao_shielding(
     sig_corr = (dia_corr + para_corr) * ppm
     sig_tot = sig_gks + sig_corr
     fit_j.set_v72_xc(0.0, 0.0, 0)
+    # Restore cached solvent/embedding reaction-field state to converged SCF density dm0
+    if solvent is not None and getattr(solvent, "_engine", None) is not None:
+        solvent.energy_vmat(dm0, is_final=True)
+    if embedding is not None and (emb_has_pe or emb_has_polarizer) and getattr(embedding, "_engine", None) is not None:
+        embedding.energy_vmat(dm0, is_final=True)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
 

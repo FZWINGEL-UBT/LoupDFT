@@ -867,7 +867,7 @@ def _quad_endpoint_derivs_rks(
     )
 
 
-def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
+def nuc_grad_scf(tx, *, timings: dict | None = None, return_mm: bool = False):
     """Tier-1 exact analytic GPU nuclear gradient (natm, 3) Ha/Bohr of TenXCV7 GKS-SCF energy (RKS and UKS)."""
     _validate_v7_grad(tx)
     mol = tx.mol
@@ -975,9 +975,25 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
         de += gxc
         t3 = time.perf_counter()
 
+    g_mm = None
+    if getattr(tx, "solvent", None) is not None:
+        ts = time.perf_counter()
+        g_qm_s, _ = tx.solvent.grad(tx)
+        de = de + g_qm_s
+        if timings is not None:
+            timings["grad_solvent"] = time.perf_counter() - ts
+    if getattr(tx, "embedding", None) is not None:
+        te = time.perf_counter()
+        g_qm_e, g_mm = tx.embedding.grad(tx)
+        de = de + g_qm_e
+        if timings is not None:
+            timings["grad_embedding"] = time.perf_counter() - te
+
     tx.fit_j.set_v72_xc(0.0, 0.0, 0)
     if timings is not None:
-        timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=t3 - t0)
+        timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=time.perf_counter() - t0)
+    if return_mm:
+        return de, g_mm
     return de
 
 
@@ -993,6 +1009,7 @@ def nuc_grad_correlated(
     max_cycle: int = 80,
     timings: dict | None = None,
     return_parts: bool = False,
+    return_mm: bool = False,
     verbose: bool = False,
     chunk_virt: int = 128,
 ):
@@ -1369,12 +1386,58 @@ def nuc_grad_correlated(
             fit_x.set_k_right(co)
         k_fits.append((fit_x, w_klr, use_r))
 
+    solvent = getattr(tx, "solvent", None)
+    embedding = getattr(tx, "embedding", None)
+    if solvent is not None and getattr(solvent, "_engine", None) is None:
+        solvent.bind(tx)
+    if embedding is not None and getattr(embedding, "_engine", None) is None:
+        embedding.bind(tx)
+    emb_has_polarizer = (embedding is not None and getattr(embedding, "polarizer", None) is not None)
+    emb_has_pe = (
+        embedding is not None
+        and not emb_has_polarizer
+        and getattr(embedding, "polarizabilities", None) is not None
+    )
+    has_env_resp = (solvent is not None) or emb_has_pe or emb_has_polarizer
+    dm0_norm = max(float(np.linalg.norm(dm0)), 1.0)
+    polar_fd_rel = 1.0e-3
+    v_solv_0 = None
+    v_emb_0 = None
+    if solvent is not None:
+        _, v_s0 = solvent.energy_vmat(dm0, is_final=True)
+        v_solv_0 = np.asarray(v_s0, dtype=np.float64)
+    if embedding is not None:
+        _, v_e0 = embedding.energy_vmat(dm0, is_final=True)
+        v_emb_0 = np.asarray(v_e0, dtype=np.float64)
+
+    def env_apply_sym(mat):
+        if not has_env_resp:
+            return 0.0
+        norm = float(np.linalg.norm(mat))
+        if norm < 1e-18:
+            return np.zeros_like(mat)
+        out = np.zeros_like(mat)
+        if solvent is not None:
+            s = dm0_norm / norm
+            _, vp = solvent.energy_vmat(dm0 + s * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - v_solv_0) / s
+        if emb_has_pe:
+            s = dm0_norm / norm
+            _, vp = embedding.energy_vmat(dm0 + s * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - v_emb_0) / s
+        elif emb_has_polarizer:
+            h = polar_fd_rel * dm0_norm / norm
+            _, vp = embedding.energy_vmat(dm0 + h * mat, is_final=False)
+            _, vm = embedding.energy_vmat(dm0 - h * mat, is_final=False)
+            out += (np.asarray(vp, dtype=np.float64) - np.asarray(vm, dtype=np.float64)) / (2.0 * h)
+        return 0.5 * (out + out.T)
+
     k0_unrel = np.zeros((nao, nao), dtype=np.float64)
     if a_sr != 0.0:
         k0_unrel -= 0.5 * a_sr * _k_sym_dense(fit_j, d_unrel)
     if w_klr != 0.0:
         k0_unrel -= 0.5 * w_klr * _k_sym_dense(fit_x, d_unrel)
-    a0_unrel = fit_j.get_j(d_unrel) + fxc_apply_sym(d_unrel) + k0_unrel
+    a0_unrel = fit_j.get_j(d_unrel) + fxc_apply_sym(d_unrel) + env_apply_sym(d_unrel) + k0_unrel
     a0_unrel = 0.5 * (a0_unrel + a0_unrel.T)
 
     de_vo = ev[:, None] - eo[None, :]
@@ -1385,6 +1448,8 @@ def nuc_grad_correlated(
         dm_z = cx @ co.T
         dm_z = dm_z + dm_z.T
         h_z_co = fit_j.get_j(dm_z) @ co + fxc_apply_ov_right(z_mat, cx)
+        if has_env_resp:
+            h_z_co = h_z_co + env_apply_sym(dm_z) @ co
         for fk, wk, use_r in k_fits:
             kz = fk.get_k_right([cx], anti=False)[0] if use_r else tx._get_k_factors_chunked(fk, cx, co)
             h_z_co -= 0.5 * wk * ((kz + kz.T) @ co)
@@ -1399,7 +1464,7 @@ def nuc_grad_correlated(
     for fk, wk, use_r in k_fits:
         kz0 = fk.get_k_right([cx_z0], anti=False)[0] if use_r else tx._get_k_factors_chunked(fk, cx_z0, co)
         k0_tot -= 0.5 * wk * (kz0 + kz0.T)
-    a0_tot = fit_j.get_j(d_corr) + fxc_apply_sym(d_corr) + k0_tot
+    a0_tot = fit_j.get_j(d_corr) + fxc_apply_sym(d_corr) + env_apply_sym(d_corr) + k0_tot
     a0_tot = 0.5 * (a0_tot + a0_tot.T)
     t2 = time.perf_counter()
 
@@ -1455,6 +1520,35 @@ def nuc_grad_correlated(
         radii_a=becke_radii_table(g),
     )
     de += gxc + de_corr_df + de_2c + de_pgg
+    # Exact relaxed solvent & embedding nuclear gradients:
+    # For quadratic E_env[D], dE_env/dR|_{D0} + Tr[D_corr * dV_env/dR|_{D0}] = g(D0) + 0.5*(g(D0+D_corr) - g(D0-D_corr))
+    # identically (zero truncation error and zero O(D_corr^2) pollution; SMD g_cds cancels in the difference).
+    if solvent is not None:
+        g_s0, _ = solvent.grad(tx, dm=dm0)
+        g_sp, _ = solvent.grad(tx, dm=dm0 + d_corr)
+        g_sm, _ = solvent.grad(tx, dm=dm0 - d_corr)
+        de = de + g_s0 + 0.5 * (g_sp - g_sm)
+        solvent.energy_vmat(dm0, is_final=True)
+    g_mm = None
+    if embedding is not None:
+        g_e0, g_mm0 = embedding.grad(tx, dm=dm0)
+        if emb_has_polarizer:
+            dc_norm = float(np.linalg.norm(d_corr))
+            if dc_norm > 1e-18:
+                hp = polar_fd_rel * dm0_norm / dc_norm
+                g_ep, g_mmp = embedding.grad(tx, dm=dm0 + hp * d_corr)
+                g_em, g_mmm = embedding.grad(tx, dm=dm0 - hp * d_corr)
+                de = de + g_e0 + (g_ep - g_em) / (2.0 * hp)
+                g_mm = g_mm0 + (g_mmp - g_mmm) / (2.0 * hp)
+            else:
+                de = de + g_e0
+                g_mm = g_mm0
+        else:
+            g_ep, g_mmp = embedding.grad(tx, dm=dm0 + d_corr)
+            g_em, g_mmm = embedding.grad(tx, dm=dm0 - d_corr)
+            de = de + g_e0 + 0.5 * (g_ep - g_em)
+            g_mm = g_mm0 + 0.5 * (g_mmp - g_mmm)
+        embedding.energy_vmat(dm0, is_final=True)
     fit_j.set_v72_xc(0.0, 0.0, 0)
     t5 = time.perf_counter()
 
@@ -1470,12 +1564,18 @@ def nuc_grad_correlated(
         )
     if return_parts:
         w_vo_res = float(np.max(np.abs((ev[:, None] * z0 + l0_ai + y_ov.T + 2.0 * (cv.T @ a0_tot @ co)) - w_ov.T)))
-        return de, dict(
+        parts = dict(
             d_corr=d_corr,
             w_corr_ao=w_corr_ao,
             de_corr_df=de_corr_df,
             de_2c=de_2c,
             de_pgg=de_pgg,
             w_symmetry_err=w_vo_res,
+            g_mm=g_mm,
         )
+        if return_mm:
+            return de, g_mm, parts
+        return de, parts
+    if return_mm:
+        return de, g_mm
     return de

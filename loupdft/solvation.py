@@ -1357,10 +1357,10 @@ class ImplicitSolvent:
     def far_field_cfit(self, dm_tot: np.ndarray) -> Optional[np.ndarray]:
         return None
 
-    def grad(self, mf) -> tuple[np.ndarray, None]:
+    def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, None]:
         if self._engine is None:
             self.bind(mf)
-        dm = _dm_total(mf)
+        dm = _dm_total(mf) if dm is None else np.ascontiguousarray(dm, dtype=np.float64)
         self.energy_vmat(dm, is_final=True)
         if self.method in ("ddcosmo", "ddpcm"):
             g = self._engine.ddcosmo_grad(dm)
@@ -1794,12 +1794,12 @@ class Embedding:
             h1 += h1_p
         return h1
 
-    def grad(self, mf) -> tuple[np.ndarray, np.ndarray]:
+    def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
         """Exact analytical nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr."""
         if self._engine is None:
             self.bind(mf)
         mol = mf.mol
-        dm = _dm_total(mf)
+        dm = _dm_total(mf) if dm is None else np.ascontiguousarray(dm, dtype=np.float64)
         natm = mol.natm
         n = len(self.coords)
         atom_coords = mol.atom_coords()

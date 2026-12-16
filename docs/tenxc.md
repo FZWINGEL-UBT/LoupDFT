@@ -187,7 +187,7 @@ For 3d battery cathodes and itinerant magnets, call `s.tenxc_v7_tm()` (zero-$\si
 
 ## 5. Known Limits & Scope
 
-- **Molecular nuclear gradients:** Built for Tier-1 SCF (`RKS`/`UKS`) and complete Tier-2 correlated `Iso-PGG`/`Full-PGG` + `Log-RPA` (`RKS`, both dense RI and smooth $C^\infty$ AO-LS-THC, `lr_compress=0.0`). UKS Tier-2 correlated gradients and solvated/embedded correlated `TenXCV7` gradients/NMR are not yet built (UKS Tier-2 fails closed with `NotImplementedError`).
+- **Molecular nuclear gradients & solvation/embedding:** Built for Tier-1 SCF (`RKS`/`UKS`) and complete Tier-2 correlated `Iso-PGG`/`Full-PGG` + `Log-RPA` (`RKS`, both dense RI and smooth $C^\infty$ AO-LS-THC, `lr_compress=0.0`), including GPU implicit solvation (`ImplicitSolvent`: SwIG `C-PCM`/`IEF-PCM`/`SS(V)PE`/`COSMO`/`SMD`, $O(N)$ `ddCOSMO`/`ddPCM`) and polarizable/static/ML embedding (`Embedding`, including `return_mm=True` MM gradients and gauge-invariant correlated GIAO NMR). UKS Tier-2 correlated gradients are not yet built (fail closed with `NotImplementedError`).
 - **Periodic scope:** Requires single-GPU norm-conserving pseudopotentials and reciprocal-space projectors. Analytic forces & stress cover `nspin=1/2`, `r2SCAN`, `NLCC`, `real_gamma=0/1`, `SEX-1shot`, `Full-PGG`, and `MR-OS-Ring`, but not finite-temperature metallic smearing (`smearing != "none"`) or iterated `SEX-SCF`.
 - **AMD ROCm / HIP:** Compiles cleanly with `0` undefined or leaked CUDA symbols across fat `gfx90a,gfx942,gfx1100` (ROCm 7.2.4); physical AMD hardware numerical parity remains pending.
 
