@@ -60,6 +60,19 @@ int ldft_solv_ext_grad_qm_pauli(ldft_solv* h, const double* dm, int nsites, cons
                                 const double* charges, const double* dipoles, const double* zetas, const double* amps,
                                 const double* betas, int natm, double* grad_out);
 
+/* General external sites ("nucleus + electron cloud"): with zval (nsites, nullable) each site is a bare point
+ * nucleus +zval[a] plus a Gaussian cloud of charge charges[a] - zval[a] and exponent zetas[a] that carries the
+ * dipole and the Pauli wall (charges = total site charge). zval == NULL gives the plain sites above. */
+int ldft_solv_ext_vmat_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                             const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                             const double* betas, double* v_out);
+int ldft_solv_ext_giao_h1_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                                const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                                const double* betas, double* h1_out);
+int ldft_solv_ext_grad_qm_sites(ldft_solv* h, const double* dm, int nsites, const double* coords,
+                                const double* charges, const double* dipoles, const double* zetas, const double* zval,
+                                const double* amps, const double* betas, int natm, double* grad_out);
+
 /* Single-center auxiliary Gaussian contraction v_aux[P] = sum_a [q_a <P|erf/r> + p_a . grad_C <P|erf/r>]. */
 int ldft_solv_aux_v_from_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
                                const double* dipoles, const double* zetas, double* v_aux_out);

@@ -69,6 +69,63 @@ double* arena_upload(Device& dev, const double* host, i64 count) {
   return d;
 }
 
+
+// External sites on the device. With zval (per-site valence charge, nullable) every site is expanded into a bare
+// point nucleus +zval (no smearing, no dipole, no wall) and a Gaussian cloud q - zval of width zetas carrying the
+// dipole and the Pauli wall, so one kernel launch covers both parts.
+struct DevSites {
+  const double* c = nullptr;
+  const double* q = nullptr;
+  const double* p = nullptr;
+  const double* z = nullptr;
+  const double* a = nullptr;
+  const double* b = nullptr;
+  int n = 0;
+};
+
+DevSites upload_sites(Device& dev, int nsites, const double* coords, const double* charges, const double* dipoles,
+                      const double* zetas, const double* zval, const double* amps, const double* betas) {
+  LDFT_REQUIRE((amps == nullptr) == (betas == nullptr), "external sites: give both Pauli amps and betas, or neither");
+  DevSites d;
+  if (zval == nullptr || nsites <= 0) {
+    d.n = nsites;
+    d.c = arena_upload(dev, coords, static_cast<i64>(nsites) * 3);
+    d.q = arena_upload(dev, charges, nsites);
+    d.p = arena_upload(dev, dipoles, static_cast<i64>(nsites) * 3);
+    d.z = arena_upload(dev, zetas, nsites);
+    d.a = arena_upload(dev, amps, nsites);
+    d.b = arena_upload(dev, betas, nsites);
+    return d;
+  }
+  const int n = nsites, n2 = 2 * nsites;
+  std::vector<double> c(3 * static_cast<std::size_t>(n2)), q(n2), z(n2, 0.0);
+  std::vector<double> pp, aa, bb;
+  for (int i = 0; i < n; ++i) {
+    for (int k = 0; k < 3; ++k) c[3 * i + k] = c[3 * (n + i) + k] = coords[3 * i + k];
+    q[i] = (charges ? charges[i] : 0.0) - zval[i];
+    q[n + i] = zval[i];
+    z[i] = zetas ? zetas[i] : 0.0;
+  }
+  if (dipoles) {
+    pp.assign(3 * static_cast<std::size_t>(n2), 0.0);
+    std::copy(dipoles, dipoles + 3 * static_cast<std::size_t>(n), pp.begin());
+  }
+  if (amps) {
+    aa.assign(n2, 0.0);
+    bb.assign(n2, 1.0);
+    std::copy(amps, amps + n, aa.begin());
+    std::copy(betas, betas + n, bb.begin());
+  }
+  d.n = n2;
+  d.c = arena_upload(dev, c.data(), static_cast<i64>(n2) * 3);
+  d.q = arena_upload(dev, q.data(), n2);
+  d.p = dipoles ? arena_upload(dev, pp.data(), static_cast<i64>(n2) * 3) : nullptr;
+  d.z = arena_upload(dev, z.data(), n2);
+  d.a = amps ? arena_upload(dev, aa.data(), n2) : nullptr;
+  d.b = amps ? arena_upload(dev, bb.data(), n2) : nullptr;
+  return d;
+}
+
 }  // namespace
 
 extern "C" {
@@ -118,27 +175,6 @@ int ldft_solv_ext_vmat(ldft_solv* h, int nsites, const double* coords, const dou
   return ldft_solv_ext_vmat_pauli(h, nsites, coords, charges, dipoles, zetas, nullptr, nullptr, v_out);
 }
 
-int ldft_solv_ext_vmat_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
-                             const double* dipoles, const double* zetas, const double* amps, const double* betas,
-                             double* v_out) {
-  return ldft::guarded([&] {
-    LDFT_REQUIRE(h && v_out, "ldft_solv_ext_vmat: null handle or output");
-    LDFT_REQUIRE((amps == nullptr) == (betas == nullptr), "ldft_solv_ext_vmat_pauli: give both amps and betas");
-    Device& dev = *h->dev;
-    ArenaScope sc(dev.arena());
-    const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
-    double* d_c = arena_upload(dev, coords, static_cast<i64>(nsites) * 3);
-    double* d_q = arena_upload(dev, charges, nsites);
-    double* d_p = arena_upload(dev, dipoles, static_cast<i64>(nsites) * 3);
-    double* d_z = arena_upload(dev, zetas, nsites);
-    double* d_a = arena_upload(dev, amps, nsites);
-    double* d_b = arena_upload(dev, betas, nsites);
-    double* d_v = dev.arena().alloc<double>(nn);
-    gto::ext1e_vmat(dev, h->orb.view(), h->orb.pairs(), h->d_rys, d_c, d_q, d_p, d_z, nsites, d_v, d_a, d_b);
-    dev.download(v_out, d_v, static_cast<std::size_t>(nn) * sizeof(double));
-  });
-}
-
 int ldft_solv_ext_phi_field(ldft_solv* h, const double* dm, int nsites, const double* coords, const double* zetas,
                             double* phi_out, double* efield_out, double* hess_out) {
   return ldft::guarded([&] {
@@ -165,51 +201,73 @@ int ldft_solv_ext_giao_h1(ldft_solv* h, int nsites, const double* coords, const 
   return ldft_solv_ext_giao_h1_pauli(h, nsites, coords, charges, dipoles, zetas, nullptr, nullptr, h1_out);
 }
 
-int ldft_solv_ext_giao_h1_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
-                                const double* dipoles, const double* zetas, const double* amps, const double* betas,
-                                double* h1_out) {
-  return ldft::guarded([&] {
-    LDFT_REQUIRE(h && h1_out, "ldft_solv_ext_giao_h1: null handle or output");
-    LDFT_REQUIRE((amps == nullptr) == (betas == nullptr), "ldft_solv_ext_giao_h1_pauli: give both amps and betas");
-    Device& dev = *h->dev;
-    ArenaScope sc(dev.arena());
-    const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
-    double* d_c = arena_upload(dev, coords, static_cast<i64>(nsites) * 3);
-    double* d_q = arena_upload(dev, charges, nsites);
-    double* d_p = arena_upload(dev, dipoles, static_cast<i64>(nsites) * 3);
-    double* d_z = arena_upload(dev, zetas, nsites);
-    double* d_a = arena_upload(dev, amps, nsites);
-    double* d_b = arena_upload(dev, betas, nsites);
-    double* d_h1 = dev.arena().alloc<double>(3 * nn);
-    gto::ext1e_giao_h1(dev, h->orb.view(), h->orb.pairs_2c(), h->d_rys, d_c, d_q, d_p, d_z, nsites, d_h1, d_a, d_b);
-    dev.download(h1_out, d_h1, static_cast<std::size_t>(3 * nn) * sizeof(double));
-  });
-}
-
 int ldft_solv_ext_grad_qm(ldft_solv* h, const double* dm, int nsites, const double* coords, const double* charges,
                           const double* dipoles, const double* zetas, int natm, double* grad_out) {
   return ldft_solv_ext_grad_qm_pauli(h, dm, nsites, coords, charges, dipoles, zetas, nullptr, nullptr, natm, grad_out);
 }
 
+int ldft_solv_ext_vmat_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                             const double* dipoles, const double* zetas, const double* amps, const double* betas,
+                             double* v_out) {
+  return ldft_solv_ext_vmat_sites(h, nsites, coords, charges, dipoles, zetas, nullptr, amps, betas, v_out);
+}
+
+int ldft_solv_ext_vmat_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                             const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                             const double* betas, double* v_out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && v_out, "ldft_solv_ext_vmat: null handle or output");
+    Device& dev = *h->dev;
+    ArenaScope sc(dev.arena());
+    const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
+    const DevSites d = upload_sites(dev, nsites, coords, charges, dipoles, zetas, zval, amps, betas);
+    double* d_v = dev.arena().alloc<double>(nn);
+    gto::ext1e_vmat(dev, h->orb.view(), h->orb.pairs(), h->d_rys, d.c, d.q, d.p, d.z, d.n, d_v, d.a, d.b);
+    dev.download(v_out, d_v, static_cast<std::size_t>(nn) * sizeof(double));
+  });
+}
+
+int ldft_solv_ext_giao_h1_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                                const double* dipoles, const double* zetas, const double* amps, const double* betas,
+                                double* h1_out) {
+  return ldft_solv_ext_giao_h1_sites(h, nsites, coords, charges, dipoles, zetas, nullptr, amps, betas, h1_out);
+}
+
+int ldft_solv_ext_giao_h1_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                                const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                                const double* betas, double* h1_out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && h1_out, "ldft_solv_ext_giao_h1: null handle or output");
+    Device& dev = *h->dev;
+    ArenaScope sc(dev.arena());
+    const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
+    const DevSites d = upload_sites(dev, nsites, coords, charges, dipoles, zetas, zval, amps, betas);
+    double* d_h1 = dev.arena().alloc<double>(3 * nn);
+    gto::ext1e_giao_h1(dev, h->orb.view(), h->orb.pairs_2c(), h->d_rys, d.c, d.q, d.p, d.z, d.n, d_h1, d.a, d.b);
+    dev.download(h1_out, d_h1, static_cast<std::size_t>(3 * nn) * sizeof(double));
+  });
+}
+
 int ldft_solv_ext_grad_qm_pauli(ldft_solv* h, const double* dm, int nsites, const double* coords,
                                 const double* charges, const double* dipoles, const double* zetas, const double* amps,
                                 const double* betas, int natm, double* grad_out) {
+  return ldft_solv_ext_grad_qm_sites(h, dm, nsites, coords, charges, dipoles, zetas, nullptr, amps, betas, natm,
+                                     grad_out);
+}
+
+int ldft_solv_ext_grad_qm_sites(ldft_solv* h, const double* dm, int nsites, const double* coords,
+                                const double* charges, const double* dipoles, const double* zetas, const double* zval,
+                                const double* amps, const double* betas, int natm, double* grad_out) {
   return ldft::guarded([&] {
     LDFT_REQUIRE(h && dm && grad_out, "ldft_solv_ext_grad_qm: null argument");
-    LDFT_REQUIRE((amps == nullptr) == (betas == nullptr), "ldft_solv_ext_grad_qm_pauli: give both amps and betas");
     Device& dev = *h->dev;
     ArenaScope sc(dev.arena());
     const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
     double* d_dm = arena_upload(dev, dm, nn);
-    double* d_c = arena_upload(dev, coords, static_cast<i64>(nsites) * 3);
-    double* d_q = arena_upload(dev, charges, nsites);
-    double* d_p = arena_upload(dev, dipoles, static_cast<i64>(nsites) * 3);
-    double* d_z = arena_upload(dev, zetas, nsites);
-    double* d_a = arena_upload(dev, amps, nsites);
-    double* d_b = arena_upload(dev, betas, nsites);
+    const DevSites d = upload_sites(dev, nsites, coords, charges, dipoles, zetas, zval, amps, betas);
     double* d_g = dev.arena().alloc<double>(static_cast<i64>(natm) * 3);
-    gto::ext1e_grad_qm(dev, h->orb.view(), h->orb.pairs(), h->d_rys, d_dm, d_c, d_q, d_p, d_z, nsites, natm, d_g, d_a,
-                       d_b);
+    gto::ext1e_grad_qm(dev, h->orb.view(), h->orb.pairs(), h->d_rys, d_dm, d.c, d.q, d.p, d.z, d.n, natm, d_g, d.a,
+                       d.b);
     dev.download(grad_out, d_g, static_cast<std::size_t>(natm) * 3 * sizeof(double));
   });
 }

@@ -211,6 +211,12 @@ def _solv_lib():
     L.ldft_solv_ext_giao_h1_pauli.restype = ci
     L.ldft_solv_ext_grad_qm_pauli.argtypes = [vp, dp, ci, dp, dp, dp, dp, dp, dp, ci, dp]
     L.ldft_solv_ext_grad_qm_pauli.restype = ci
+    L.ldft_solv_ext_vmat_sites.argtypes = [vp, ci, dp, dp, dp, dp, dp, dp, dp, dp]
+    L.ldft_solv_ext_vmat_sites.restype = ci
+    L.ldft_solv_ext_giao_h1_sites.argtypes = [vp, ci, dp, dp, dp, dp, dp, dp, dp, dp]
+    L.ldft_solv_ext_giao_h1_sites.restype = ci
+    L.ldft_solv_ext_grad_qm_sites.argtypes = [vp, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp]
+    L.ldft_solv_ext_grad_qm_sites.restype = ci
 
     L.ldft_solv_aux_v_from_sites.argtypes = [vp, ci, dp, dp, dp, dp, dp]
     L.ldft_solv_aux_v_from_sites.restype = ci
@@ -402,9 +408,11 @@ class SolvEngine:
 
     def ext_vmat(self, coords: np.ndarray, charges: Optional[np.ndarray] = None,
                  dipoles: Optional[np.ndarray] = None, zetas: Optional[np.ndarray] = None,
-                 pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None) -> np.ndarray:
+                 pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None,
+                 zval: Optional[np.ndarray] = None) -> np.ndarray:
         """V_ext (nao, nao); with ``pauli_amps``/``pauli_betas`` the Gaussian Pauli wall at the same sites is added
-        in the same pass over shell pairs (fused kernel)."""
+        in the same pass over shell pairs (fused kernel). With ``zval`` every site is a bare nucleus +zval plus a
+        Gaussian cloud (charges - zval, exponent zetas) carrying the dipole and the wall; charges = total charge."""
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
         v = np.zeros((self.nao, self.nao), dtype=np.float64)
@@ -415,7 +423,12 @@ class SolvEngine:
         kp, pp = _dp(dipoles) if dipoles is not None else (None, None)
         kz, pz = _dp(zetas) if zetas is not None else (None, None)
         kv, pv = _dp(v)
-        if pauli_amps is not None:
+        if zval is not None:
+            kzv, pzv = _dp(zval)
+            ka, pa = _dp(pauli_amps) if pauli_amps is not None else (None, None)
+            kb, pb = _dp(pauli_betas) if pauli_betas is not None else (None, None)
+            check(_solv_lib().ldft_solv_ext_vmat_sites(self._h, n, pc, pq, pp, pz, pzv, pa, pb, pv))
+        elif pauli_amps is not None:
             ka, pa = _dp(pauli_amps)
             kb, pb = _dp(pauli_betas)
             check(_solv_lib().ldft_solv_ext_vmat_pauli(self._h, n, pc, pq, pp, pz, pa, pb, pv))
@@ -442,8 +455,9 @@ class SolvEngine:
         return kphi, kef, khs
 
     def ext_giao_h1(self, coords: np.ndarray, charges: Optional[np.ndarray] = None,
-                    dipoles: Optional[np.ndarray] = None, zetas: Optional[np.ndarray] = None,
-                    pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None) -> np.ndarray:
+                 dipoles: Optional[np.ndarray] = None, zetas: Optional[np.ndarray] = None,
+                 pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None,
+                 zval: Optional[np.ndarray] = None) -> np.ndarray:
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
         h1 = np.zeros((3, self.nao, self.nao), dtype=np.float64)
@@ -454,7 +468,12 @@ class SolvEngine:
         kp, pp = _dp(dipoles) if dipoles is not None else (None, None)
         kz, pz = _dp(zetas) if zetas is not None else (None, None)
         kh, ph = _dp(h1)
-        if pauli_amps is not None:
+        if zval is not None:
+            kzv, pzv = _dp(zval)
+            ka, pa = _dp(pauli_amps) if pauli_amps is not None else (None, None)
+            kb, pb = _dp(pauli_betas) if pauli_betas is not None else (None, None)
+            check(_solv_lib().ldft_solv_ext_giao_h1_sites(self._h, n, pc, pq, pp, pz, pzv, pa, pb, ph))
+        elif pauli_amps is not None:
             ka, pa = _dp(pauli_amps)
             kb, pb = _dp(pauli_betas)
             check(_solv_lib().ldft_solv_ext_giao_h1_pauli(self._h, n, pc, pq, pp, pz, pa, pb, ph))
@@ -464,7 +483,8 @@ class SolvEngine:
 
     def ext_grad_qm(self, dm: np.ndarray, coords: np.ndarray, charges: Optional[np.ndarray] = None,
                     dipoles: Optional[np.ndarray] = None, zetas: Optional[np.ndarray] = None,
-                    pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None) -> np.ndarray:
+                    pauli_amps: Optional[np.ndarray] = None, pauli_betas: Optional[np.ndarray] = None,
+                    zval: Optional[np.ndarray] = None) -> np.ndarray:
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
         g = np.zeros((self.natm, 3), dtype=np.float64)
@@ -476,7 +496,12 @@ class SolvEngine:
         kp, pp = _dp(dipoles) if dipoles is not None else (None, None)
         kz, pz = _dp(zetas) if zetas is not None else (None, None)
         kg, pg = _dp(g)
-        if pauli_amps is not None:
+        if zval is not None:
+            kzv, pzv = _dp(zval)
+            ka, pa = _dp(pauli_amps) if pauli_amps is not None else (None, None)
+            kb, pb = _dp(pauli_betas) if pauli_betas is not None else (None, None)
+            check(_solv_lib().ldft_solv_ext_grad_qm_sites(self._h, pd, n, pc, pq, pp, pz, pzv, pa, pb, self.natm, pg))
+        elif pauli_amps is not None:
             ka, pa = _dp(pauli_amps)
             kb, pb = _dp(pauli_betas)
             check(_solv_lib().ldft_solv_ext_grad_qm_pauli(self._h, pd, n, pc, pq, pp, pz, pa, pb, self.natm, pg))
@@ -706,6 +731,50 @@ class SolvEngine:
 # ========================================================================================================
 # Exact nuclear electrostatic potential, field, Hessian, and gradients at external sites (smeared or bare)
 # ========================================================================================================
+# ------------------------------------------------------------------------------------------------------------------
+# "Nucleus + electron cloud" embedding sites
+# ------------------------------------------------------------------------------------------------------------------
+
+# Valence charge Z_val of the point nucleus.
+NC_ZVAL = {"H": 1.0, "C": 4.0, "N": 5.0, "O": 6.0, "F": 7.0, "P": 5.0, "S": 6.0, "Cl": 7.0}
+# Valence Slater orbital (principal quantum number n, exponent zeta in bohr^-1): Clementi & Raimondi 1963,
+# hydrogen 1.24 (STO-3G scaling).
+NC_SLATER = {"H": (1, 1.24), "C": (2, 1.5679), "N": (2, 1.9170), "O": (2, 2.2266), "F": (2, 2.5500),
+             "P": (3, 1.6288), "S": (3, 1.8273), "Cl": (3, 2.0387)}
+
+
+def nc_cloud_sigma_bohr(symbol: str) -> float:
+    """Gaussian width of the valence cloud: sigma = sqrt(<r^2>/3) of the valence Slater orbital,
+    <r^2> = n (n + 1/2) (n + 1) / zeta^2 (H 0.43, C 0.75, N 0.62, O 0.53 Angstrom)."""
+    n, zeta = NC_SLATER[symbol]
+    return math.sqrt(n * (n + 0.5) * (n + 1.0) / zeta**2 / 3.0)
+
+
+def nucleus_cloud_params(symbols: Sequence[str], zval: Optional[dict] = None,
+                         sigma_ang: Optional[dict] = None) -> tuple[np.ndarray, np.ndarray]:
+    """Per-site (Z_val, cloud exponent zeta in bohr^-1) for ``Embedding(site_zval=..., alphas=...)``.
+
+    Each site becomes a bare point nucleus +Z_val plus a normalized Gaussian cloud of charge q - Z_val and width
+    sigma (exponent zeta = 1 / (sqrt(2) sigma), the ``smearing_sigma`` convention) that carries the site dipole.
+    ``zval`` / ``sigma_ang`` override the defaults per element (sigma in Angstrom)."""
+    zv = np.empty(len(symbols), dtype=np.float64)
+    zt = np.empty(len(symbols), dtype=np.float64)
+    for i, sym in enumerate(symbols):
+        if zval is not None and sym in zval:
+            zv[i] = float(zval[sym])
+        elif sym in NC_ZVAL:
+            zv[i] = NC_ZVAL[sym]
+        else:
+            raise KeyError(f"nucleus_cloud_params: no Z_val for element {sym!r}; pass zval={{{sym!r}: ...}}")
+        if sigma_ang is not None and sym in sigma_ang:
+            sig = float(sigma_ang[sym]) * ANG_TO_BOHR
+        elif sym in NC_SLATER:
+            sig = nc_cloud_sigma_bohr(sym)
+        else:
+            raise KeyError(f"nucleus_cloud_params: no cloud width for element {sym!r}; pass sigma_ang={{{sym!r}: ...}}")
+        zt[i] = 1.0 / (math.sqrt(2.0) * sig)
+    return zv, zt
+
 
 def _erf_kernel_derivs(r: np.ndarray, zeta: np.ndarray):
     """For f(r) = erf(zeta * r) / r (zeta=0 -> 1/r), returns (f, a1, da1_r) where:
@@ -1463,6 +1532,8 @@ class Embedding:
         when N > 2000 for static embedding).
       - ``pauli_wall``: optional dict ``{"amplitudes": A, "exponents": beta}`` (or tuple ``(A, beta)``)
         in (Ha, Bohr^-2) for a strictly local Gaussian repulsive wall V_pauli(r) = sum_a A_a exp(-beta_a r_a^2).
+      - ``site_zval``: per-site valence charge for "nucleus + electron cloud" sites (see ``nucleus_cloud_params``):
+        bare +Z_val point plus Gaussian cloud ``charges - Z_val`` with the dipole and wall. Static embedding only.
       - ``fuse_pauli``: evaluate the wall in the same GPU pass as the electrostatic V_ext, GIAO h1 and QM
         gradient wherever those cover all sites (default True; False keeps the separate pauli_* passes).
     """
@@ -1471,7 +1542,7 @@ class Embedding:
                  polarizabilities=None, thole_a: float = 2.1304, polarizer: Optional[Callable] = None,
                  r_cut: Optional[float] = None, smearing_sigma=None, pauli_wall=None,
                  mol_ids=None, damp_perm: bool = True, tol: float = 1e-12, max_iter: int = 200,
-                 fuse_pauli: bool = True):
+                 fuse_pauli: bool = True, site_zval=None):
         self.coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(self.coords)
         self.charges = None if charges is None else np.ascontiguousarray(charges, dtype=np.float64).reshape(n)
@@ -1496,6 +1567,15 @@ class Embedding:
         # Compute the Pauli wall inside the electrostatic V_ext / GIAO h1 / QM-gradient kernels (one pass over
         # shell pairs) wherever those run over all sites; False keeps the separate pauli_* passes.
         self.fuse_pauli = bool(fuse_pauli)
+        # Nucleus + electron cloud sites: a bare point nucleus +site_zval and a Gaussian cloud charges - site_zval
+        # (exponents from alphas / smearing_sigma) carrying the dipole and the Pauli wall; charges = total charge.
+        if site_zval is not None:
+            self.site_zval = np.ascontiguousarray(np.broadcast_to(np.asarray(site_zval, float), (n,)),
+                                                  dtype=np.float64)
+            if self.charges is None:
+                self.charges = np.zeros(n, dtype=np.float64)
+        else:
+            self.site_zval = None
 
         if pauli_wall is not None:
             if isinstance(pauli_wall, dict):
@@ -1593,6 +1673,13 @@ class Embedding:
     def _mf(self):
         return None if self._mf_ref is None else self._mf_ref()
 
+    def _site_parts(self):
+        """(charges, dipoles, zetas) of each point-multipole family the sites are made of: the sites themselves, or
+        cloud and bare nucleus for nucleus + cloud sites."""
+        if self.site_zval is None:
+            return [(self.charges, self.dipoles, self.zetas)]
+        return [(self.charges - self.site_zval, self.dipoles, self.zetas), (self.site_zval, None, None)]
+
     def _pauli_kw(self) -> dict:
         """Keyword arguments that make one all-sites ext_* call also carry the Pauli wall (empty if unfused)."""
         if self.fuse_pauli and self.pauli_amps is not None and len(self.coords) > 0:
@@ -1613,6 +1700,8 @@ class Embedding:
         atom_coords = mol.atom_coords()
         atom_charges = np.asarray(mol.atom_charges(), dtype=np.float64)
         self._pauli_in_static = False
+        if self.site_zval is not None and (self.polarizer is not None or self.polarizabilities is not None):
+            raise NotImplementedError("nucleus + cloud sites (site_zval) support static embedding only so far")
 
         # Precompute Pauli repulsive wall V_pauli (static across SCF iterations). The plain static path below folds
         # it into _v_static instead (fused kernel) and drops this copy; computing it first keeps the code simple
@@ -1630,7 +1719,7 @@ class Embedding:
         r_cut = self.r_cut
         if r_cut is None and n > 2000 and self.polarizer is None and self.polarizabilities is None:
             r_cut = 7.0 * ANG_TO_BOHR
-        self._use_ri = (r_cut is not None and r_cut > 0.0 and auxmol is not None
+        self._use_ri = (r_cut is not None and r_cut > 0.0 and auxmol is not None and self.site_zval is None
                         and self.polarizer is None and self.polarizabilities is None and n > 0)
 
         self._c_ext_far = None
@@ -1663,12 +1752,13 @@ class Embedding:
             self._v_static = np.zeros((mol.nao, mol.nao), dtype=np.float64)
             return self
 
-        phi_n, e_n, _ = _nuclear_fields_at_sites(atom_coords, atom_charges, self.coords, self.zetas, need_hess=False)
         e_nuc = 0.0
-        if self.charges is not None:
-            e_nuc += float(np.dot(self.charges, phi_n))
-        if self.dipoles is not None:
-            e_nuc -= float(np.sum(self.dipoles * e_n))
+        for q_s, p_s, z_s in self._site_parts():
+            phi_n, e_n, _ = _nuclear_fields_at_sites(atom_coords, atom_charges, self.coords, z_s, need_hess=False)
+            if q_s is not None:
+                e_nuc += float(np.dot(q_s, phi_n))
+            if p_s is not None:
+                e_nuc -= float(np.sum(p_s * e_n))
         self._e_nuc_static = e_nuc
 
         if self._use_ri:
@@ -1730,7 +1820,8 @@ class Embedding:
             self._near_idx = np.arange(n)
             self._far_idx = np.empty(0, dtype=np.int64)
             pk = self._pauli_kw()
-            self._v_static = self._engine.ext_vmat(self.coords, self.charges, self.dipoles, self.zetas, **pk)
+            self._v_static = self._engine.ext_vmat(self.coords, self.charges, self.dipoles, self.zetas, **pk,
+                                                   zval=self.site_zval)
             if pk:
                 # The wall now lives in _v_static (Tr[D V_static] includes E_pauli); drop the separate copy.
                 self._v_pauli = None
@@ -1877,7 +1968,8 @@ class Embedding:
                 h1 += -self._lambda_far * s1
         else:
             if len(self.coords) > 0 and (self.charges is not None or self.dipoles is not None):
-                h1 += self._engine.ext_giao_h1(self.coords, self.charges, self.dipoles, self.zetas, **pk)
+                h1 += self._engine.ext_giao_h1(self.coords, self.charges, self.dipoles, self.zetas, **pk,
+                                               zval=self.site_zval)
                 pauli_done = bool(pk)
 
         if self.pauli_amps is not None and len(self.coords) > 0 and not pauli_done:
@@ -1973,6 +2065,21 @@ class Embedding:
             e_qm = self._e_nuc + e_e
             hess_qm = self._hess_nuc + h_e
             g_mm += self._engine.pe_grad(e_qm, hess_qm)
+            return g_qm, g_mm
+
+        # Static embedding with nucleus + cloud sites (no RI): one fused electronic QM pass, then per part
+        if self.site_zval is not None:
+            g_qm += self._engine.ext_grad_qm(dm, self.coords, self.charges, self.dipoles, self.zetas, **pk,
+                                             zval=self.site_zval)
+            for q_s, p_s, z_s in self._site_parts():
+                g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, self.coords, q_s, p_s, z_s)
+                _, e_n, h_n = _nuclear_fields_at_sites(atom_coords, atom_charges, self.coords, z_s,
+                                                       need_hess=(p_s is not None))
+                _, e_e, h_e = self._engine.ext_phi_field(dm, self.coords, zetas=z_s, need_phi=False,
+                                                         need_field=True, need_hess=(p_s is not None))
+                g_mm -= q_s[:, None] * (e_n + e_e)
+                if p_s is not None:
+                    g_mm += _apply_sym6(h_n + h_e, p_s)
             return g_qm, g_mm
 
         # Static embedding (near + optional RI far)

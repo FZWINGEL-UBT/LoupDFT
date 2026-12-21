@@ -186,3 +186,136 @@ def test_pcm_adaptive_tol_matches_tight(method):
     assert np.max(np.abs(h1 - h0)) < 1e-8
     assert it1 < it0, (it1, it0)
 
+
+
+# ========================================================================================================
+# Nucleus + electron cloud sites (site_zval)
+# ========================================================================================================
+
+def test_nucleus_cloud_params_table():
+    from loupdft.solvation import BOHR_TO_ANG, nucleus_cloud_params
+
+    zv, zt = nucleus_cloud_params(["H", "C", "N", "O"])
+    assert np.allclose(zv, [1.0, 4.0, 5.0, 6.0])
+    sigma_ang = 1.0 / (np.sqrt(2.0) * zt) * BOHR_TO_ANG
+    assert np.allclose(np.round(sigma_ang, 2), [0.43, 0.75, 0.62, 0.53])
+    zv2, zt2 = nucleus_cloud_params(["O"], zval={"O": 2.0}, sigma_ang={"O": 0.4})
+    assert zv2[0] == 2.0 and abs(1.0 / (np.sqrt(2.0) * zt2[0]) * BOHR_TO_ANG - 0.4) < 1e-12
+    with pytest.raises(KeyError):
+        nucleus_cloud_params(["Xe"])
+
+
+@pytest.mark.parametrize("basis,cart", [("def2-svp", False), ("def2-tzvpp", False), ("def2-svp", True)])
+def test_nucleus_cloud_engine_parity(basis, cart):
+    mol = _water_mol(basis=basis, cart=cart)
+    rng = np.random.default_rng(5)
+    dm = rng.standard_normal((mol.nao, mol.nao))
+    dm = 0.05 * (dm + dm.T)
+    sites, q, p, z, a, b = _sites(seed=21)
+    zv = rng.uniform(1.0, 6.0, size=len(sites))
+
+    eng = SolvEngine(mol)
+    try:
+        pk = dict(pauli_amps=a, pauli_betas=b)
+        v_ref = eng.ext_vmat(sites, q - zv, p, z, **pk) + eng.ext_vmat(sites, zv)
+        v_nc = eng.ext_vmat(sites, q, p, z, **pk, zval=zv)
+        assert np.max(np.abs(v_nc - v_ref)) < 1e-12 * max(1.0, np.max(np.abs(v_ref)))
+        h_ref = eng.ext_giao_h1(sites, q - zv, p, z, **pk) + eng.ext_giao_h1(sites, zv)
+        h_nc = eng.ext_giao_h1(sites, q, p, z, **pk, zval=zv)
+        assert np.max(np.abs(h_nc - h_ref)) < 1e-12 * max(1.0, np.max(np.abs(h_ref)))
+        g_ref = eng.ext_grad_qm(dm, sites, q - zv, p, z, **pk) + eng.ext_grad_qm(dm, sites, zv)
+        g_nc = eng.ext_grad_qm(dm, sites, q, p, z, **pk, zval=zv)
+        assert np.max(np.abs(g_nc - g_ref)) < 1e-11
+    finally:
+        eng.close()
+
+
+def test_nucleus_cloud_embedding_matches_split_sites_fd_and_gauge():
+    from loupdft.solvation import nucleus_cloud_params
+
+    mol = _water_mol(basis="def2-svp")
+    # two TIP3P-like waters a few bohr away
+    sites = np.array([[0.0, 0.0, 5.6], [0.0, 1.43, 6.7], [0.0, -1.43, 6.7],
+                      [4.8, 0.3, -2.5], [5.9, 1.2, -1.9], [5.6, -1.3, -2.6]])
+    sym = ["O", "H", "H", "O", "H", "H"]
+    q = np.array([-0.83, 0.415, 0.415, -0.83, 0.415, 0.415])
+    p = np.array([[0.0, 0.0, 0.08], [0.0, 0.02, 0.0], [0.0, -0.02, 0.0],
+                  [0.05, 0.0, 0.0], [0.0, 0.03, 0.01], [0.01, -0.03, 0.0]])
+    zv, zt = nucleus_cloud_params(sym)
+    amps = np.where(np.array(sym) == "O", 1.2, 0.0)
+    betas = np.full(len(sym), 0.9)
+    n = len(sites)
+
+    def nc_emb(c):
+        return Embedding(c, charges=q, dipoles=p, alphas=zt, site_zval=zv, pauli_wall=(amps, betas))
+
+    def split_emb(c):  # the same physics as 2n explicit sites
+        return Embedding(np.vstack([c, c]), charges=np.concatenate([q - zv, zv]),
+                         dipoles=np.vstack([p, np.zeros_like(p)]), alphas=np.concatenate([zt, np.zeros(n)]),
+                         pauli_wall=(np.concatenate([amps, np.zeros(n)]), np.concatenate([betas, betas])))
+
+    out = {}
+    for tag, make in (("nc", nc_emb), ("split", split_emb)):
+        emb = make(sites)
+        try:
+            mf = _solve_rhf_with_hook(mol, emb)
+            gq, gm = emb.grad(mf)
+            if tag == "split":
+                gm = gm[:n] + gm[n:]
+            out[tag] = (mf.e_tot, gq + _rhf_vac_grad(mf), gm, emb.giao_h1(mf.make_rdm1()))
+        finally:
+            emb.close()
+    e0, gq0, gm0, h0 = out["split"]
+    e1, gq1, gm1, h1 = out["nc"]
+    assert abs(e1 - e0) < 1e-10
+    assert np.max(np.abs(gq1 - gq0)) < 1e-9
+    assert np.max(np.abs(gm1 - gm0)) < 1e-9
+    assert np.max(np.abs(h1 - h0)) < 1e-9
+    assert np.max(np.abs(gq1.sum(axis=0) + gm1.sum(axis=0))) < 1e-7
+
+    # FD: one QM coordinate and one MM site coordinate
+    h = 1e-4
+    c0 = mol.atom_coords()
+    for kind, idx, d in (("qm", 0, 2), ("mm", 0, 2), ("mm", 4, 1)):
+        es = []
+        for sgn in (1.0, -1.0):
+            if kind == "qm":
+                c = c0.copy(); c[idx, d] += sgn * h
+                m = gto.M(atom=[(mol.atom_symbol(k), c[k]) for k in range(mol.natm)], basis="def2-svp",
+                          unit="Bohr", verbose=0)
+                emb = nc_emb(sites)
+            else:
+                m = mol
+                s2 = sites.copy(); s2[idx, d] += sgn * h
+                emb = nc_emb(s2)
+            try:
+                es.append(_solve_rhf_with_hook(m, emb).e_tot)
+            finally:
+                emb.close()
+        fd = (es[0] - es[1]) / (2.0 * h)
+        an = gq1[idx, d] if kind == "qm" else gm1[idx, d]
+        assert abs(an - fd) < 1e-7, (kind, idx, d, an, fd)
+
+    # GIAO gauge-origin shift identity
+    mol_s = _water_mol(basis="def2-svp", shift=SHIFT)
+    e_a, e_b = nc_emb(sites), nc_emb(sites + SHIFT)
+    try:
+        mf0 = _solve_rhf_with_hook(mol, e_a)
+        _solve_rhf_with_hook(mol_s, e_b)
+        dm0 = mf0.make_rdm1()
+        _, v0 = e_a.energy_vmat(dm0, is_final=True)
+        hh0 = e_a.giao_h1(dm0)
+        hhs = e_b.giao_h1(dm0)
+    finally:
+        e_a.close()
+        e_b.close()
+    assert np.max(np.abs((hhs - hh0) - _gauge_shift(mol, v0))) < 1e-9
+
+
+def test_nucleus_cloud_rejects_unsupported_paths():
+    mol = _water_mol(basis="def2-svp")
+    emb = Embedding(np.array([[0.0, 0.0, 6.0]]), charges=[-0.8], alphas=[1.3], site_zval=[6.0],
+                    polarizabilities=np.array([1.4]))
+    with pytest.raises(NotImplementedError):
+        _solve_rhf_with_hook(mol, emb)
+    emb.close()
