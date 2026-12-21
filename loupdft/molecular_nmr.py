@@ -1297,7 +1297,7 @@ def _shielding_auxbasis(mol, auxbasis, overlap=None):
 
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
               charge=0, spin=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None,
-              solvent=None, embedding=None, temperature=None):
+              solvent=None, embedding=None, temperature=None, dm0=None):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell or open-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
     auxbasis None for exact four-centre exchange, "etb" for an even-tempered set from the orbital basis (chosen
@@ -1310,6 +1310,9 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     solvent, embedding: optional implicit solvent / embedding objects (native device).
     temperature: optional Kelvin temperature; when set on an open-shell system, returns total Curie pNMR
     shielding (sigma_orb + sigma_fc + sigma_sd) instead of orbital shielding only.
+    dm0 (native NativeRKS / NativeUKS only): initial density for the SCF, or a callable dm0(mol) returning one
+    (or None) for the molecule built here, e.g. lambda mol: qmml.reorthonormalize_dm0(prev_mf, mol) to start from
+    a previous MD frame's converged density (positions must then be Kabsch-aligned to that frame).
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
@@ -1334,6 +1337,10 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     ecp = {el: e for el in els if (e := load_ecp(el))}
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
                 basis={el: load(el) for el in els}, ecp=ecp, charge=charge, spin=spin, unit="Angstrom", verbose=0)
+    if dm0 is not None and device != "native":
+        raise ValueError("shielding: dm0 requires device='native'")
+    if callable(dm0):
+        dm0 = dm0(mol)
     if device == "native":
         from .gto_scf import NativeRKS, NativeUKS
         if not auxbasis:
@@ -1350,6 +1357,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             "tenxc-v6-nocurrent",
         ):
             del s
+            if dm0 is not None:
+                raise ValueError("shielding: dm0 is supported for NativeRKS / NativeUKS functionals, not TenXC")
             from .tenxc import TenXC
             is_v6 = "v6" in key_xc
             want_corr = (
@@ -1385,10 +1394,10 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         mf = cls(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent, embedding=embedding, **opts)
         mf._purpose = "nmr"
         if shared:
-            mf._run_rks(None, s)
+            mf._run_rks(dm0, s)
             del s
         else:
-            mf.kernel()
+            mf.kernel(dm0=dm0)
         if not mf.converged:
             raise RuntimeError(f"SCF did not converge in {mf.cycles} cycles (try scf_options: max_cycle, "
                                "level_shift 0.2-0.5, damping 0.5 with damp_cycles, diis_space; verbose True "

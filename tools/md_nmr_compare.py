@@ -19,7 +19,14 @@ two functionals with different speeds share as many frames as possible). Each fr
 solute (unwrap_and_carve_droplet: QM solute, optional QM first shell, embedded waters within --r-drop, outer
 IEF-PCM) and run through molecular_nmr.shielding with the embedding level of --level. xc "pbe0" is NativeRKS
 + GIAO; xc "tenxc" is correlated GIAO-TenXC v4 (TenXC.v4 SCF, then dRPA + SR-MP2 response) as shielding()
-dispatches it. Each frame is a cold start (no warm-start density), the same for both functionals. Per frame it
+dispatches it. Each frame is a cold start (no warm-start density), the same for both functionals, unless
+--warm-start (NativeRKS functionals such as pbe0): then each worker takes a contiguous block of frames in time
+order, Kabsch-aligns every frame's droplet on the previous frame's solute, starts the SCF from the previous
+converged density (qmml.reorthonormalize_dm0) directly on the target grid in double precision (no coarse-grid or
+single-precision start-up) and rotates the shielding tensors back to the frame's own orientation;
+frame_NNNN.json records "warm" and "kabsch_rmsd". Shieldings of a rotated droplet differ from the unrotated one by
+~0.01 ppm (15N, ala4 L3A + IEF-PCM: the continuum/embedding is not exactly rotation invariant), so warm and cold
+runs agree to that level, not to SCF convergence. Per frame it
 writes run/<xc>/frame_NNNN.json: solute shieldings, SCF cycles, setup / SCF / NMR wall times, MACE-POLAR calls
 and time (3A), and the peak device memory in each phase (sysfs, as tools/solv_nmr_timing.py). Frames already
 written are skipped, so a worker can be restarted.
@@ -305,13 +312,19 @@ def cmd_nmr(a):
         from loupmd_models import ensure_all
         ensure_all([a.polar_model])   # LoupMD downloads a missing label (SHA-256 checked)
     setup_env(a)
+    import dataclasses
+    from types import SimpleNamespace
     import loupdft.molecular_nmr as mn
-    from loupdft.qmml import SnapshotNMRConfig, SnapshotNMRPipeline, unwrap_and_carve_droplet
+    from loupdft.qmml import (SnapshotNMRConfig, SnapshotNMRPipeline, kabsch_align, reorthonormalize_dm0,
+                              rotate_shielding_tensors, unwrap_and_carve_droplet)
+    if a.warm_start and a.xc.lower().startswith("tenxc"):
+        sys.exit("--warm-start: TenXC SCFs take no initial density; use it with NativeRKS functionals (pbe0, ...)")
     from loupdft.solvation import ImplicitSolvent
     pauli = load_pauli(a.pauli)
     settings = dict(tag=a.tag or a.xc, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid=a.grid, level=a.level, r_drop=r_drop,
                     r_qm_shell=a.r_qm_shell, outer=a.outer, polar_model=a.polar_model, sigma=a.sigma,
-                    split=bool(a.split), pauli=pauli, gpu=phys,
+                    split=bool(a.split), pauli=pauli, gpu=phys, warm_start=bool(a.warm_start),
+                    adaptive_pcm=bool(a.adaptive_pcm), frames=a.frames,
                     host=os.uname().nodename, lib=os.environ["LOUPDFT_LIB"],
                     slurm_job=os.environ.get("SLURM_JOB_ID"))
     old = json.loads((out / "settings.json").read_text()) if (out / "settings.json").exists() else None
@@ -337,7 +350,8 @@ def cmd_nmr(a):
     cfg = SnapshotNMRConfig(level=lvl, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid_level=a.grid,
                             charge=meta["charge"], r_qm_shell=a.r_qm_shell, r_drop=r_drop, outer_solvent="water",
                             outer_method=a.outer, polar_model=a.polar_model, smearing_sigma_ang=a.sigma,
-                            charge_split=bool(a.split), pauli_wall_map=pauli,
+                            **({"charge_split": True} if a.split else {}),
+                            **({"pauli_wall_map": pauli} if pauli else {}),
                             classical_charge_map=WATER_Q if classical else None,
                             classical_alpha_map=WATER_ALPHA if classical else None)
     pipe = SnapshotNMRPipeline(cfg)
@@ -356,9 +370,20 @@ def cmd_nmr(a):
         n_sol = meta["n_solute"]
         totals = [json.loads(f.read_text()).get("total_s") for f in out.glob("frame_*.json")]
         totals = [t for t in totals if t]
-        for k in sorted(range(len(P)), key=vdc):
+        if a.frames:
+            lo, _, hi = a.frames.partition(":")
+            todo = list(range(int(lo or 0), min(len(P), int(hi) if hi else len(P))))
+        else:
+            todo = list(range(len(P)))
+        if a.warm_start:   # a contiguous block per worker, in time order: each frame starts from the previous one
+            todo = todo[si * len(todo) // sn:(si + 1) * len(todo) // sn]
+        else:
+            todo = [k for k in sorted(todo, key=vdc) if k % sn == si]
+        prev = ref = None   # warm start: previous frame's converged orbitals and aligned solute positions
+        for k in todo:
             f = out / f"frame_{k:04d}.json"
-            if k % sn != si or f.exists():
+            if f.exists():
+                prev = ref = None
                 continue
             est = 1.2 * float(np.median(totals)) if totals else 0.0
             if est > left():
@@ -375,7 +400,18 @@ def cmd_nmr(a):
                 sm.phase = f"{tag}:setup"
                 drop = unwrap_and_carve_droplet(positions=P[k], cell=C[k], species=syms, mol_ids=mids,
                                                 qm_mol_ids=(0,), r_qm_shell=a.r_qm_shell, r_drop=r_drop)
+                rot, warm = None, {"used": False}
+                if a.warm_start and prev is not None and list(drop.qm_species) == prev.species:
+                    kb = kabsch_align(np.asarray(drop.qm_positions)[:n_sol], ref)
+                    rot = kb.rotation
+                    emb_p = np.asarray(drop.emb_positions)
+                    drop = dataclasses.replace(
+                        drop, qm_positions=np.asarray(drop.qm_positions) @ rot.T + kb.translation,
+                        emb_positions=emb_p @ rot.T + kb.translation if len(emb_p) else emb_p)
+                    rec["kabsch_rmsd"] = round(float(kb.rmsd), 4)
                 solv, emb, pol = pipe._build_solvent_and_embedding(drop)
+                if solv is not None and a.adaptive_pcm:
+                    solv.adaptive_tol = True
                 if pol is not None:
                     pol = TimedPolarizer(pol)
                     emb.polarizer = pol
@@ -387,10 +423,30 @@ def cmd_nmr(a):
                            conv_tol=conv, setup_s=time.perf_counter() - t0)
                 sm.phase = f"{tag}:scf"
                 t1 = time.perf_counter()
-                _, iso, mf = mn.shielding(drop.qm_species, drop.qm_positions, xc=a.xc, basis=a.basis,
-                                          auxbasis=a.auxbasis, grid_level=a.grid, charge=meta["charge"],
-                                          device="native", conv_tol=conv, return_mf=True,
-                                          scf_options={"verbose": False}, solvent=solv, embedding=emb)
+                # A warm density skips the coarse-grid and single-precision start-up phases: they cost a fixed ~10
+                # cycles even from a converged density (ala4 L3A: 12 cycles staged, 3 without).
+                scf_opts = {"verbose": False}
+                if rot is not None:
+                    scf_opts.update(coarse_grid_level=None, single_switch=None)
+
+                def dm0(mol, prev=prev, rot=rot, warm=warm):
+                    dm = reorthonormalize_dm0(prev, mol) if rot is not None else None
+                    warm["used"] = dm is not None
+                    return dm
+
+                sigma, iso, mf = mn.shielding(drop.qm_species, drop.qm_positions, xc=a.xc, basis=a.basis,
+                                              auxbasis=a.auxbasis, grid_level=a.grid, charge=meta["charge"],
+                                              device="native", conv_tol=conv, return_mf=True,
+                                              scf_options=scf_opts, solvent=solv, embedding=emb,
+                                              **({"dm0": dm0} if a.warm_start else {}))
+                if rot is not None:   # back from the aligned to the frame's own orientation
+                    sigma = rotate_shielding_tensors(np.asarray(sigma), rot.T)
+                    iso = np.trace(sigma, axis1=1, axis2=2) / 3.0
+                if a.warm_start:
+                    rec["warm"] = bool(warm["used"])
+                    prev = SimpleNamespace(mol=mf.mol, mo_coeff=np.array(mf.mo_coeff), mo_occ=np.array(mf.mo_occ),
+                                           species=list(drop.qm_species))
+                    ref = np.array(np.asarray(drop.qm_positions)[:n_sol])
                 both = time.perf_counter() - t1
                 rec.update(nmr_s=timer.s, scf_s=both - (timer.s or 0.0), cycles=int(getattr(mf, "cycles", -1)),
                            e_tot=float(mf.e_tot), nao=int(mf.mol.nao),
@@ -401,6 +457,7 @@ def cmd_nmr(a):
                 if bad:
                     rec["status"] = f"implausible: {bad}"
             except Exception as e:   # noqa: BLE001 - record and go on (e.g. out of device memory)
+                prev = ref = None
                 rec.update(status=f"{type(e).__name__}: {e}", traceback=traceback.format_exc(limit=6))
             finally:
                 sm.phase = f"{tag}:close"
@@ -428,7 +485,7 @@ def cmd_nmr(a):
                 totals.append(rec["total_s"])
             print(f"  frame {k:4d}: {rec['status']}  QM {rec.get('n_qm_atoms')} emb {rec.get('n_emb_atoms')}  "
                   f"SCF {rec.get('scf_s', 0) or 0:.1f} s ({rec.get('cycles')} cyc)  NMR {rec.get('nmr_s') or 0:.1f} s  "
-                  f"total {rec['total_s']:.1f} s  MACE {rec.get('mace_calls', '-')}  peak {rec.get('vram_peak_gib')} GiB",
+                  f"total {rec['total_s']:.1f} s{'  warm' if rec.get('warm') else ''}  MACE {rec.get('mace_calls', '-')}  peak {rec.get('vram_peak_gib')} GiB",
                   flush=True)
     finally:
         sm.close()
@@ -651,6 +708,12 @@ def main():
     q.add_argument("--shard", default="0/1", help="i/n: this worker takes frames k with k %% n == i (one worker per "
                    "GPU on the same --tag); shard 0 also computes the references")
     q.add_argument("--interval", type=float, default=0.05)
+    q.add_argument("--frames", default=None, help="lo:hi, only frames lo <= k < hi (default: all)")
+    q.add_argument("--warm-start", action="store_true",
+                   help="contiguous frame block per worker in time order; each SCF starts from the previous frame's "
+                   "density, Kabsch-aligned on the solute (NativeRKS functionals only)")
+    q.add_argument("--adaptive-pcm", action="store_true",
+                   help="ImplicitSolvent(adaptive_tol=True) for the outer continuum: loose GMRES early in the SCF")
 
     q = sub.add_parser("report", help="summary.md + shifts.csv from the paired frames")
     q.add_argument("--dir", required=True)
