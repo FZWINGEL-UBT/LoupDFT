@@ -17,6 +17,8 @@
 #include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include <type_traits>
+
 #include "numerics/gto_rys.cuh"
 #include "numerics/gto_rys.hpp"
 
@@ -122,6 +124,38 @@ void cart_to_sph_mat_rm(Device& dev, const ExtBasis& orb, const double* x_cart_r
   dgemm1(dev, 'T', 'N', ns, ns, nc, 1.0, orb.c2s, nc, tmp, nc, 0.0, x_sph_rm, ns);
 }
 
+// 1-D closed-form Gaussian overlap integral I(a, b) = sqrt(q/pi) int (x - A)^a (x - B)^b exp(-q (x - Q)^2) dx
+__device__ __forceinline__ void eval_gauss_1d(int la, int lbt, double qa_diff, double ab, double inv_2q, double* I) {
+  const int E = la + lbt;
+  double G[kMaxE + 1];
+  G[0] = 1.0;
+  if (E >= 1) G[1] = qa_diff;
+  for (int e = 1; e < E; ++e) G[e + 1] = qa_diff * G[e] + static_cast<double>(e) * inv_2q * G[e - 1];
+  const int sb = lbt + 1;
+  for (int a = 0; a <= la; ++a) I[a * sb] = G[a];
+  for (int b = 1; b <= lbt; ++b) {
+    for (int a = 0; a <= E - b; ++a) G[a] = G[a + 1] + ab * G[a];
+    for (int a = 0; a <= la; ++a) I[a * sb + b] = G[a];
+  }
+}
+
+
+// Pauli wall site prefactor for a primitive pair (exponent p, center P): returns false if the site is screened.
+// pref = A kab exp(-p beta/q |P - C|^2) (pi/q)^{3/2}, q = p + beta; qd[ax] = Q_ax - A_ax with Q = (p P + beta C)/q.
+__device__ __forceinline__ bool pauli_prefactor(double amp, double gam, double p, const double* P, const double* PC,
+                                                double pc2, const double* C, const double* Acen, double kab,
+                                                double& pref, double& inv_2q, double* qd) {
+  const double q = p + gam;
+  const double inv_q = 1.0 / q;
+  const double ex = -p * gam * inv_q * pc2;
+  if (ex < -45.0) return false;
+  const double pi_q = kPi * inv_q;
+  pref = amp * kab * exp(ex) * pi_q * sqrt(pi_q);
+  inv_2q = 0.5 * inv_q;
+  for (int ax = 0; ax < 3; ++ax) qd[ax] = (p * P[ax] + gam * C[ax]) * inv_q - Acen[ax];
+  return true;
+}
+
 // ========================================================================================================
 // 1. ext1e_vmat: V_ext[mu, nu] = -sum_a [ q_a <mu| erf(zeta_a r_a)/r_a |nu> + p_a . <mu| grad_{R_a}... |nu> ]
 // ========================================================================================================
@@ -130,11 +164,11 @@ constexpr int kVmatSmallBlock = 128;
 
 // Fast register path for pairs with la <= 2 && lb <= 2 (max na * nb = 36).
 // One block of 128 threads per shell pair; each thread loops over sites s = tid, tid + 128, ...
-template <bool kHasDip>
+template <bool kHasDip, bool kHasPauli>
 __global__ LDFT_HIP_BOUNDS(kVmatSmallBlock) void ext1e_vmat_small_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, const double* coords, const double* charges, const double* dipoles,
-    const double* zetas, int nsites, double* v_cart, int ncart_tot) {
+    const double* zetas, const double* amps, const double* betas, int nsites, double* v_cart, int ncart_tot) {
   const int pid = static_cast<int>(blockIdx.x);
   if (pid >= npair) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -175,10 +209,27 @@ __global__ LDFT_HIP_BOUNDS(kVmatSmallBlock) void ext1e_vmat_small_kernel(
         const double px = kHasDip ? dipoles[3 * s + 0] : 0.0;
         const double py = kHasDip ? dipoles[3 * s + 1] : 0.0;
         const double pz = kHasDip ? dipoles[3 * s + 2] : 0.0;
-        if (qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0))) continue;
+        const bool has_el = !(qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0)));
+        const double amp = kHasPauli ? amps[s] : 0.0;
+        if (!has_el && amp == 0.0) continue;
 
         const double PC[3] = {P[0] - coords[3 * s + 0], P[1] - coords[3 * s + 1], P[2] - coords[3 * s + 2]};
         const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
+        if constexpr (kHasPauli) {
+          double ppref, inv_2q, qd[3];
+          if (amp != 0.0 && pauli_prefactor(amp, betas[s], p, P, PC, pc2, coords + 3 * s, A.center, kab, ppref,
+                                            inv_2q, qd)) {
+            double G[3][9];
+            for (int ax = 0; ax < 3; ++ax) eval_gauss_1d(la, lb, qd[ax], AB[ax], inv_2q, G[ax]);
+            int el = 0;
+            for (int ia = 0; ia < na; ++ia) {
+              const int ix0 = pa_x[ia] * sb, iy0 = pa_y[ia] * sb, iz0 = pa_z[ia] * sb;
+              for (int ib = 0; ib < nb; ++ib, ++el)
+                acc[el] += ppref * G[0][ix0 + pb_x[ib]] * G[1][iy0 + pb_y[ib]] * G[2][iz0 + pb_z[ib]];
+            }
+          }
+        }
+        if (!has_el) continue;
         const double zeta = zetas ? zetas[s] : 0.0;
         double theta = 1.0, pref = pref0;
         if (zeta > 0.0) {
@@ -240,11 +291,11 @@ __global__ LDFT_HIP_BOUNDS(kVmatSmallBlock) void ext1e_vmat_small_kernel(
 // General fallback for arbitrary l <= 6 (up to i-i, nel <= 784).
 // 4 warps (128 threads) per block, 1 block per shell pair; each warp processes sites s = wib, wib + 4, ...
 constexpr int kVmatGenWarps = 4;
-template <bool kHasDip>
+template <bool kHasDip, bool kHasPauli>
 __global__ LDFT_HIP_BOUNDS(32 * kVmatGenWarps) void ext1e_vmat_gen_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, const double* coords, const double* charges, const double* dipoles,
-    const double* zetas, int nsites, double* v_cart, int ncart_tot) {
+    const double* zetas, const double* amps, const double* betas, int nsites, double* v_cart, int ncart_tot) {
   __shared__ double sh_acc[kVmatGenWarps][kMaxPairEl];
   __shared__ double sh_rw[kVmatGenWarps][2 * kRysMaxRoots];
   __shared__ double sh_i0[kVmatGenWarps][3][kMaxI];
@@ -286,10 +337,32 @@ __global__ LDFT_HIP_BOUNDS(32 * kVmatGenWarps) void ext1e_vmat_gen_kernel(
         const double px = kHasDip ? dipoles[3 * s + 0] : 0.0;
         const double py = kHasDip ? dipoles[3 * s + 1] : 0.0;
         const double pz = kHasDip ? dipoles[3 * s + 2] : 0.0;
-        if (qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0))) continue;
+        const bool has_el = !(qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0)));
+        const double amp = kHasPauli ? amps[s] : 0.0;
+        if (!has_el && amp == 0.0) continue;
 
         const double PC[3] = {P[0] - coords[3 * s + 0], P[1] - coords[3 * s + 1], P[2] - coords[3 * s + 2]};
         const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
+        if constexpr (kHasPauli) {
+          double ppref = 0.0, inv_2q = 0.0, qd[3];
+          if (amp != 0.0 && pauli_prefactor(amp, betas[s], p, P, PC, pc2, coords + 3 * s, A.center, kab, ppref,
+                                            inv_2q, qd)) {
+            sync32();
+            if (lane < 3) eval_gauss_1d(la, lb, qd[lane], AB[lane], inv_2q, sh_i0[wib][lane]);
+            sync32();
+            for (int el = lane; el < nel; el += 32) {
+              const int ia = el / nb, ib = el % nb;
+              int ax, ay, az, bx, by, bz;
+              cart_powers(la, ia, ax, ay, az);
+              cart_powers(lb, ib, bx, by, bz);
+              const int ox = ax * sb + bx, oy = ay * sb + by, oz = az * sb + bz;
+              const double ix = sh_i0[wib][0][ox], iy = sh_i0[wib][1][oy], iz = sh_i0[wib][2][oz];
+              sh_acc[wib][el] += ppref * ix * iy * iz;
+            }
+            sync32();
+          }
+        }
+        if (!has_el) continue;
         const double zeta = zetas ? zetas[s] : 0.0;
         double theta = 1.0, pref = pref0;
         if (zeta > 0.0) {
@@ -660,11 +733,11 @@ __global__ LDFT_HIP_BOUNDS(32 * kPhiGenWarps) void ext1e_phi_gen_add_kernel(
 
 constexpr int kGiaoWarps = 2;  // 64 threads/block, keeps shared memory <= 42 KB even for (i, i)
 
-template <bool kHasDip>
+template <bool kHasDip, bool kHasPauli>
 __global__ LDFT_HIP_BOUNDS(32 * kGiaoWarps) void ext1e_giao_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, const double* coords, const double* charges, const double* dipoles,
-    const double* zetas, int nsites, double* h1_cart, int ncart_tot) {
+    const double* zetas, const double* amps, const double* betas, int nsites, double* h1_cart, int ncart_tot) {
   // 2 warps x 3 components x 784 = 4704 doubles = 37.6 KB
   __shared__ double sh_m[kGiaoWarps][3][kMaxPairEl];
   __shared__ double sh_rw[kGiaoWarps][2 * kRysMaxRoots];
@@ -712,10 +785,35 @@ __global__ LDFT_HIP_BOUNDS(32 * kGiaoWarps) void ext1e_giao_kernel(
         const double px = kHasDip ? dipoles[3 * s + 0] : 0.0;
         const double py = kHasDip ? dipoles[3 * s + 1] : 0.0;
         const double pz = kHasDip ? dipoles[3 * s + 2] : 0.0;
-        if (qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0))) continue;
+        const bool has_el = !(qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0)));
+        const double amp = kHasPauli ? amps[s] : 0.0;
+        if (!has_el && amp == 0.0) continue;
 
         const double PC[3] = {P[0] - coords[3 * s + 0], P[1] - coords[3 * s + 1], P[2] - coords[3 * s + 2]};
         const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
+        if constexpr (kHasPauli) {
+          double ppref = 0.0, inv_2q = 0.0, qd[3];
+          if (amp != 0.0 && pauli_prefactor(amp, betas[s], p, P, PC, pc2, coords + 3 * s, A.center, kab, ppref,
+                                            inv_2q, qd)) {
+            sync32();
+            if (lane < 3) eval_gauss_1d(la, lbt, qd[lane], AB[lane], inv_2q, sh_i0[wib][lane]);
+            sync32();
+            for (int el = lane; el < nel; el += 32) {
+              const int ia = el / nb, ib = el % nb;
+              int ax, ay, az, bx, by, bz;
+              cart_powers(la, ia, ax, ay, az);
+              cart_powers(lb, ib, bx, by, bz);
+              const int ox = ax * sb + bx, oy = ay * sb + by, oz = az * sb + bz;
+              const double ix = sh_i0[wib][0][ox], iy = sh_i0[wib][1][oy], iz = sh_i0[wib][2][oz];
+              const double v0 = ppref * ix * iy * iz;
+              sh_m[wib][0][el] += ppref * sh_i0[wib][0][ox + 1] * iy * iz + B.center[0] * v0;
+              sh_m[wib][1][el] += ppref * ix * sh_i0[wib][1][oy + 1] * iz + B.center[1] * v0;
+              sh_m[wib][2][el] += ppref * ix * iy * sh_i0[wib][2][oz + 1] + B.center[2] * v0;
+            }
+            sync32();
+          }
+        }
+        if (!has_el) continue;
         const double zeta = zetas ? zetas[s] : 0.0;
         double theta = 1.0, pref = pref0;
         if (zeta > 0.0) {
@@ -800,11 +898,12 @@ __global__ LDFT_HIP_BOUNDS(32 * kGiaoWarps) void ext1e_giao_kernel(
 
 constexpr int kGradWarps = 4;
 
-template <bool kHasDip>
+template <bool kHasDip, bool kHasPauli>
 __global__ LDFT_HIP_BOUNDS(32 * kGradWarps) void ext1e_grad_qm_pair_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, const double* d_cart, int ncart_tot, const double* coords, const double* charges,
-    const double* dipoles, const double* zetas, int nsites, double* pair_grad) {
+    const double* dipoles, const double* zetas, const double* amps, const double* betas, int nsites,
+    double* pair_grad) {
   __shared__ double sh_rw[kGradWarps][2 * kRysMaxRoots];
   __shared__ double sh_i0[kGradWarps][3][kMaxI];
   __shared__ double sh_i1[kGradWarps][3][kHasDip ? kMaxI : 1];
@@ -849,10 +948,42 @@ __global__ LDFT_HIP_BOUNDS(32 * kGradWarps) void ext1e_grad_qm_pair_kernel(
         const double px = kHasDip ? dipoles[3 * s + 0] : 0.0;
         const double py = kHasDip ? dipoles[3 * s + 1] : 0.0;
         const double pz = kHasDip ? dipoles[3 * s + 2] : 0.0;
-        if (qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0))) continue;
+        const bool has_el = !(qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0)));
+        const double amp = kHasPauli ? amps[s] : 0.0;
+        if (!has_el && amp == 0.0) continue;
 
         const double PC[3] = {P[0] - coords[3 * s + 0], P[1] - coords[3 * s + 1], P[2] - coords[3 * s + 2]};
         const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
+        if constexpr (kHasPauli) {
+          double ppref = 0.0, inv_2q = 0.0, qd[3];
+          if (amp != 0.0 && pauli_prefactor(amp, betas[s], p, P, PC, pc2, coords + 3 * s, A.center, kab, ppref,
+                                            inv_2q, qd)) {
+            sync32();
+            if (lane < 3) eval_gauss_1d(la, lbt, qd[lane], AB[lane], inv_2q, sh_i0[wib][lane]);
+            sync32();
+            for (int el = lane; el < nel; el += 32) {
+              const int ia = el / nb, ib = el % nb;
+              const double w = sym_wt * ppref * d_cart[static_cast<i64>(A.cart + ia) * ncart_tot + (B.cart + ib)];
+              if (w == 0.0) continue;
+              int a[3], b[3];
+              cart_powers(la, ia, a[0], a[1], a[2]);
+              cart_powers(lb, ib, b[0], b[1], b[2]);
+              const int o[3] = {a[0] * sb + b[0], a[1] * sb + b[1], a[2] * sb + b[2]};
+              const double i0[3] = {sh_i0[wib][0][o[0]], sh_i0[wib][1][o[1]], sh_i0[wib][2][o[2]]};
+              for (int d = 0; d < 3; ++d) {
+                const int d1 = (d + 1) % 3, d2 = (d + 2) % 3;
+                const double* t0 = sh_i0[wib][d];
+                const double v_p1 = t0[o[d] + 1];
+                const double v_am = a[d] > 0 ? static_cast<double>(a[d]) * t0[o[d] - sb] : 0.0;
+                const double v_bm = b[d] > 0 ? static_cast<double>(b[d]) * t0[o[d] - 1] : 0.0;
+                gA[d] += w * (al2 * (v_p1 - AB[d] * i0[d]) - v_am) * i0[d1] * i0[d2];
+                gB[d] += w * (be2 * v_p1 - v_bm) * i0[d1] * i0[d2];
+              }
+            }
+            sync32();
+          }
+        }
+        if (!has_el) continue;
         const double zeta = zetas ? zetas[s] : 0.0;
         double theta = 1.0, pref = pref0;
         if (zeta > 0.0) {
@@ -1280,21 +1411,6 @@ __global__ LDFT_HIP_BOUNDS(kAuxBlock) void aux_grad_shell_kernel(
 // 6. Local Gaussian Pauli repulsive wall: V_pauli(r) = sum_a A_a exp(-beta_a |r - R_a|^2)
 // ========================================================================================================
 
-// 1-D closed-form Gaussian overlap integral I(a, b) = sqrt(q/pi) int (x - A)^a (x - B)^b exp(-q (x - Q)^2) dx
-__device__ __forceinline__ void eval_gauss_1d(int la, int lbt, double qa_diff, double ab, double inv_2q, double* I) {
-  const int E = la + lbt;
-  double G[kMaxE + 1];
-  G[0] = 1.0;
-  if (E >= 1) G[1] = qa_diff;
-  for (int e = 1; e < E; ++e) G[e + 1] = qa_diff * G[e] + static_cast<double>(e) * inv_2q * G[e - 1];
-  const int sb = lbt + 1;
-  for (int a = 0; a <= la; ++a) I[a * sb] = G[a];
-  for (int b = 1; b <= lbt; ++b) {
-    for (int a = 0; a <= E - b; ++a) G[a] = G[a + 1] + ab * G[a];
-    for (int a = 0; a <= la; ++a) I[a * sb + b] = G[a];
-  }
-}
-
 constexpr int kPauliWarps = 1;  // 1 warp per block keeps shared memory <= 27 KB even for (i, i) with V+H1
 
 template <bool kNeedV, bool kNeedH1>
@@ -1665,10 +1781,22 @@ int build_ext_pairs(const std::vector<Shell>& shells, const std::vector<double>&
   return nsmall;
 }
 
+template <class F>
+void dispatch2(bool b1, bool b2, F&& f) {
+  using T = std::true_type;
+  using N = std::false_type;
+  if (b1 && b2) f(T{}, T{});
+  else if (b1) f(T{}, N{});
+  else if (b2) f(N{}, T{});
+  else f(N{}, N{});
+}
+
 void ext1e_vmat(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* coords,
-                const double* charges, const double* dipoles, const double* zetas, int nsites, double* v_out) {
+                const double* charges, const double* dipoles, const double* zetas, int nsites, double* v_out,
+                const double* pauli_amps, const double* pauli_betas) {
   const i64 nn = static_cast<i64>(orb.nsph) * orb.nsph;
-  if (nsites <= 0 || pairs.npair <= 0 || (!charges && !dipoles)) {
+  const bool has_pauli = (pauli_amps != nullptr && pauli_betas != nullptr);
+  if (nsites <= 0 || pairs.npair <= 0 || (!charges && !dipoles && !has_pauli)) {
     dev.zero(v_out, static_cast<std::size_t>(nn) * sizeof(double));
     return;
   }
@@ -1676,31 +1804,22 @@ void ext1e_vmat(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const d
   const int nc = orb.ncart;
   double* v_cart = dev.arena().alloc_zero<double>(static_cast<i64>(nc) * nc);
   const bool has_dip = (dipoles != nullptr);
-  if (pairs.nsmall > 0) {
-    if (has_dip) {
-      ext1e_vmat_small_kernel<true><<<pairs.nsmall, kVmatSmallBlock, 0, dev.stream()>>>(
+  dispatch2(has_dip, has_pauli, [&](auto dip, auto pau) {
+    constexpr bool kD = decltype(dip)::value, kP = decltype(pau)::value;
+    if (pairs.nsmall > 0) {
+      ext1e_vmat_small_kernel<kD, kP><<<pairs.nsmall, kVmatSmallBlock, 0, dev.stream()>>>(
           orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, coords, charges, dipoles, zetas,
-          nsites, v_cart, nc);
-    } else {
-      ext1e_vmat_small_kernel<false><<<pairs.nsmall, kVmatSmallBlock, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, coords, charges, dipoles, zetas,
-          nsites, v_cart, nc);
+          pauli_amps, pauli_betas, nsites, v_cart, nc);
+      LDFT_CUDA(gpuGetLastError());
     }
-    LDFT_CUDA(gpuGetLastError());
-  }
-  const int nbig = pairs.npair - pairs.nsmall;
-  if (nbig > 0) {
-    if (has_dip) {
-      ext1e_vmat_gen_kernel<true><<<nbig, 32 * kVmatGenWarps, 0, dev.stream()>>>(
+    const int nbig = pairs.npair - pairs.nsmall;
+    if (nbig > 0) {
+      ext1e_vmat_gen_kernel<kD, kP><<<nbig, 32 * kVmatGenWarps, 0, dev.stream()>>>(
           orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, coords, charges,
-          dipoles, zetas, nsites, v_cart, nc);
-    } else {
-      ext1e_vmat_gen_kernel<false><<<nbig, 32 * kVmatGenWarps, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, coords, charges,
-          dipoles, zetas, nsites, v_cart, nc);
+          dipoles, zetas, pauli_amps, pauli_betas, nsites, v_cart, nc);
+      LDFT_CUDA(gpuGetLastError());
     }
-    LDFT_CUDA(gpuGetLastError());
-  }
+  });
   cart_to_sph_mat_rm(dev, orb, v_cart, v_out);
 }
 
@@ -1772,9 +1891,11 @@ void ext1e_phi_field(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, co
 }
 
 void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, const double* rys, const double* coords,
-                   const double* charges, const double* dipoles, const double* zetas, int nsites, double* h1_out) {
+                   const double* charges, const double* dipoles, const double* zetas, int nsites, double* h1_out,
+                   const double* pauli_amps, const double* pauli_betas) {
   const i64 nn = static_cast<i64>(orb.nsph) * orb.nsph;
-  if (nsites <= 0 || pairs_2c.npair <= 0 || (!charges && !dipoles)) {
+  const bool has_pauli = (pauli_amps != nullptr && pauli_betas != nullptr);
+  if (nsites <= 0 || pairs_2c.npair <= 0 || (!charges && !dipoles && !has_pauli)) {
     dev.zero(h1_out, static_cast<std::size_t>(3 * nn) * sizeof(double));
     return;
   }
@@ -1782,15 +1903,12 @@ void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, c
   const int nc = orb.ncart;
   const i64 ncc = static_cast<i64>(nc) * nc;
   double* h1_cart = dev.arena().alloc_zero<double>(3 * ncc);
-  if (dipoles != nullptr) {
-    ext1e_giao_kernel<true><<<pairs_2c.npair, 32 * kGiaoWarps, 0, dev.stream()>>>(
+  dispatch2(dipoles != nullptr, has_pauli, [&](auto dip, auto pau) {
+    constexpr bool kD = decltype(dip)::value, kP = decltype(pau)::value;
+    ext1e_giao_kernel<kD, kP><<<pairs_2c.npair, 32 * kGiaoWarps, 0, dev.stream()>>>(
         orb.shells, orb.exps, orb.coefs, rys, pairs_2c.a, pairs_2c.b, pairs_2c.npair, coords, charges, dipoles, zetas,
-        nsites, h1_cart, nc);
-  } else {
-    ext1e_giao_kernel<false><<<pairs_2c.npair, 32 * kGiaoWarps, 0, dev.stream()>>>(
-        orb.shells, orb.exps, orb.coefs, rys, pairs_2c.a, pairs_2c.b, pairs_2c.npair, coords, charges, dipoles, zetas,
-        nsites, h1_cart, nc);
-  }
+        pauli_amps, pauli_betas, nsites, h1_cart, nc);
+  });
   LDFT_CUDA(gpuGetLastError());
   for (int x = 0; x < 3; ++x) {
     cart_to_sph_mat_rm(dev, orb, h1_cart + x * ncc, h1_out + x * nn);
@@ -1799,10 +1917,11 @@ void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, c
 
 void ext1e_grad_qm(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* dm_sph,
                    const double* coords, const double* charges, const double* dipoles, const double* zetas, int nsites,
-                   int natm, double* grad_out) {
+                   int natm, double* grad_out, const double* pauli_amps, const double* pauli_betas) {
   LDFT_REQUIRE(orb.shell_atom != nullptr, "ext1e_grad_qm: orb.shell_atom is required");
   if (natm <= 0) return;
-  if (nsites <= 0 || pairs.npair <= 0 || (!charges && !dipoles)) {
+  const bool has_pauli = (pauli_amps != nullptr && pauli_betas != nullptr);
+  if (nsites <= 0 || pairs.npair <= 0 || (!charges && !dipoles && !has_pauli)) {
     dev.zero(grad_out, static_cast<std::size_t>(natm) * 3 * sizeof(double));
     return;
   }
@@ -1812,15 +1931,12 @@ void ext1e_grad_qm(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, cons
   sph_to_cart_mat(dev, orb, dm_sph, d_cart);
 
   double* pair_grad = dev.arena().alloc<double>(static_cast<i64>(pairs.npair) * 6);
-  if (dipoles != nullptr) {
-    ext1e_grad_qm_pair_kernel<true><<<pairs.npair, 32 * kGradWarps, 0, dev.stream()>>>(
+  dispatch2(dipoles != nullptr, has_pauli, [&](auto dip, auto pau) {
+    constexpr bool kD = decltype(dip)::value, kP = decltype(pau)::value;
+    ext1e_grad_qm_pair_kernel<kD, kP><<<pairs.npair, 32 * kGradWarps, 0, dev.stream()>>>(
         orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.npair, d_cart, nc, coords, charges, dipoles,
-        zetas, nsites, pair_grad);
-  } else {
-    ext1e_grad_qm_pair_kernel<false><<<pairs.npair, 32 * kGradWarps, 0, dev.stream()>>>(
-        orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.npair, d_cart, nc, coords, charges, dipoles,
-        zetas, nsites, pair_grad);
-  }
+        zetas, pauli_amps, pauli_betas, nsites, pair_grad);
+  });
   LDFT_CUDA(gpuGetLastError());
   reduce_pair_grad_to_atoms(dev, orb.shell_atom, pairs.a, pairs.b, pairs.npair, pair_grad, natm, grad_out);
 }

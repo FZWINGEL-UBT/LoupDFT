@@ -58,8 +58,13 @@ int build_ext_pairs(const std::vector<Shell>& shells, const std::vector<double>&
 // coords: device (nsites, 3) row-major (Bohr); charges: device (nsites) or nullptr;
 // dipoles: device (nsites, 3) row-major or nullptr; zetas: device (nsites) or nullptr (0 = bare 1/r).
 // v_out: device (nsph x nsph), overwritten.
+// Optional fused Pauli wall (ext1e_vmat, ext1e_giao_h1, ext1e_grad_qm): when pauli_amps and pauli_betas are given
+// (device, nsites each), the same pass over shell pairs also adds V_pauli = sum_a A_a exp(-beta_a |r - R_a|^2)
+// (see ext1e_pauli_vmat_giao) to the output; sites with A_a == 0 carry no wall. MM-site gradients of the wall
+// still come from ext1e_pauli_grad.
 void ext1e_vmat(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* coords,
-                const double* charges, const double* dipoles, const double* zetas, int nsites, double* v_out);
+                const double* charges, const double* dipoles, const double* zetas, int nsites, double* v_out,
+                const double* pauli_amps = nullptr, const double* pauli_betas = nullptr);
 
 // Electronic electrostatic potential, electric field, and optional 3x3 Hessian at external sites:
 //   phi_out[a]         = -sum_{mu,nu} D_{mu,nu} <mu| erf(zeta_a r_a)/r_a |nu>
@@ -76,13 +81,15 @@ void ext1e_phi_field(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, co
 //   h1_out[x, mu, nu] = +1/2 [(R_mu - R_nu) x <mu| r V_ext(r) |nu>]_x
 // Matches LoupDFT molecular_nmr.py h1 sign convention. pairs_2c must contain only 2-center pairs (R_a != R_b).
 void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, const double* rys, const double* coords,
-                   const double* charges, const double* dipoles, const double* zetas, int nsites, double* h1_out);
+                   const double* charges, const double* dipoles, const double* zetas, int nsites, double* h1_out,
+                   const double* pauli_amps = nullptr, const double* pauli_betas = nullptr);
 
 // Exact QM-atom Pulay nuclear gradient d/dR_I Tr[D V_ext] (natm x 3, C row-major, overwritten).
 // Requires orb.shell_atom != nullptr.
 void ext1e_grad_qm(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* dm_sph,
                    const double* coords, const double* charges, const double* dipoles, const double* zetas, int nsites,
-                   int natm, double* grad_out);
+                   int natm, double* grad_out, const double* pauli_amps = nullptr,
+                   const double* pauli_betas = nullptr);
 
 // Single-center auxiliary Gaussian contraction from external sites (O(N_aux N_MM)):
 //   v_aux_out[P] = sum_a [ q_a <P| erf(zeta_a r_a)/r_a> + p_a . <P| grad_{R_a} (erf(zeta_a r_a)/r_a)> ]
