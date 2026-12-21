@@ -90,6 +90,46 @@ _DEFAULT_ISOTROPIC_ALPHA_BOHR3: Dict[str, float] = {
     "F": 3.760, "Si": 24.0, "P": 18.0, "S": 19.60, "Cl": 14.70,
 }
 
+# Nucleus + electron-cloud split of MACE-POLAR charges (SnapshotNMRConfig.charge_split): valence nuclear charge
+# and the width of a Gaussian with the second moment of the valence Slater orbital,
+#   <r^2> = n (n + 1/2) (n + 1) / zeta^2,  sigma = sqrt(<r^2> / 3)   (Bohr),
+# with valence exponents of Clementi & Raimondi, J. Chem. Phys. 38, 2686 (1963) (np shell), and zeta_H = 1.24 (the
+# molecular H 1s exponent of STO-3G, Hehre, Stewart & Pople, J. Chem. Phys. 51, 2657 (1969)).
+# Gives sigma(H) 0.43 A, C 0.75 A, N 0.62 A, O 0.53 A.
+_VALENCE_Z: Dict[str, float] = {"H": 1.0, "C": 4.0, "N": 5.0, "O": 6.0, "F": 7.0, "P": 5.0, "S": 6.0, "Cl": 7.0}
+_VALENCE_SLATER: Dict[str, Tuple[int, float]] = {
+    "H": (1, 1.24), "C": (2, 1.5679), "N": (2, 1.9170), "O": (2, 2.2266), "F": (2, 2.5500),
+    "P": (3, 1.6288), "S": (3, 1.8273), "Cl": (3, 2.0387),
+}
+
+
+def split_cloud_sigma_bohr(element: str) -> float:
+    """Electron-cloud Gaussian width (Bohr) for the nucleus + cloud split of an atom's charge."""
+    n, z = _VALENCE_SLATER[element]
+    return math.sqrt(n * (n + 0.5) * (n + 1.0) / (z * z) / 3.0)
+
+
+def _split_params(species: Sequence[str], sigma_override_ang: Optional[Dict[str, float]] = None):
+    """(z_val (N,), cloud_sigma (N,) Bohr) per atom; sigma_override_ang: {element: sigma (A)}."""
+    ov = sigma_override_ang or {}
+    missing = sorted({e for e in species if e not in _VALENCE_Z or (e not in _VALENCE_SLATER and e not in ov)})
+    if missing:
+        raise ValueError(f"charge_split has no valence data for {missing}; give split_cloud_sigma_ang")
+    zv = np.array([_VALENCE_Z[e] for e in species], dtype=np.float64)
+    cs = np.array([float(ov[e]) * ANG_TO_BOHR if e in ov else split_cloud_sigma_bohr(e) for e in species])
+    return zv, cs
+
+
+def _pauli_wall_arrays(species: Sequence[str], wall_map: Optional[Dict[str, Any]]):
+    """Per-site (amplitudes Ha, exponents Bohr^-2) from {element: (A, beta)}; elements not in the map get none."""
+    if not wall_map:
+        return None
+    amps = np.array([float(wall_map[e][0]) if e in wall_map else 0.0 for e in species], dtype=np.float64)
+    betas = np.array([float(wall_map[e][1]) if e in wall_map else 1.0 for e in species], dtype=np.float64)
+    if not np.any(amps > 0.0):
+        return None
+    return {"amplitudes": amps, "exponents": betas}
+
 
 # =============================================================================
 # Geometry, PBC Whole-Molecule Carving, and Kabsch Alignment Utilities
@@ -975,6 +1015,14 @@ class SnapshotNMRConfig:
     classical_alpha_map: Optional[Dict[str, float]] = None
     block_size: int = 1
     scf_options: Dict[str, Any] = field(default_factory=dict)
+    # Exchange repulsion of the embedded solvent on the QM electrons (Levels 2, 3A, 3B): a local Gaussian wall
+    # V(r) = sum_a A exp(-beta |r - R_a|^2) per solvent atom, {element: (A_Ha, beta_Bohr^-2)}; None = no wall.
+    pauli_wall_map: Optional[Dict[str, Tuple[float, float]]] = None
+    # Charge penetration (Levels 2 with MACE-POLAR, 3A): each solvent atom's MACE charge as a point nucleus
+    # +Z_val plus a Gaussian electron cloud -(Z_val - q) (widths: split_cloud_sigma_bohr, or this override in A)
+    # instead of one Gaussian of smearing_sigma_ang. The probe fields MACE-POLAR is fed are unchanged.
+    charge_split: bool = False
+    split_cloud_sigma_ang: Optional[Dict[str, float]] = None
 
 
 class SnapshotNMRPipeline:
@@ -1029,6 +1077,7 @@ class SnapshotNMRPipeline:
         work_dir: Optional[Union[str, Path]] = None,
         npt_model: Optional[str] = None,
         nvt_model: Optional[str] = None,
+        nvt_equil_ps: float = 0.0,
     ) -> List[Any]:
         """Drive LoupMD two-stage MD: NPT equilibration (OFF24/OMOL-0) -> NVT production -> snapshots.
 
@@ -1106,6 +1155,13 @@ class SnapshotNMRPipeline:
 
         snapshots: List[Any] = []
         try:
+            # NVT-only protocols (npt_equil_ps = 0, e.g. MACE-POLAR-1, which refuses barostats): relax the packed
+            # box here instead of in the NPT stage, then equilibrate for nvt_equil_ps without keeping frames.
+            if npt_steps == 0 and relax_first and hasattr(sim_nvt, "relax"):
+                sim_nvt.relax(fmax=0.25, steps=100)
+            equil_steps = max(0, int(round((float(nvt_equil_ps) * 1000.0) / dt_fs)))
+            if equil_steps > 0:
+                sim_nvt.run(equil_steps)
             for _ in range(n_samples):
                 sim_nvt.run(steps_per_sample)
                 frame = sim_nvt.atoms.copy() if hasattr(sim_nvt, "atoms") else atoms.copy()
@@ -1134,6 +1190,12 @@ class SnapshotNMRPipeline:
             coords_bohr = droplet.emb_positions * ANG_TO_BOHR
             r_cut_bohr = None if cfg.r_cut_ang is None else float(cfg.r_cut_ang) * ANG_TO_BOHR
             sigma_bohr = float(cfg.smearing_sigma_ang) * ANG_TO_BOHR
+            wall = _pauli_wall_arrays(droplet.emb_species, cfg.pauli_wall_map)
+            classical = self.level == "3b" or (self.level == "2" and cfg.classical_charge_map is not None)
+            if cfg.charge_split and classical:
+                raise ValueError("charge_split applies to MACE-POLAR charges (Level 2 without classical_charge_map, "
+                                 "or 3A), not to classical point charges")
+            split = _split_params(droplet.emb_species, cfg.split_cloud_sigma_ang) if cfg.charge_split else None
 
             if self.level == "2":
                 if cfg.classical_charge_map is not None:
@@ -1149,13 +1211,24 @@ class SnapshotNMRPipeline:
                         ff, droplet.emb_species, droplet.emb_positions
                     )
                     sig_l2 = sigma_bohr
-                emb_obj = Embedding(
-                    coords=coords_bohr,
-                    charges=q_e,
-                    dipoles=dip_bohr,
-                    smearing_sigma=sig_l2,
-                    r_cut=r_cut_bohr,
-                )
+                if split is not None:
+                    from .solvation import split_sites
+                    c2, q2, p2, z2 = split_sites(coords_bohr, q_e, dip_bohr, split[0], cloud_sigma=split[1])
+                    wall2 = None if wall is None else {       # the wall sits on the nucleus sites only
+                        "amplitudes": np.concatenate([wall["amplitudes"], np.zeros(len(q_e))]),
+                        "exponents": np.concatenate([wall["exponents"], np.ones(len(q_e))]),
+                    }
+                    emb_obj = Embedding(coords=c2, charges=q2, dipoles=p2, alphas=z2, r_cut=r_cut_bohr,
+                                        pauli_wall=wall2)
+                else:
+                    emb_obj = Embedding(
+                        coords=coords_bohr,
+                        charges=q_e,
+                        dipoles=dip_bohr,
+                        smearing_sigma=sig_l2,
+                        r_cut=r_cut_bohr,
+                        pauli_wall=wall,
+                    )
             elif self.level == "3a":
                 ff = self._get_polar_ff()
                 polarizer_obj = PolarMacePolarizer(
@@ -1164,12 +1237,18 @@ class SnapshotNMRPipeline:
                     solvent_positions_ang=droplet.emb_positions,
                     mode="physical",
                 )
+                # Width of the Gaussians that carry MACE-POLAR-1's (q, p) into the Fock matrix. The default is the
+                # model's own density width (1.5 A); at a first-shell H-bond (1.9-2.0 A) that smearing leaves
+                # under ~10% of the point-charge field at the solute, so narrower widths are worth testing
+                # against a QM first shell (r_qm_shell). The probe fields fed to the model keep sigmas_bohr.
                 emb_obj = Embedding(
                     coords=coords_bohr,
                     charges=np.zeros(len(droplet.emb_indices), dtype=np.float64),
                     polarizer=polarizer_obj,
-                    smearing_sigma=POLAR_SIGMA_D_BOHR,
+                    smearing_sigma=sigma_bohr,
                     r_cut=r_cut_bohr,
+                    pauli_wall=wall,
+                    split=split,
                 )
             elif self.level == "3b":
                 q_e, alpha_bohr3 = _classical_charges_and_alphas(
@@ -1187,6 +1266,7 @@ class SnapshotNMRPipeline:
                     mol_ids=droplet.emb_mol_ids,
                     smearing_sigma=sig_3b,
                     r_cut=r_cut_bohr,
+                    pauli_wall=wall,
                 )
         return solvent_obj, emb_obj, polarizer_obj
 

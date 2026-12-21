@@ -348,8 +348,9 @@ def cmd_nmr(a):
     lvl = {"2c": "2", "2m": "2"}.get(a.level, a.level)
     classical = a.level in ("2c", "3b")
     cfg = SnapshotNMRConfig(level=lvl, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid_level=a.grid,
-                            charge=meta["charge"], r_qm_shell=a.r_qm_shell, r_drop=r_drop, outer_solvent="water",
-                            outer_method=a.outer, polar_model=a.polar_model, smearing_sigma_ang=a.sigma,
+                            charge=meta["charge"], r_qm_shell=a.r_qm_shell, r_drop=r_drop,
+                            outer_solvent=None if a.outer == "none" else "water",
+                            outer_method="iefpcm" if a.outer == "none" else a.outer, polar_model=a.polar_model, smearing_sigma_ang=a.sigma,
                             **({"charge_split": True} if a.split else {}),
                             **({"pauli_wall_map": pauli} if pauli else {}),
                             classical_charge_map=WATER_Q if classical else None,
@@ -362,7 +363,7 @@ def cmd_nmr(a):
             refs = {}
             for p in a.refs.split(","):
                 sm.phase = f"ref:{Path(p).stem}"
-                r = reference(a, a.xc, p, lambda: ImplicitSolvent(method=a.outer, solvent="water"))
+                r = reference(a, a.xc, p, lambda: None if a.outer == "none" else ImplicitSolvent(method=a.outer, solvent="water"))
                 refs[Path(p).stem] = r
                 print(f"  reference {Path(p).stem}: {r['by_element']} ({r['wall_s']:.1f} s)", flush=True)
             write_json(out / "refs.json", refs)
@@ -700,7 +701,7 @@ def main():
                    "Gaussian exchange-repulsion wall on each embedded atom (2m, 3a, 3b, 2c)")
     q.add_argument("--tag", help="output subdirectory (default: the xc), e.g. pbe0_mace and pbe0_qmshell for two "
                    "solvation models with one functional on the same frames; report --xcs takes these names")
-    q.add_argument("--outer", default="iefpcm", help="continuum outside the droplet and for the references")
+    q.add_argument("--outer", default="iefpcm", help="continuum outside the droplet and for the references (none: no continuum, gas-phase references)")
     q.add_argument("--basis", default="pcSseg-1")
     q.add_argument("--auxbasis", default="def2-universal-jkfit")
     q.add_argument("--grid", type=int, default=3)

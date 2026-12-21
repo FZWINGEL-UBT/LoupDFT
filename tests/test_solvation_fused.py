@@ -381,3 +381,44 @@ def test_eval_qm_fields_matches_per_width_reference():
             assert np.max(np.abs(hess[:, s_idx, :] - (hn + he))) < 1e-10
     finally:
         eng.close()
+
+
+# ========================================================================================================
+# Physical-mode polarizer with the nucleus + cloud split (qmml charge_split) and a fused Pauli wall
+# ========================================================================================================
+
+class _LinearPolarizer:
+    """Mock physical-mode polarizer: q = -k_q phi, p = k_p E (first probe width); no energy, no Fock adjoints."""
+
+    mode = "physical"
+
+    def __init__(self, n):
+        self.n = n
+
+    def __call__(self, phi_2s, grad_2s, dm_tot, is_final):
+        q = -0.02 * np.asarray(phi_2s)[:, 0]
+        p = -0.05 * np.asarray(grad_2s)[:, 0, :]
+        return q, p, None, None, None
+
+
+def test_split_polarizer_fused_wall_matches_unfused():
+    mol = _water_mol(basis="def2-svp")
+    sites, _, _, _, a, b = _sites(seed=5, n=6)
+    sites = sites * 1.6
+    zval = np.array([6.0, 1.0, 1.0, 6.0, 1.0, 1.0])
+    csig = np.array([1.0, 0.8, 0.8, 1.0, 0.8, 0.8])
+    res = {}
+    for fuse in (False, True):
+        emb = Embedding(sites, charges=np.zeros(len(sites)), polarizer=_LinearPolarizer(len(sites)),
+                        smearing_sigma=1.5, pauli_wall=(a, b), fuse_pauli=fuse, split=(zval, csig))
+        try:
+            mf = _solve_rhf_with_hook(mol, emb)
+            dm = mf.make_rdm1()
+            g_qm, _ = emb.grad(mf)
+            res[fuse] = (mf.e_tot, g_qm, emb.giao_h1(dm))
+        finally:
+            emb.close()
+    (e0, g0, h0), (e1, g1, h1) = res[False], res[True]
+    assert abs(e1 - e0) < 1e-10
+    assert np.max(np.abs(g1 - g0)) < 1e-9
+    assert np.max(np.abs(h1 - h0)) < 1e-9
