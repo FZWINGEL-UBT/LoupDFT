@@ -77,6 +77,15 @@ void ext1e_phi_field(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, co
                      const double* coords, const double* zetas, int nsites, double* phi_out, double* efield_out,
                      double* hess_out);
 
+// ext1e_phi_field for several uniform Gaussian probe widths in one pass over shell pairs (site-parallel layout for
+// la, lb <= 2 pairs, the per-site kernel for higher L). widths_zeta: host array of nwidths (1..4) exponents
+// (<= 0: bare 1/r). Outputs (device, width-major, overwritten, each nullable): phi_out (nwidths x nsites),
+// efield_out (nwidths x nsites x 3), hess_out (nwidths x nsites x 6). Pair chunks are summed in a fixed order,
+// so results are bitwise reproducible (they agree with ext1e_phi_field to rounding).
+void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys,
+                           const double* dm_sph, const double* coords, const double* widths_zeta, int nwidths,
+                           int nsites, double* phi_out, double* efield_out, double* hess_out);
+
 // Antisymmetric GIAO magnetic-field derivative of V_ext (3 x nsph x nsph, C row-major [x, mu, nu]):
 //   h1_out[x, mu, nu] = +1/2 [(R_mu - R_nu) x <mu| r V_ext(r) |nu>]_x
 // Matches LoupDFT molecular_nmr.py h1 sign convention. pairs_2c must contain only 2-center pairs (R_a != R_b).

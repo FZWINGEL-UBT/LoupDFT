@@ -319,3 +319,65 @@ def test_nucleus_cloud_rejects_unsupported_paths():
     with pytest.raises(NotImplementedError):
         _solve_rhf_with_hook(mol, emb)
     emb.close()
+
+
+# ========================================================================================================
+# Multi-width field evaluation at embedding sites (ext_phi_field_multi / eval_qm_fields)
+# ========================================================================================================
+
+@pytest.mark.parametrize("basis,cart", [("def2-svp", False), ("def2-tzvpp", False), ("def2-svp", True)])
+@pytest.mark.parametrize("zetas", [(0.47,), (0.47, 0.235), (0.0, 0.9, 0.47), (1.3, 0.0, 0.6, 0.25)])
+def test_phi_field_multi_matches_single_width(basis, cart, zetas):
+    mol = _water_mol(basis=basis, cart=cart)
+    rng = np.random.default_rng(9)
+    dm = rng.standard_normal((mol.nao, mol.nao))
+    dm = 0.05 * (dm + dm.T)
+    sites = rng.uniform(-6.0, 6.0, size=(150, 3))  # > 2 site tiles, near and far sites
+    eng = SolvEngine(mol)
+    try:
+        for need_hess in (False, True):
+            phi, ef, hs = eng.ext_phi_field_multi(dm, sites, zetas, need_phi=True, need_field=True,
+                                                  need_hess=need_hess)
+            for w, z in enumerate(zetas):
+                zz = None if z <= 0.0 else np.full(len(sites), z)
+                p1, e1, h1 = eng.ext_phi_field(dm, sites, zetas=zz, need_phi=True, need_field=True,
+                                               need_hess=need_hess)
+                assert np.max(np.abs(phi[w] - p1)) < 1e-11 * max(1.0, np.max(np.abs(p1)))
+                assert np.max(np.abs(ef[w] - e1)) < 1e-11 * max(1.0, np.max(np.abs(e1)))
+                if need_hess:
+                    assert np.max(np.abs(hs[w] - h1)) < 1e-10 * max(1.0, np.max(np.abs(h1)))
+                else:
+                    assert hs is None
+        # phi only (no field / Hessian outputs requested)
+        phi_only, ef_none, _ = eng.ext_phi_field_multi(dm, sites, zetas)
+        assert ef_none is None and np.max(np.abs(phi_only - phi)) < 1e-12 * max(1.0, np.max(np.abs(phi)))
+        with pytest.raises(Exception):
+            eng.ext_phi_field_multi(dm, sites, (0.1,) * 5)
+    finally:
+        eng.close()
+
+
+def test_eval_qm_fields_matches_per_width_reference():
+    import math
+
+    from loupdft.solvation import _nuclear_fields_at_sites, eval_qm_fields
+
+    mol = _water_mol(basis="def2-svp")
+    rng = np.random.default_rng(13)
+    dm = rng.standard_normal((mol.nao, mol.nao))
+    dm = 0.05 * (dm + dm.T)
+    sites = rng.uniform(-5.0, 5.0, size=(40, 3))
+    sigmas = (2.83, 5.67, 0.0, 1.2, 3.3)  # five widths: two multi-width passes
+    eng = SolvEngine(mol)
+    try:
+        phi, grad, hess = eval_qm_fields(mol, dm, sites, sigmas, need_hess=True, engine=eng)
+        for s_idx, sig in enumerate(sigmas):
+            zz = None if sig <= 0.0 else np.full(len(sites), 1.0 / (math.sqrt(2.0) * sig))
+            pn, en, hn = _nuclear_fields_at_sites(mol.atom_coords(), mol.atom_charges().astype(float), sites, zz,
+                                                  need_hess=True)
+            pe, ee, he = eng.ext_phi_field(dm, sites, zetas=zz, need_phi=True, need_field=True, need_hess=True)
+            assert np.max(np.abs(phi[:, s_idx] - (pn + pe))) < 1e-11
+            assert np.max(np.abs(grad[:, s_idx, :] + (en + ee))) < 1e-11
+            assert np.max(np.abs(hess[:, s_idx, :] - (hn + he))) < 1e-10
+    finally:
+        eng.close()

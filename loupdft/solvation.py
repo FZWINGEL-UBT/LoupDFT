@@ -201,6 +201,8 @@ def _solv_lib():
     L.ldft_solv_ext_vmat.restype = ci
     L.ldft_solv_ext_phi_field.argtypes = [vp, dp, ci, dp, dp, dp, dp, dp]
     L.ldft_solv_ext_phi_field.restype = ci
+    L.ldft_solv_ext_phi_field_multi.argtypes = [vp, dp, ci, dp, ci, dp, dp, dp, dp]
+    L.ldft_solv_ext_phi_field_multi.restype = ci
     L.ldft_solv_ext_giao_h1.argtypes = [vp, ci, dp, dp, dp, dp, dp]
     L.ldft_solv_ext_giao_h1.restype = ci
     L.ldft_solv_ext_grad_qm.argtypes = [vp, dp, ci, dp, dp, dp, dp, ci, dp]
@@ -452,6 +454,26 @@ class SolvEngine:
         kef, pef = _dp(ef) if ef is not None else (None, None)
         khs, phs = _dp(hs) if hs is not None else (None, None)
         check(_solv_lib().ldft_solv_ext_phi_field(self._h, pd, n, pc, pz, pphi, pef, phs))
+        return kphi, kef, khs
+
+    def ext_phi_field_multi(self, dm: np.ndarray, coords: np.ndarray, zetas: Sequence[float],
+                            need_phi: bool = True, need_field: bool = False, need_hess: bool = False):
+        """Electronic potential / field / Hessian at ``coords`` for up to 4 uniform probe exponents ``zetas``
+        (<= 0: bare 1/r) in one GPU pass. Shapes (S, N), (S, N, 3), (S, N, 6); unrequested outputs are None."""
+        coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
+        n, ns = len(coords), len(zetas)
+        phi = np.zeros((ns, n), dtype=np.float64) if need_phi else None
+        ef = np.zeros((ns, n, 3), dtype=np.float64) if need_field else None
+        hs = np.zeros((ns, n, 6), dtype=np.float64) if need_hess else None
+        if n == 0 or ns == 0:
+            return phi, ef, hs
+        kd, pd = _dp(np.ascontiguousarray(dm, dtype=np.float64))
+        kc, pc = _dp(coords)
+        kz, pz = _dp(np.ascontiguousarray(zetas, dtype=np.float64))
+        kphi, pphi = _dp(phi) if phi is not None else (None, None)
+        kef, pef = _dp(ef) if ef is not None else (None, None)
+        khs, phs = _dp(hs) if hs is not None else (None, None)
+        check(_solv_lib().ldft_solv_ext_phi_field_multi(self._h, pd, n, pc, ns, pz, pphi, pef, phs))
         return kphi, kef, khs
 
     def ext_giao_h1(self, coords: np.ndarray, charges: Optional[np.ndarray] = None,
@@ -940,15 +962,23 @@ def eval_qm_fields(mol, dm_tot: np.ndarray, sites_bohr: np.ndarray, sigmas_bohr:
     own = engine is None
     eng = SolvEngine(mol) if own else engine
     try:
-        for s_idx, sig in enumerate(sigmas):
-            zetas = None if sig <= 0.0 else np.full(n, 1.0 / (math.sqrt(2.0) * sig), dtype=np.float64)
-            phi_n, e_n, h_n = _nuclear_fields_at_sites(atom_coords, atom_charges, sites, zetas, need_hess=need_hess)
-            phi_e, e_e, h_e = eng.ext_phi_field(dm_tot, sites, zetas=zetas, need_phi=True, need_field=True,
-                                                need_hess=need_hess)
-            phi_all[:, s_idx] = phi_n + phi_e
-            grad_all[:, s_idx, :] = -(e_n + e_e)
+        # Electronic part: all widths in one GPU pass (up to 4 at a time)
+        zw = [1.0 / (math.sqrt(2.0) * sig) if sig > 0.0 else 0.0 for sig in sigmas]
+        for w0 in range(0, ns, 4):
+            ws = slice(w0, min(ns, w0 + 4))
+            phi_e, e_e, h_e = eng.ext_phi_field_multi(dm_tot, sites, zw[ws], need_phi=True, need_field=True,
+                                                      need_hess=need_hess)
+            phi_all[:, ws] = phi_e.T
+            grad_all[:, ws, :] = -e_e.transpose(1, 0, 2)
             if need_hess:
-                hess_all[:, s_idx, :] = h_n + h_e
+                hess_all[:, ws, :] = h_e.transpose(1, 0, 2)
+        for s_idx, sig in enumerate(sigmas):
+            zetas = None if sig <= 0.0 else np.full(n, zw[s_idx], dtype=np.float64)
+            phi_n, e_n, h_n = _nuclear_fields_at_sites(atom_coords, atom_charges, sites, zetas, need_hess=need_hess)
+            phi_all[:, s_idx] += phi_n
+            grad_all[:, s_idx, :] -= e_n
+            if need_hess:
+                hess_all[:, s_idx, :] += h_n
     finally:
         if own:
             eng.close()

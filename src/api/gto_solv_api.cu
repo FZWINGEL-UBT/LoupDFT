@@ -196,6 +196,27 @@ int ldft_solv_ext_phi_field(ldft_solv* h, const double* dm, int nsites, const do
   });
 }
 
+int ldft_solv_ext_phi_field_multi(ldft_solv* h, const double* dm, int nsites, const double* coords, int nwidths,
+                                  const double* widths_zeta, double* phi_out, double* efield_out, double* hess_out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && dm && widths_zeta, "ldft_solv_ext_phi_field_multi: null argument");
+    Device& dev = *h->dev;
+    ArenaScope sc(dev.arena());
+    const i64 nn = static_cast<i64>(h->orb.nao()) * h->orb.nao();
+    const i64 nw_n = static_cast<i64>(nwidths) * nsites;
+    double* d_dm = arena_upload(dev, dm, nn);
+    double* d_c = arena_upload(dev, coords, static_cast<i64>(nsites) * 3);
+    double* d_p = phi_out ? dev.arena().alloc<double>(nw_n) : nullptr;
+    double* d_e = efield_out ? dev.arena().alloc<double>(nw_n * 3) : nullptr;
+    double* d_h = hess_out ? dev.arena().alloc<double>(nw_n * 6) : nullptr;
+    gto::ext1e_phi_field_multi(dev, h->orb.view(), h->orb.pairs(), h->d_rys, d_dm, d_c, widths_zeta, nwidths, nsites,
+                               d_p, d_e, d_h);
+    if (phi_out && nw_n > 0) dev.download(phi_out, d_p, static_cast<std::size_t>(nw_n) * sizeof(double));
+    if (efield_out && nw_n > 0) dev.download(efield_out, d_e, static_cast<std::size_t>(nw_n) * 3 * sizeof(double));
+    if (hess_out && nw_n > 0) dev.download(hess_out, d_h, static_cast<std::size_t>(nw_n) * 6 * sizeof(double));
+  });
+}
+
 int ldft_solv_ext_giao_h1(ldft_solv* h, int nsites, const double* coords, const double* charges, const double* dipoles,
                           const double* zetas, double* h1_out) {
   return ldft_solv_ext_giao_h1_pauli(h, nsites, coords, charges, dipoles, zetas, nullptr, nullptr, h1_out);

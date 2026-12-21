@@ -39,6 +39,12 @@ int ldft_solv_ext_vmat(ldft_solv* h, int nsites, const double* coords, const dou
 int ldft_solv_ext_phi_field(ldft_solv* h, const double* dm, int nsites, const double* coords, const double* zetas,
                             double* phi_out, double* efield_out, double* hess_out);
 
+/* ldft_solv_ext_phi_field for nwidths (1..4) uniform Gaussian probe exponents widths_zeta (<= 0: bare 1/r) in one
+ * pass over shell pairs. Width-major outputs, each nullable: phi_out (nwidths x nsites), efield_out
+ * (nwidths x nsites x 3), hess_out (nwidths x nsites x 6). */
+int ldft_solv_ext_phi_field_multi(ldft_solv* h, const double* dm, int nsites, const double* coords, int nwidths,
+                                  const double* widths_zeta, double* phi_out, double* efield_out, double* hess_out);
+
 /* Antisymmetric GIAO H1 (3 x nao x nao, C row-major): +1/2 [(R_mu - R_nu) x <mu| r V_ext(r) |nu>]_x. */
 int ldft_solv_ext_giao_h1(ldft_solv* h, int nsites, const double* coords, const double* charges, const double* dipoles,
                           const double* zetas, double* h1_out);
