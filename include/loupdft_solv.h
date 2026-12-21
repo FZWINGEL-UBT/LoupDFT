@@ -39,6 +39,12 @@ int ldft_solv_ext_vmat(ldft_solv* h, int nsites, const double* coords, const dou
 int ldft_solv_ext_phi_field(ldft_solv* h, const double* dm, int nsites, const double* coords, const double* zetas,
                             double* phi_out, double* efield_out, double* hess_out);
 
+/* ldft_solv_ext_phi_field for nwidths (1..4) uniform Gaussian probe exponents widths_zeta (<= 0: bare 1/r) in one
+ * pass over shell pairs. Width-major outputs, each nullable: phi_out (nwidths x nsites), efield_out
+ * (nwidths x nsites x 3), hess_out (nwidths x nsites x 6). */
+int ldft_solv_ext_phi_field_multi(ldft_solv* h, const double* dm, int nsites, const double* coords, int nwidths,
+                                  const double* widths_zeta, double* phi_out, double* efield_out, double* hess_out);
+
 /* Antisymmetric GIAO H1 (3 x nao x nao, C row-major): +1/2 [(R_mu - R_nu) x <mu| r V_ext(r) |nu>]_x. */
 int ldft_solv_ext_giao_h1(ldft_solv* h, int nsites, const double* coords, const double* charges, const double* dipoles,
                           const double* zetas, double* h1_out);
@@ -46,6 +52,32 @@ int ldft_solv_ext_giao_h1(ldft_solv* h, int nsites, const double* coords, const 
 /* Exact QM-atom Pulay nuclear gradient d/dR_I Tr[D V_ext] (natm x 3, C row-major). */
 int ldft_solv_ext_grad_qm(ldft_solv* h, const double* dm, int nsites, const double* coords, const double* charges,
                           const double* dipoles, const double* zetas, int natm, double* grad_out);
+
+/* Fused variants: the same single pass over shell pairs also adds the local Gaussian Pauli wall
+ * V_pauli(r) = sum_a amps[a] exp(-betas[a] |r - coords[a]|^2) (as ldft_solv_pauli_vmat_giao / the QM part of
+ * ldft_solv_pauli_grad). amps and betas (nsites each) are both NULL or both set; sites with amps[a] == 0 carry no wall. */
+int ldft_solv_ext_vmat_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                             const double* dipoles, const double* zetas, const double* amps, const double* betas,
+                             double* v_out);
+int ldft_solv_ext_giao_h1_pauli(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                                const double* dipoles, const double* zetas, const double* amps, const double* betas,
+                                double* h1_out);
+int ldft_solv_ext_grad_qm_pauli(ldft_solv* h, const double* dm, int nsites, const double* coords,
+                                const double* charges, const double* dipoles, const double* zetas, const double* amps,
+                                const double* betas, int natm, double* grad_out);
+
+/* General external sites ("nucleus + electron cloud"): with zval (nsites, nullable) each site is a bare point
+ * nucleus +zval[a] plus a Gaussian cloud of charge charges[a] - zval[a] and exponent zetas[a] that carries the
+ * dipole and the Pauli wall (charges = total site charge). zval == NULL gives the plain sites above. */
+int ldft_solv_ext_vmat_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                             const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                             const double* betas, double* v_out);
+int ldft_solv_ext_giao_h1_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                                const double* dipoles, const double* zetas, const double* zval, const double* amps,
+                                const double* betas, double* h1_out);
+int ldft_solv_ext_grad_qm_sites(ldft_solv* h, const double* dm, int nsites, const double* coords,
+                                const double* charges, const double* dipoles, const double* zetas, const double* zval,
+                                const double* amps, const double* betas, int natm, double* grad_out);
 
 /* Single-center auxiliary Gaussian contraction v_aux[P] = sum_a [q_a <P|erf/r> + p_a . grad_C <P|erf/r>]. */
 int ldft_solv_aux_v_from_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
