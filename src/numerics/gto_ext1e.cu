@@ -1883,7 +1883,92 @@ void reduce_pair_grad_to_atoms(Device& dev, const int* shell_atom, const int* pa
       grad_out);
 }
 
+// ========================================================================================================
+// 7. Rectangular overlap, first moments and bra-center derivative between two bases (frozen-orbital projector)
+// ========================================================================================================
+
+template <CrossWhat kWhat>
+__global__ LDFT_HIP_BOUNDS(32) void ext1e_cross_kernel(const Shell* bra, const double* bexps, const double* bcoefs,
+                                                       int nbra, const Shell* ket, const double* kexps,
+                                                       const double* kcoefs, int nket, int cart0, int nco, i64 stride,
+                                                       double* out) {
+  constexpr int kComp = kWhat == CrossWhat::Overlap ? 1 : 3;
+  __shared__ double sh_v[kComp][kMaxPairEl];
+  __shared__ double sh_i[3][kMaxI];
+
+  const i64 pid = blockIdx.x;
+  if (pid >= static_cast<i64>(nbra) * nket) return;
+  const int lane = static_cast<int>(threadIdx.x);
+  const Shell A = bra[pid % nbra], B = ket[pid / nbra];
+  const int la = A.l, lb = B.l;
+  const int lat = la + (kWhat == CrossWhat::GradBra ? 1 : 0), lbt = lb + (kWhat == CrossWhat::Moment ? 1 : 0);
+  const int na = ncart(la), nb = ncart(lb), nel = na * nb, sb = lbt + 1;
+  const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
+  const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+  const double fac = A.fac * B.fac;
+  for (int el = lane; el < nel; el += 32)
+    for (int c = 0; c < kComp; ++c) sh_v[c][el] = 0.0;
+  __syncthreads();
+
+  for (int i = 0; i < A.nprim; ++i) {
+    const double al = bexps[A.prim + i];
+    for (int j = 0; j < B.nprim; ++j) {
+      const double be = kexps[B.prim + j], p = al + be, inv_p = 1.0 / p;
+      const double kab = exp(-al * be * inv_p * ab2) * bcoefs[A.prim + i] * kcoefs[B.prim + j] * fac;
+      if (fabs(kab) < kPairScreenCut) continue;
+      const double pi_p = kPi * inv_p, pref = kab * pi_p * sqrt(pi_p);
+      if (lane < 3) eval_gauss_1d(lat, lbt, -be * inv_p * AB[lane], AB[lane], 0.5 * inv_p, sh_i[lane]);
+      __syncthreads();
+      for (int el = lane; el < nel; el += 32) {
+        int a[3], b[3];
+        cart_powers(la, el / nb, a[0], a[1], a[2]);
+        cart_powers(lb, el % nb, b[0], b[1], b[2]);
+        double s[3];
+        for (int x = 0; x < 3; ++x) s[x] = sh_i[x][a[x] * sb + b[x]];
+        if constexpr (kWhat == CrossWhat::Overlap) {
+          sh_v[0][el] += pref * s[0] * s[1] * s[2];
+        } else {
+          for (int x = 0; x < 3; ++x) {
+            double t;
+            if constexpr (kWhat == CrossWhat::Moment) {
+              t = sh_i[x][a[x] * sb + b[x] + 1] + B.center[x] * s[x];
+            } else {
+              t = 2.0 * al * sh_i[x][(a[x] + 1) * sb + b[x]];
+              if (a[x] > 0) t -= a[x] * sh_i[x][(a[x] - 1) * sb + b[x]];
+            }
+            sh_v[x][el] += pref * t * s[(x + 1) % 3] * s[(x + 2) % 3];
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int el = lane; el < nel; el += 32) {
+    const i64 at = A.cart + el / nb + static_cast<i64>(B.cart - cart0 + el % nb) * nco;
+    for (int c = 0; c < kComp; ++c) out[c * stride + at] = sh_v[c][el];
+  }
+}
+
 }  // namespace
+
+void ext1e_cross(Device& dev, const ExtBasis& orb, const Shell* ket_shells, const double* ket_exps,
+                 const double* ket_coefs, int nket_shell, int ncart_ket, CrossWhat what, double* out) {
+  if (nket_shell <= 0) return;
+  Shell first;
+  dev.download(&first, ket_shells, sizeof(Shell));
+  const i64 stride = static_cast<i64>(orb.ncart) * ncart_ket;
+  const i64 npair = static_cast<i64>(orb.nshell) * nket_shell;
+  LDFT_REQUIRE(npair < (i64(1) << 31), "ext1e_cross: too many shell pairs");
+  const auto run = [&](auto w) {
+    ext1e_cross_kernel<decltype(w)::value><<<static_cast<unsigned>(npair), 32, 0, dev.stream()>>>(
+        orb.shells, orb.exps, orb.coefs, orb.nshell, ket_shells, ket_exps, ket_coefs, nket_shell, first.cart,
+        orb.ncart, stride, out);
+  };
+  if (what == CrossWhat::Overlap) run(std::integral_constant<CrossWhat, CrossWhat::Overlap>{});
+  else if (what == CrossWhat::Moment) run(std::integral_constant<CrossWhat, CrossWhat::Moment>{});
+  else run(std::integral_constant<CrossWhat, CrossWhat::GradBra>{});
+  LDFT_CUDA(gpuGetLastError());
+}
 
 int build_ext_pairs(const std::vector<Shell>& shells, const std::vector<double>& exps,
                     const std::vector<double>& coefs, bool two_center_only, std::vector<int>& out_a,

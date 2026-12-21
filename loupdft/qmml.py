@@ -1023,6 +1023,12 @@ class SnapshotNMRConfig:
     # instead of one Gaussian of smearing_sigma_ang. The probe fields MACE-POLAR is fed are unchanged.
     charge_split: bool = False
     split_cloud_sigma_ang: Optional[Dict[str, float]] = None
+    # Exchange repulsion from the embedded waters' frozen occupied orbitals (projector.py) instead of the fitted wall
+    projector: bool = False
+    projector_scale: float = 1.0
+    projector_basis: Optional[str] = None   # None: the QM basis
+    # Level 3A: converge the last SCF cycles with MACE-POLAR's multipoles held (see Embedding.freeze_polarizer)
+    freeze_polarizer: bool = False
 
 
 class SnapshotNMRPipeline:
@@ -1249,6 +1255,7 @@ class SnapshotNMRPipeline:
                     r_cut=r_cut_bohr,
                     pauli_wall=wall,
                     split=split,
+                    freeze_polarizer=cfg.freeze_polarizer,
                 )
             elif self.level == "3b":
                 q_e, alpha_bohr3 = _classical_charges_and_alphas(
@@ -1268,6 +1275,13 @@ class SnapshotNMRPipeline:
                     r_cut=r_cut_bohr,
                     pauli_wall=wall,
                 )
+            if cfg.projector:
+                from .projector import water_projector
+                if wall is not None:
+                    raise ValueError("projector and pauli_wall_map both model exchange repulsion; give one")
+                emb_obj.projector, emb_obj._proj_index = water_projector(
+                    droplet.emb_species, coords_bohr, droplet.emb_mol_ids, xc=cfg.xc,
+                    basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
         return solvent_obj, emb_obj, polarizer_obj
 
     def evaluate_snapshot(

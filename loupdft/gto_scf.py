@@ -822,6 +822,8 @@ class NativeRKS:
         self.single_cycles = 0
         pol = getattr(self.embedding, "polarizer", None)
         eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
+        can_freeze = pol is not None and bool(getattr(self.embedding, "freeze_polarizer", False))
+        self.freeze_cycle = None
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
@@ -859,9 +861,15 @@ class NativeRKS:
                 errn = np.abs(err).max()
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
-                self.converged = True
-                break
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol
+                  and errn < (max(self.conv_tol_grad, 1e-5) if can_freeze else self.conv_tol_grad)):
+                if can_freeze and self.embedding.freeze():
+                    # the polarizer's noise floor: hold its multipoles and converge the rest to conv_tol
+                    can_freeze, eff_conv_tol = False, self.conv_tol
+                    self.freeze_cycle = it
+                else:
+                    self.converged = True
+                    break
             e_old = e_tot
             if self.damping > 0.0 and it <= self.damp_cycles and f_old is not None:
                 f = (1.0 - self.damping) * f + self.damping * f_old
@@ -1105,6 +1113,8 @@ class NativeUKS(NativeRKS):
         self.fit.set_k_single(single)
         pol = getattr(self.embedding, "polarizer", None) if self.embedding is not None else None
         eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
+        can_freeze = pol is not None and bool(getattr(self.embedding, "freeze_polarizer", False))
+        self.freeze_cycle = None
         fa_old = fb_old = None
         for it in range(1, self.max_cycle + 1):
             (va, vb), e2 = self.get_veff((ca, cb), occ)
@@ -1143,12 +1153,16 @@ class NativeUKS(NativeRKS):
                 errn = max(float(np.abs(err_a).max()), float(np.abs(err_b).max()))
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol
+                  and errn < (max(self.conv_tol_grad, 1e-5) if can_freeze else self.conv_tol_grad)):
                 # Many individually small errors can still change the spin density
                 # on canonicalization. Test the full two-spin DIIS residual before
                 # returning orbitals for gradients and hyperfine couplings.
                 norm2 = np.einsum("ij,ij->", err_a, err_a) + np.einsum("ij,ij->", err_b, err_b)
-                if norm2 < self.conv_tol_grad**2:
+                if can_freeze and self.embedding.freeze():
+                    can_freeze, eff_conv_tol = False, self.conv_tol
+                    self.freeze_cycle = it
+                elif norm2 < self.conv_tol_grad**2:
                     self.converged = True
                     break
             e_old = e_tot

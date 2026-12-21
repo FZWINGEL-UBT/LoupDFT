@@ -131,4 +131,13 @@ void ext1e_pauli_grad(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, c
                       const double* coords, const double* amps, const double* betas, int nsites, int natm,
                       double* grad_qm_out, double* grad_mm_out);
 
+// Cartesian overlap block of two bases, bra shells (orb) x ket shells (consecutive in ket_shells, their first
+// Cartesian function at ket_shells[0].cart). Column-major (orb.ncart x ncart_ket) per component, overwritten:
+//   What::Overlap  1 component:  <m|k>
+//   What::Moment   3 components: <m| r |k>, r from the coordinate origin
+//   What::GradBra  3 components: d<m|k>/dR_m
+enum class CrossWhat { Overlap, Moment, GradBra };
+void ext1e_cross(Device& dev, const ExtBasis& orb, const Shell* ket_shells, const double* ket_exps,
+                 const double* ket_coefs, int nket_shell, int ncart_ket, CrossWhat what, double* out);
+
 }  // namespace ldft::gto

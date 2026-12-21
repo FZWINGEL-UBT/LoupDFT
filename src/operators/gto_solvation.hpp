@@ -336,4 +336,44 @@ class GtoPe {
   double* d_mu_ind_ = nullptr;      // nsites x 3
 };
 
+// ========================================================================================================
+// GtoProjector: V = sum_k w_k |k><k| over the occupied orbitals |k> of frozen solvent molecules
+// (Huzinaga & Cantu, J. Chem. Phys. 55, 5543 (1971); loupdft/projector.py builds the orbitals)
+// ========================================================================================================
+
+class GtoProjector {
+ public:
+  explicit GtoProjector(Device& dev) : dev_(dev) {}
+  ~GtoProjector() { release(); }
+  GtoProjector(const GtoProjector&) = delete;
+  GtoProjector& operator=(const GtoProjector&) = delete;
+
+  // nmol molecules of nsh_mol shells each (same shell sequence), nocc orbitals each. c_cart (host): the orbitals in
+  // Cartesian functions, (nmol, nocc, ncart_mol) C order. weights, centers (host): per orbital w_k and the center
+  // (nmol * nocc, 3) of the molecule's London phase.
+  void setup(const ExtBasis& orb, int nmol, int nsh_mol, std::vector<Shell> shells, const double* exps,
+             const double* coefs, int nprim, int nocc, const double* c_cart, const double* weights,
+             const double* centers);
+  void vmat(double* d_v) const;                                                         // (nao, nao)
+  void giao_h1(const ExtBasis& orb, const double* d_ao_centers, double* d_h1) const;     // (3, nao, nao) row-major
+  void energies(const double* d_dm, double* d_e) const;                                 // w_k <k|D|k>, (norb)
+  void grad_ao(const ExtBasis& orb, const double* d_dm, double* d_g) const;             // (nao, 3): sum per atom
+  int norb() const { return nmol_ * nocc_; }
+
+ private:
+  void release();
+  void half(const ExtBasis& orb, CrossWhat what, double* d_out) const;  // (nao x norb) column-major per component
+
+  Device& dev_;
+  int nmol_ = 0, nsh_mol_ = 0, nocc_ = 0, ncart_mol_ = 0, nao_ = 0;
+  Shell* d_shells_ = nullptr;
+  double* d_exps_ = nullptr;
+  double* d_coefs_ = nullptr;
+  double* d_c_ = nullptr;     // ncart_mol x nocc x nmol
+  double* d_w_ = nullptr;     // norb
+  double* d_cen_ = nullptr;   // norb x 3
+  double* d_s_ = nullptr;     // <m|k>, nao x norb
+  double* d_sw_ = nullptr;    // <m|k> w_k
+};
+
 }  // namespace ldft::gto

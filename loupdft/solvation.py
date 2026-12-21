@@ -261,6 +261,11 @@ def _solv_lib():
     L.ldft_solv_pe_grad.argtypes = [vp, dp, dp, dp]
     L.ldft_solv_pe_grad.restype = ci
 
+    L.ldft_solv_proj_setup.argtypes = [vp, ci, ci, ip, dp, dp, dp, ci, dp, dp, dp]
+    L.ldft_solv_proj_setup.restype = ci
+    L.ldft_solv_proj_eval.argtypes = [vp, dp, dp, dp, dp, dp]
+    L.ldft_solv_proj_eval.restype = ci
+
     _solv_bound = True
     return L
 
@@ -595,6 +600,28 @@ class SolvEngine:
         kh, ph = _dp(h1) if h1 is not None else (None, None)
         check(_solv_lib().ldft_solv_pauli_vmat_giao(self._h, n, pc, pa, pb, pv, ph))
         return kv, kh
+
+    def proj_setup(self, tmol, coords: np.ndarray, c_cart: np.ndarray, weights: np.ndarray,
+                   centers: np.ndarray) -> None:
+        """Frozen orbitals of the molecules at coords (M, natm, 3) Bohr, all with tmol's shells; loupdft_solv.h."""
+        si, sd, exps, coefs = shells_from_mol(tmol)
+        nmol, nocc = len(coords), c_cart.shape[1]
+        self._proj_norb = nmol * nocc
+        sd = np.tile(np.asarray(sd, dtype=np.float64), (nmol, 1, 1))
+        sd[:, :, :3] = coords[:, _shell_atoms_from_mol(tmol)]
+        args = [_ip(np.tile(si, (nmol, 1))), _dp(sd), _dp(exps), _dp(coefs)]
+        orbs = [_dp(c_cart), _dp(weights), _dp(centers)]
+        check(_solv_lib().ldft_solv_proj_setup(self._h, nmol, len(si), *(a[1] for a in args), nocc,
+                                               *(a[1] for a in orbs)))
+
+    def proj_eval(self, dm: Optional[np.ndarray] = None, v=False, h1=False, e=False, grad_ao=False):
+        """(v, h1, e, grad_ao) of the frozen-orbital projector, None where not requested."""
+        n = self.nao
+        out = [np.zeros(s) if want else None for want, s in
+               ((v, (n, n)), (h1, (3, n, n)), (e, (self._proj_norb,)), (grad_ao, (n, 3)))]
+        keep = [_dp(a) if a is not None else (None, None) for a in [dm] + out]
+        check(_solv_lib().ldft_solv_proj_eval(self._h, *(k[1] for k in keep)))
+        return tuple(out)
 
     def pauli_grad(self, dm: np.ndarray, coords: np.ndarray, amps: np.ndarray, betas: np.ndarray,
                    need_qm: bool = True, need_mm: bool = True):
@@ -1570,13 +1597,20 @@ class Embedding:
         polarizer (Track 3A, no Fock adjoints): each site's returned (q_a, p_a) enters the Fock matrix as a point
         nucleus +z_val (bare 1/r) plus a Gaussian electron cloud -(z_val - q_a) of width cloud_sigma carrying p_a
         (charge penetration). The probe fields fed to the polarizer keep its own widths. See ``split_sites``.
+      - ``projector``: optional ``projector.FrozenOrbitalProjector`` (or the ``(projector, atom_index)`` pair of
+        ``projector.water_projector``): exchange repulsion from the sites' frozen occupied orbitals, added to
+        V_ext, the GIAO h1 and the gradients of every path. Use it instead of ``pauli_wall``.
+      - ``freeze_polarizer``: physical-mode polarizers only. When the SCF reaches the polarizer's energy noise floor
+        (``recommended_conv_tol_ha``, single precision for MACE), keep its last (q, p) for the remaining cycles: V_ext
+        is then constant and the SCF goes on to its own conv_tol.
     """
 
     def __init__(self, coords, charges=None, dipoles=None, alphas=None,
                  polarizabilities=None, thole_a: float = 2.1304, polarizer: Optional[Callable] = None,
                  r_cut: Optional[float] = None, smearing_sigma=None, pauli_wall=None,
                  mol_ids=None, damp_perm: bool = True, tol: float = 1e-12, max_iter: int = 200,
-                 fuse_pauli: bool = True, site_zval=None, split=None):
+                 fuse_pauli: bool = True, site_zval=None, split=None,
+                 projector=None, freeze_polarizer: bool = False):
         self.coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(self.coords)
         self.charges = None if charges is None else np.ascontiguousarray(charges, dtype=np.float64).reshape(n)
@@ -1622,6 +1656,14 @@ class Embedding:
         else:
             self.pauli_amps = None
             self.pauli_betas = None
+
+        self.projector, self._proj_index = projector if isinstance(projector, tuple) else (projector, None)
+
+        self.freeze_polarizer = bool(freeze_polarizer)
+        self._last_v_sites: Optional[np.ndarray] = None    # last polarizer V_ext, density and energy
+        self._last_dm: Optional[np.ndarray] = None
+        self._last_e_sites = 0.0
+        self._frozen = False
 
         # Bound state
         self._mf_ref = None
@@ -1739,6 +1781,13 @@ class Embedding:
         return {}
 
     def bind(self, mf) -> "Embedding":
+        self._frozen, self._last_v_sites, self._last_dm = False, None, None
+        self._bind_sites(mf)
+        if self.projector is not None:
+            self.projector.bind(mf.mol, self._engine)
+        return self
+
+    def _bind_sites(self, mf) -> "Embedding":
         self.close()
         try:
             self._mf_ref = weakref.ref(mf)
@@ -1907,6 +1956,27 @@ class Embedding:
                               need_hess=need_hess, engine=self._engine)
 
     def energy_vmat(self, dm_tot: np.ndarray, is_final: bool = False) -> tuple[float, np.ndarray]:
+        if self._frozen:   # E is linear in the density with V_ext fixed
+            v = self._last_v_sites
+            e = self.e_tot = self._last_e_sites + float(np.einsum("ij,ij->", dm_tot - self._last_dm, v))
+        else:
+            e, v = self._energy_vmat_sites(dm_tot, is_final)
+            if self.freeze_polarizer and self.polarizer is not None:
+                self._last_e_sites, self._last_v_sites, self._last_dm = e, v, np.array(dm_tot)
+        if self.projector is not None:
+            v = v + self.projector.v
+            self.e_tot = e = e + float(np.einsum("ij,ij->", dm_tot, self.projector.v))
+        return e, v
+
+    def freeze(self) -> bool:
+        """Hold the polarizer's last (q, p) from now on (until the next bind). True if this changed anything."""
+        if (not self.freeze_polarizer or self._frozen or self._last_v_sites is None
+                or self._last_fock_dphi is not None or self._last_fock_dgrad is not None):
+            return False
+        self._frozen = True
+        return True
+
+    def _energy_vmat_sites(self, dm_tot: np.ndarray, is_final: bool = False) -> tuple[float, np.ndarray]:
         if self._engine is None:
             raise RuntimeError("Embedding must be bound via bind(mf) before energy_vmat()")
         dm = np.ascontiguousarray(dm_tot, dtype=np.float64)
@@ -2003,6 +2073,10 @@ class Embedding:
         return None
 
     def giao_h1(self, dm_tot: np.ndarray) -> np.ndarray:
+        h1 = self._giao_h1_sites(dm_tot)
+        return h1 if self.projector is None else h1 + self.projector.giao_h1()
+
+    def _giao_h1_sites(self, dm_tot: np.ndarray) -> np.ndarray:
         if self._engine is None:
             raise RuntimeError("Embedding must be bound via bind(mf) before giao_h1()")
         h1 = np.zeros((3, self._engine.nao, self._engine.nao), dtype=np.float64)
@@ -2061,6 +2135,16 @@ class Embedding:
         return h1
 
     def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
+        """Nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr, projector included."""
+        g_qm, g_mm = self._grad_sites(mf, dm)
+        if self.projector is not None:
+            gq, gm = self.projector.grad(_dm_total(mf) if dm is None else np.asarray(dm, dtype=np.float64))
+            g_qm = g_qm + gq
+            index = np.arange(len(gm)) if self._proj_index is None else self._proj_index
+            np.add.at(g_mm, index, gm)
+        return g_qm, g_mm
+
+    def _grad_sites(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
         """Exact analytical nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr."""
         if self._engine is None:
             self.bind(mf)
