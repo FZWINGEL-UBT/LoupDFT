@@ -36,6 +36,7 @@
 #include "numerics/host_lapack.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/quadrature_tables.hpp"
+#include "operators/gto_arena_guard.hpp"
 
 namespace ldft::gto {
 namespace v7_nmr_detail {
@@ -3749,6 +3750,8 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   }
 
   Device& dev = const_cast<GtoDf&>(df_j).device();
+  // fit_j's arena is sized for the SCF. Part A keeps 16 nbuf + 22 naux^2, plus margin for the Ozaki products.
+  const PostScfArenaGuard guard(df_j, static_cast<std::size_t>(22 * (nbuf + nn)) * sizeof(double) + (1ULL << 30));
   ArenaScope sc(dev.arena());
   auto& ar = dev.arena();
 
@@ -5319,6 +5322,10 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
   Device& dev = const_cast<GtoDf&>(df_j).device();
   const double* d_theta = thc_j.d_theta_lr();
   const int oz = opts.ozaki_slices;
+  // As above. The orbital collocations and their response weights: at most 8 (nocc + noc + nv) nmu; the space-time
+  // stages: about 8 nmu^2 (12 with the difference kernel), plus margin for the Ozaki products.
+  const i64 want = 8 * (nocc64 + noc64 + nv64) * nmu64 + naux64 * nmu64 + 14 * nmu64 * nmu64 + 22 * nn;
+  const PostScfArenaGuard guard(df_j, static_cast<std::size_t>(want) * sizeof(double) + (1ULL << 30));
   ArenaScope sc(dev.arena());
   auto& ar = dev.arena();
 

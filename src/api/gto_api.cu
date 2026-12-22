@@ -9,6 +9,7 @@
 #include "api/guard.hpp"
 #include "core/device.hpp"
 #include "loupdft_gto.h"
+#include "operators/gto_arena_guard.hpp"
 #include "operators/gto_df.hpp"
 #include "operators/gto_ldf.hpp"
 #include "operators/gto_grid.hpp"
@@ -1736,6 +1737,9 @@ int ldft_gto_gamma_lagrangian_nmr_ex(ldft_gto* g, const double* co, int nocc, co
     const i64 n_gam = static_cast<i64>(neff) * noc * nv;
     const i64 n_ai = static_cast<i64>(nocc) * nv;
     const i64 n_ic = static_cast<i64>(ncore) * noc;
+    // Gamma, its half-transformed products (ns noc neff each) and the occupied B blocks, plus integral scratch.
+    const i64 want = 4 * n_gam + (8LL * n + 5LL * nocc) * noc * g->df->naux_raw();
+    const gto::PostScfArenaGuard guard(*g->df, static_cast<std::size_t>(want) * sizeof(double) + (1ULL << 30));
     auto& ar = g->dev->arena();
     ArenaScope sc(ar);
     double* dco = (nocc > 0) ? ar.alloc<double>(static_cast<i64>(n) * nocc) : nullptr;
