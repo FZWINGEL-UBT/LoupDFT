@@ -12,9 +12,10 @@ from ._lib import check, lib, ptr
 
 
 # Parameters that shape what the engine builds: they are accepted at construction only (the engine refuses
-# them afterwards). "smearing" may change later, but the default number of bands allows for it only when
-# it is known at construction.
+# them afterwards). Smearing and fixed moment may also change later, but the default number of bands
+# allows for them only when known at construction.
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
+              "band_tile", "projector_tile",
               "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
               "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "nmr_eig",
@@ -22,15 +23,120 @@ BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", 
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
               "rs_mask", "nmr", "gpus", "ngpu", "gpu_split", "gpu_split_rows",
-              "dipole_correction", "dipole_emaxpos", "dipole_eopreg", "dipole_eamp", "coulomb_truncation")
+              "dipole_correction", "dipole_emaxpos", "dipole_eopreg", "dipole_eamp", "coulomb_truncation",
+              "tot_charge", "empty_bands", "fixed_moment", "countercharge_z",
+              "solvent_epsilon", "solvent_zmin", "solvent_zmax")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
+
+
+def _empty_bands(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, np.integer))
+            or not 0 <= value <= np.iinfo(np.intc).max):
+        raise ValueError("empty_bands must be a nonnegative C integer")
+    return int(value)
 
 
 def split_params(params: dict):
     """(parameters for the System constructor, parameters for scf()) of a mixed dictionary."""
     build = {k: v for k, v in params.items() if k in BUILD_KEYS or k.startswith(BUILD_PREFIXES)}
+    if build.get("eigensolver") == "streamed" and "mix_history" in params:
+        build["mix_history"] = params["mix_history"]
     run = {k: v for k, v in params.items() if k not in build}
     return build, run
+
+
+class _StreamedShape(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int) for name in (
+        "npw_pad", "ng", "fft1", "fft2", "fft3", "nbands", "nspin", "nk", "mix_history",
+        "band_tile", "projector_tile", "fft_batch", "rho_real_fft", "natoms", "nspecies")]
+
+
+class _StreamedPlan(ctypes.Structure):
+    _terms = ("orbital_bytes", "basis_bytes", "fft_bytes", "fields_bytes", "projector_bytes",
+              "mixer_bytes", "scratch_bytes", "guard_bytes")
+    _scratch = ("solver_bytes", "potential_bytes", "screening_bytes", "force_bytes")
+    _counts = ("ngpu", "gpu", "nproj", "nproj_hubbard", "projector_capacity", "hubbard_capacity")
+    _sizes = ("arena_bytes", "requested_arena_bytes", "host_orbital_bytes")
+    _fields_ = ([("shape", _StreamedShape)] + [(name, ctypes.c_int) for name in _counts] +
+                [(name, ctypes.c_int64) for name in (*_sizes, *_terms, *_scratch, "external_dense_allowance_bytes")])
+
+    def as_dict(self):
+        row = {name: getattr(self.shape, name) for name, _ in self.shape._fields_}
+        row["fft_dims"] = tuple(row.pop(f"fft{i}") for i in (1, 2, 3))
+        row["nfft"] = int(np.prod(row["fft_dims"]))
+        for name in (*self._counts, *self._sizes, "external_dense_allowance_bytes"):
+            row[name] = getattr(self, name)
+        row["breakdown"] = {name: getattr(self, name) for name in self._terms}
+        row["scratch"] = {name: getattr(self, name) for name in self._scratch}
+        return row
+
+
+def _memory_summary(ranks):
+    # A test may put multiple ranks on one card. The rank reservations then add, not max.
+    per_device = ("arena_bytes", "requested_arena_bytes", "external_dense_allowance_bytes", "peer_staging_bytes")
+    devices = {}
+    for rank, row in enumerate(ranks):
+        # Comm::scratch on a staged peer reduction: one chunk on root, two on other
+        # ranks. No staging for direct peers; RCCL/NCCL manage their own workspaces.
+        n = row["nspin"] * row["nfft"]
+        chunk = n * (rank + 1) // len(ranks) - n * rank // len(ranks)
+        row["peer_staging_bytes"] = (16 if rank else 8) * chunk if len(ranks) > 1 else 0
+        totals = devices.setdefault(row["gpu"], {})
+        for key in per_device:
+            totals[key] = totals.get(key, 0) + row[key]
+    return dict({key: ranks[0][key] for key in (
+        "ng", "nfft", "fft_dims", "nbands", "nspin", "natoms", "nspecies", "nproj", "nproj_hubbard",
+        "projector_capacity", "hubbard_capacity", "band_tile", "projector_tile", "fft_batch", "mix_history")},
+        streamed=True, ranks=ranks, ngpu=len(ranks), nk=sum(r["nk"] for r in ranks),
+        npw_pad=max(r["npw_pad"] for r in ranks), host_orbital_bytes=sum(r["host_orbital_bytes"] for r in ranks),
+        exclusions="Not measured. Arena guard is reserved, not available to the GPU context, vendor pools, "
+                   "collectives, cached devices or extra FFT work areas. External dense allowance (HIP) and "
+                   "staged-peer estimates are separate, not guarantees. Host bytes cover orbitals only.",
+        **{key: max(t[key] for t in devices.values()) for key in per_device})
+
+
+def _streamed_int(name, value, minimum=1):
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+            or not minimum <= value <= np.iinfo(np.intc).max):
+        raise ValueError(f"{name} must be a C integer >= {minimum}")
+    return int(value)
+
+
+def streamed_memory(*, npw_pad, ng, fft_dims, nbands, nspin, nk, atom_species, projectors,
+                    ngpu=1, hubbard_projectors=None, mix_history=8, band_tile=64, projector_tile=96,
+                    fft_batch=1, rho_real_fft=True):
+    """Dimension-only native estimate; prefer System.streamed_memory for actual UPFs and geometry.
+
+    Supply a padded plane-wave count common to all ranks, the density-sphere count ``ng``,
+    three FFT lengths, total ``nk`` and per-species projector counts including angular
+    multiplicity. ``atom_species`` is the ordered sequence of zero-based species indices.
+    No symmetry tables or radial data are assumed; the calculation uses one rank per GPU.
+    """
+    ngpu = _streamed_int("ngpu", ngpu)
+    nk = _streamed_int("nk", nk)
+    if nk < ngpu:
+        raise ValueError("streamed mode needs at least one k-point per GPU")
+    if len(fft_dims) != 3:
+        raise ValueError("fft_dims must contain three lengths")
+    if hubbard_projectors is None:
+        hubbard_projectors = [0] * len(projectors)
+    if len(hubbard_projectors) != len(projectors):
+        raise ValueError("hubbard_projectors and projectors must have the same number of species")
+    arrays = [np.array([_streamed_int(name, x, 0) for x in values], dtype=np.intc)
+              for name, values in (("atom_species", atom_species), ("projectors", projectors),
+                                   ("hubbard_projectors", hubbard_projectors))]
+    values = (npw_pad, ng, *fft_dims, nbands, nspin, nk, mix_history, band_tile, projector_tile,
+              fft_batch, int(bool(rho_real_fft)), len(atom_species), len(projectors))
+    shape = _StreamedShape(*(_streamed_int(key, value, 0 if key == "rho_real_fft" else 1)
+                             for (key, _), value in zip(_StreamedShape._fields_, values)))
+    ranks = []
+    for rank in range(ngpu):
+        shape.nk = nk * (rank + 1) // ngpu - nk * rank // ngpu
+        plan = _StreamedPlan()
+        check(lib().ldft_streamed_memory_for_shape(ctypes.byref(shape), *map(ptr, arrays), ctypes.byref(plan)))
+        plan.gpu, plan.ngpu = rank, ngpu
+        ranks.append(plan.as_dict())
+    return _memory_summary(ranks)
 
 
 def band_gap(eigenvalues: np.ndarray, occupations: np.ndarray) -> float:
@@ -57,11 +163,42 @@ class System:
     build-time options ``dipole_correction`` (bool/int, Neugebauer-Scheffler/Bengtsson z-dipole correction),
     ``dipole_emaxpos`` (``"auto"``, ``None``, or float in ``[0, 1)``), ``dipole_eopreg`` (float in ``(0, 1)``),
     ``dipole_eamp`` (external uniform z-field in Ha/Bohr), and ``coulomb_truncation`` (``"none"`` or ``"2d"``,
-    Sohier-Calandra-Mauri 2017).
+    Sohier-Calandra-Mauri 2017). Positive ``tot_charge`` removes electrons. A supported slab can have a
+    fixed counterelectrode at fractional ``countercharge_z``; ``solvent_epsilon``, ``solvent_zmin`` and
+    ``solvent_zmax`` describe a fixed planar dielectric. ``empty_bands`` replaces the automatic band
+    margin, not the occupied bands. Supply ``fixed_moment`` at build time for majority-spin sizing.
     """
 
     def __init__(self, cell, species: Sequence[str], atom_species, frac, ecut: float, kpts=None, weights=None,
                  basis_cell=None, kmesh=None, kshift=(0, 0, 0), symmetry=False, **params):
+        self._configure(cell, species, atom_species, frac, ecut, kpts, weights, basis_cell, kmesh, kshift,
+                        symmetry, **params)
+        check(lib().ldft_system_commit(self._h))
+
+    @classmethod
+    def streamed_memory(cls, *args, **params):
+        """Plan a streamed System on the host without selecting a GPU or allocating orbitals.
+
+        Accepts the constructor inputs, defaulting to ``eigensolver="streamed"``. Uses the real
+        UPFs, symmetry-reduced k mesh and rank-local plane-wave bases. ``arena_bytes`` is the
+        largest automatic reservation on one GPU, **not** measured VRAM. ``ranks`` gives
+        additive ``breakdown`` terms, alternative ``scratch`` peaks, and the request after any
+        ``arena_mb`` override. ``host_orbital_bytes`` sums all k/spin backing stores. Vendor,
+        context, collective and extra FFT-plan allocations are outside this estimate.
+        """
+        params.setdefault("eigensolver", "streamed")
+        with cls.__new__(cls) as inputs:
+            inputs._configure(*args, **params)
+            ranks = []
+            while True:
+                plan = _StreamedPlan()
+                check(lib().ldft_system_streamed_memory(inputs._h, len(ranks), ctypes.byref(plan)))
+                ranks.append(plan.as_dict())
+                if len(ranks) == plan.ngpu:
+                    return _memory_summary(ranks)
+
+    def _configure(self, cell, species, atom_species, frac, ecut, kpts=None, weights=None,
+                   basis_cell=None, kmesh=None, kshift=(0, 0, 0), symmetry=False, **params):
         L = lib()
         L.ldft_system_new.restype = ctypes.c_void_p
         self._h = ctypes.c_void_p(L.ldft_system_new())
@@ -71,6 +208,8 @@ class System:
         self.species = [str(p) for p in species]
         self.atom_species = np.ascontiguousarray(atom_species, dtype=np.int32)
         self.frac = np.ascontiguousarray(frac, dtype=np.float64).reshape(-1, 3)
+        if self.atom_species.shape != (len(self.frac),):
+            raise ValueError("atom_species must have one entry per fractional position")
         self.ecut = float(ecut)
         check(L.ldft_system_set_cell(self._h, ptr(self.cell)))
         if basis_cell is not None:
@@ -81,28 +220,41 @@ class System:
         check(L.ldft_system_set_atoms(self._h, len(self.atom_species), ptr(self.atom_species), ptr(self.frac)))
         if kmesh is not None:
             assert kpts is None, "give either kpts or kmesh"
-            n = np.ascontiguousarray(kmesh, dtype=np.int32)
-            sh = np.ascontiguousarray(kshift, dtype=np.int32)
+            n = np.ascontiguousarray(kmesh, dtype=np.int32).reshape(3)
+            sh = np.ascontiguousarray(kshift, dtype=np.int32).reshape(3)
             check(L.ldft_system_set_kmesh(self._h, ptr(n), ptr(sh), int(bool(symmetry))))
             self.kpts = self.weights = None
         elif kpts is not None:
             self.kpts = np.ascontiguousarray(kpts, dtype=np.float64).reshape(-1, 3)
             self.weights = (np.full(len(self.kpts), 1.0 / len(self.kpts)) if weights is None
                             else np.ascontiguousarray(weights, dtype=np.float64))
+            if self.weights.size != len(self.kpts):
+                raise ValueError("weights must have one entry per k-point")
             check(L.ldft_system_set_kpoints(self._h, len(self.kpts), ptr(self.kpts), ptr(self.weights)))
         else:
             self.kpts = np.zeros((1, 3))
             self.weights = np.ones(1)
         self.set(ecut=self.ecut, **params)
-        check(L.ldft_system_commit(self._h))
 
     def set(self, **params):
         L = lib()
         if "ngpu" in params and "gpus" in params:
             raise ValueError("specify either gpus or ngpu, not both")
+        if "empty_bands" in params and params.get("nbands", 0):
+            raise ValueError("specify either empty_bands or nbands, not both")
         for key, val in params.items():
             k = key.encode()
-            if key == "dipole_emaxpos":
+            if key == "empty_bands":
+                val = _empty_bands(val)
+            elif key in ("band_tile", "projector_tile") or (
+                    key == "mix_history" and params.get("eigensolver") == "streamed"):
+                val = _streamed_int(key, val)
+            elif key in ("tot_charge", "fixed_moment", "countercharge_z", "solvent_epsilon",
+                         "solvent_zmin", "solvent_zmax"):
+                if isinstance(val, (bool, np.bool_, str)) or not np.isfinite(float(val)):
+                    raise ValueError(f"{key} must be a finite real number")
+                val = float(val)
+            elif key == "dipole_emaxpos":
                 if val is None:
                     val = "auto"
                 elif isinstance(val, bool):
@@ -316,6 +468,8 @@ class System:
         ``e_dipole``, ``dipole``, ``dipole_el``, ``dipole_ion``, ``dipole_field``, ``v_vac_low``,
         ``v_vac_high``, ``work_function_low``, ``work_function_high``, ``dipole_emaxpos``,
         ``dipole_jump_charge``, and ``vacuum_slope`` (``NaN`` where undefined or inactive).
+        ``nelec`` and ``tot_charge`` are cell totals. With a fixed counterelectrode,
+        ``electron_mu`` is the derivative dF/dN, not the raw ``fermi`` in the cell's gauge.
         """
         if params:
             self.set(**params)
@@ -329,6 +483,10 @@ class System:
                                          "smearing_term", "fermi", "fermi_up", "fermi_down", "rho_err", "rho_err_first", "tau_err", "scf_de", "eig_residual", "final_residual", "final_orthonormality",
                                          "magnetization", "abs_magnetization", "e_paw", "e_paw_hartree_ae",
                                          "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps")}
+        for key in ("nelec", "tot_charge", "countercharge_z", "v_reference", "electron_mu",
+                    "e_countercharge", "e_solvation", "dipole_countercharge"):
+            res[key] = self.get_d(key)
+        res["countercharge_side"] = self.get_i("countercharge_side")
         res["dipole_emaxpos"] = self.get_d("dipole_emaxpos_used")
         res["converged"] = bool(self.get_i("scf_converged"))
         res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
@@ -364,6 +522,14 @@ class System:
                           f"between steps; use a smearing (smearing='gaussian', smearing_width=...)", RuntimeWarning,
                           stacklevel=2)
         return res
+
+    def hirshfeld(self) -> np.ndarray:
+        """Periodic valence Hirshfeld labels ``[natoms, 2]``: charge in e and moment in Bohr magnetons.
+
+        Integrates the spin densities with the same normalized stockholder weights from the UPF pseudo-
+        atoms. No core, uniform background, gate or bound solvent charge is assigned to atoms.
+        """
+        return self.array("hirshfeld", np.float64, (len(self.atom_species), 2))
 
     def hubbard_occupations(self) -> np.ndarray:
         """DFT+U occupations of the last SCF state: [nspin, natoms, nmax, nmax] (zero blocks without U)."""

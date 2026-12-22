@@ -46,79 +46,82 @@ void Chefsi::randomize(unsigned seed) {
   have_ritz_ = false;
 }
 
-std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
-  // Lanczos on one vector per channel; bound = Gershgorin bound of the tridiagonal matrix + last beta.
-  const PwBasis& basis = ham_.basis();
-  const int nks = nks_, npw = npw_;
-  ArenaScope scope(dev_.arena());
-  Arena& ar = dev_.arena();
+std::vector<ChefsiSpectrum> chefsi_spectrum(Device& dev, Hamiltonian& ham, const KSlice* slice, int steps, unsigned seed) {
+  // Lanczos on one vector per channel; Gershgorin bounds of the tridiagonal matrix widened by last beta.
+  const PwBasis& basis = ham.basis();
+  const int nks = ham.nks(), npw = basis.npw_pad();
+  const bool ov = ham.has_overlap();
+  ArenaScope scope(dev.arena());
+  Arena& ar = dev.arena();
   const i64 n = static_cast<i64>(nks) * npw;
   c64* v = ar.alloc<c64>(n);
   c64* vp = ar.alloc_zero<c64>(n);
   c64* w = ar.alloc<c64>(n);
   double* d_s = ar.alloc<double>(nks);
-  random_start(dev_, basis, nks, 1, seed + 7919u, v, -1, kslice_);
-  reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(v[ks * npw + g]); }, d_s);
-  parallel_for(dev_, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
+  random_start(dev, basis, nks, 1, seed + 7919u, v, -1, slice);
+  reduce_rows(dev, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(v[ks * npw + g]); }, d_s);
+  parallel_for(dev, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
   // With an overlap: Lanczos of S^-1 H in the S inner product (sw holds S w for the norms)
-  c64* sw = ov_ ? ar.alloc<c64>(n) : nullptr;
+  c64* sw = ov ? ar.alloc<c64>(n) : nullptr;
   auto s_norm2 = [&](c64* a, double* out) {  // out[ks] = a^H S a (or |a|^2)
-    if (ov_) {
-      ham_.apply_s(a, sw, 1);
+    if (ov) {
+      ham.apply_s(a, sw, 1);
       c64* s = sw;
-      reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) {
+      reduce_rows(dev, nks, npw, [=] __device__(i64 ks, i64 g) {
         const c64 p = a[ks * npw + g], q = s[ks * npw + g];
         return p.re * q.re + p.im * q.im;
       }, out);
     } else {
-      reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(a[ks * npw + g]); }, out);
+      reduce_rows(dev, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(a[ks * npw + g]); }, out);
     }
   };
   std::vector<double> alpha(static_cast<std::size_t>(nks) * steps), beta(static_cast<std::size_t>(nks) * (steps + 1), 0.0);
   std::vector<double> hs(nks);
   double* d_b = ar.alloc_zero<double>(nks);
-  if (ov_) {  // S-normalise the start
+  if (ov) {  // S-normalise the start
     s_norm2(v, d_s);
-    parallel_for(dev_, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
+    parallel_for(dev, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
   }
   for (int j = 0; j < steps; ++j) {
-    ham_.apply(v, w, 1);
+    ham.apply(v, w, 1);
     // alpha = Re <v|w>  (= Re v^H S (S^-1 H v))
-    reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) {
+    reduce_rows(dev, nks, npw, [=] __device__(i64 ks, i64 g) {
       const c64 a = v[ks * npw + g], b = w[ks * npw + g];
       return a.re * b.re + a.im * b.im;
     }, d_s);
-    dev_.download(hs.data(), d_s, nks * sizeof(double));
+    dev.download(hs.data(), d_s, nks * sizeof(double));
     for (int ks = 0; ks < nks; ++ks) alpha[static_cast<std::size_t>(ks) * steps + j] = hs[ks];
-    if (ov_) ham_.apply_s_inv(w, w, 1);
+    if (ov) ham.apply_s_inv(w, w, 1);
     // w <- w - alpha v - beta v_prev ; beta_next = |w| (S norm)
-    parallel_for(dev_, n, [=] __device__(i64 i) {
+    parallel_for(dev, n, [=] __device__(i64 i) {
       const i64 ks = i / npw;
       w[i] = w[i] - v[i] * d_s[ks] - vp[i] * d_b[ks];
     });
     s_norm2(w, d_b);
-    dev_.download(hs.data(), d_b, nks * sizeof(double));
+    dev.download(hs.data(), d_b, nks * sizeof(double));
     for (int ks = 0; ks < nks; ++ks) {
       hs[ks] = std::sqrt(hs[ks]);
       beta[static_cast<std::size_t>(ks) * (steps + 1) + j + 1] = hs[ks];
     }
-    dev_.upload(d_b, hs.data(), nks * sizeof(double));
+    dev.upload(d_b, hs.data(), nks * sizeof(double));
     // v_prev <- v, v <- w / beta
-    parallel_for(dev_, n, [=] __device__(i64 i) {
+    parallel_for(dev, n, [=] __device__(i64 i) {
       const double b = d_b[i / npw];
       vp[i] = v[i];
       v[i] = b > 0.0 ? w[i] * (1.0 / b) : c64{0.0, 0.0};
     });
   }
-  std::vector<double> bound(nks);
+  std::vector<ChefsiSpectrum> bound(nks);
   for (int ks = 0; ks < nks; ++ks) {
-    double b = -1e300;
+    double a = 1e300, b = -1e300;
     for (int j = 0; j < steps; ++j) {
       const double bl = beta[static_cast<std::size_t>(ks) * (steps + 1) + j];
       const double br = j + 1 < steps ? beta[static_cast<std::size_t>(ks) * (steps + 1) + j + 1] : 0.0;
+      a = std::min(a, alpha[static_cast<std::size_t>(ks) * steps + j] - bl - br);
       b = std::max(b, alpha[static_cast<std::size_t>(ks) * steps + j] + bl + br);
     }
-    bound[ks] = b + beta[static_cast<std::size_t>(ks) * (steps + 1) + steps];
+    const double last = beta[static_cast<std::size_t>(ks) * (steps + 1) + steps];
+    bound[ks] = {a - last, b + last};
   }
   return bound;
 }
@@ -257,7 +260,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
   // the potential may have changed since the last call: refresh H x and the Ritz values
   res.max_residual = rayleigh_ritz();
   have_ritz_ = true;
-  const std::vector<double> upper = upper_bounds(10, 12345u);
+  const auto spectrum = chefsi_spectrum(dev_, ham_, kslice_, 10, 12345u);
 
   for (int it = 0;; ++it) {
     res.iterations = it;
@@ -271,7 +274,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
     for (int ks = 0; ks < nks; ++ks) {
       const double a0 = eps_[static_cast<std::size_t>(ks) * nb];
       double a = eps_[static_cast<std::size_t>(ks) * nb + nb - 1];
-      const double b = std::max(upper[ks], a + 1e-3);
+      const double b = std::max(spectrum[ks].high, a + 1e-3);
       if (a <= a0) a = a0 + 1e-3 * (b - a0);
       const double e = 0.5 * (b - a), c = 0.5 * (b + a);
       par[3 * ks] = c;

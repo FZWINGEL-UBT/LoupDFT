@@ -36,6 +36,7 @@ struct DipoleOptions {
   double emaxpos = -1.0;  // fractional start of jump in [0, 1), or < 0 for auto-placement
   double eopreg = 0.1;    // fractional width of jump in (0, 1)
   double eamp = 0.0;      // external uniform z-field, Ha/Bohr
+  double counter_dipole = 0.0;  // -q u(z_sheet), with a fixed sheet carrying -q
 };
 
 struct DipoleState {
@@ -43,6 +44,7 @@ struct DipoleState {
   double dipole = 0.0;
   double dipole_el = 0.0;
   double dipole_ion = 0.0;
+  double dipole_countercharge = 0.0;
   double dipole_field = 0.0;
   double emaxpos_used = 0.0;
   double jump_charge = 0.0;
@@ -72,6 +74,9 @@ class DipoleCorrection {
   // Places jump midpoint (emaxpos + eopreg/2) at the center of the largest periodic atomic gap in frac[:, 2].
   static double find_auto_emaxpos(const AtomList& atoms, double eopreg);
 
+  // Exclusion radius for an external plane or a dielectric boundary, in Bohr.
+  static double augmentation_radius(const Species& sp);
+
   // Re-validates atom & augmentation clearance against the frozen jump region and refreshes ion_dipole_.
   void update_ions(const AtomList& atoms, const SpeciesTables& tables, const std::vector<Species>* species = nullptr);
 
@@ -81,10 +86,10 @@ class DipoleCorrection {
                                std::vector<double>& out_n3);
 
   // Evaluates dipole moments, field, energy, and jump-region charge from total density rtot[nfft].
-  DipoleState evaluate(const double* rtot) const;
+  DipoleState evaluate(const double* rtot, std::vector<double>* rho_planar = nullptr) const;
 
   // Evaluates DipoleState and adds V_saw(r) = (eamp - dipole_field) * u(r) onto vhl_r[nfft].
-  DipoleState add_potential(const double* rtot, double* vhl_r) const;
+  DipoleState add_potential(const double* rtot, double* vhl_r, std::vector<double>* rho_planar = nullptr) const;
 
   // Hellmann-Feynman ionic forces F_I = (eamp - dipole_field) * Z_I * n_hat (Ha/Bohr).
   std::vector<Vec3> forces(const AtomList& atoms, const SpeciesTables& tables, const DipoleState& st) const;
@@ -107,7 +112,7 @@ class DipoleCorrection {
 
   // Computes ionic, electronic, and total z-dipole wrapped around the circular slab center s_c for 2D slabs.
   static DipoleState compute_2d_dipole(const Lattice& lat, const AtomList& atoms, const SpeciesTables& tables,
-                                       const std::vector<double>& rho_planar);
+                                       const std::vector<double>& rho_planar, double sheet = 0.0, double charge = 0.0);
 
   const DipoleOptions& options() const { return opt_; }
   double emaxpos_used() const { return emaxpos_used_; }

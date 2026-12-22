@@ -250,7 +250,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     } else {
       kn = ham_.kinetic_nonlocal_energy(y, dw, m);
     }
-    const double f = kn + en.local + en.hartree + en.xc + en.dipole + res.e_ewald + (hubbard_ ? hubbard_->energy(ns) : 0.0) +
+    const double f = kn + en.local + en.hartree + en.xc + en.dipole + en.environment + res.e_ewald + (hubbard_ ? hubbard_->energy(ns) : 0.0) +
                      (paw_ ? pe.total : 0.0) + p.ts;
     // Hs = Y^H H Y, and the band gradient (1 - Y Y^H) H Y diag(fill) U^H
     ham_.apply(y, hy, m);
@@ -621,7 +621,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
   res.fermi = occ.fermi;
   res.fermi_spin = occ.fermi_spin;
   res.occupations = occ.occ;
-  res.energy = e_one + en.hartree + en.xc + en.dipole + res.e_ewald + e_u + occ.smearing_term + (paw_ ? pe.total : 0.0);
+  res.energy = e_one + en.hartree + en.xc + en.dipole + en.environment + res.e_ewald + e_u + occ.smearing_term + (paw_ ? pe.total : 0.0);
   res.top_occupation = 0.0;
   for (int ks = 0; ks < nks; ++ks)
     res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[static_cast<std::size_t>(ks) * m + m - 1]) / gdeg);

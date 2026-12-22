@@ -9,8 +9,8 @@
 // density tau as well, and "- int v_tau,in tau_out" joins the double-counting term. The density is mixed;
 // tau is not: each step's v_tau is made from the tau of the previous step's wavefunctions (the first
 // step's from the estimate tau_unif + tau_W of the starting density).
-// Wavefunctions, densities and potentials stay on the device; the host sees eigenvalues, a handful of
-// scalars per iteration, and the small mixing matrices.
+// Densities and potentials stay on the device. Wavefunctions are resident too except in k-point windows
+// and the streamed single-channel solver, which back the other channels on the host.
 #pragma once
 #include <array>
 #include <cmath>
@@ -31,6 +31,7 @@
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
 #include "operators/symmetrizer.hpp"
+#include "solvers/channel_driver.hpp"
 #include "solvers/eigensolver.hpp"
 #include "solvers/kwindows.hpp"
 #include "solvers/mixer.hpp"
@@ -232,6 +233,9 @@ struct ScfResult {
   double e_hartree = 0.0, e_xc = 0.0, e_local = 0.0, e_ewald = 0.0;
   double e_hubbard = 0.0;      // E_U of DFT+U
   double e_dipole = 0.0;       // self-consistent z-dipole and/or external sawtooth field energy (Ha)
+  double e_countercharge = 0.0, e_solvation = 0.0;
+  double v_reference = 0.0;  // dE/dq at fixed electronic density (zero for periodic jellium)
+  double dipole_countercharge = 0.0;
   // Slab electrostatics diagnostics (NaN when inactive, or when eamp != 0 for vacuum levels / work functions):
   double dipole = std::numeric_limits<double>::quiet_NaN();
   double dipole_el = std::numeric_limits<double>::quiet_NaN();
@@ -431,6 +435,7 @@ class ScfDriver {
   void set_band_comm(Comm* comm);
  private:
   KWindows* kw_ = nullptr;
+  ChannelDriver* channels_ = nullptr;
   Comm* comm_ = nullptr;
   const KSlice* slice_ = nullptr;
   std::vector<double> kweight_all_;

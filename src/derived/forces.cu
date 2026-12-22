@@ -1,5 +1,6 @@
 #include "derived/forces.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "core/parallel_for.cuh"
@@ -11,11 +12,9 @@ namespace {
 
 // target[atom of q] -= 2 sum_k sum_G (k+G) Im[B_q conj(Y_q)]: the forces of a projector set's table B
 // (the set's d_table(), or the plain one of dressed Hubbard projectors) contracted with an adjoint y
-void add_set_forces(Device& dev, const PwBasis& wb, int nks, const NonlocalProjectors& nl, const c64* table,
-                    const c64* y, std::vector<Vec3>& target) {
-  const int nk = wb.nk(), npw = wb.npw_pad(), nproj = nl.nproj();
-  ArenaScope scope(dev.arena());
-  double* d_g = dev.arena().alloc<double>(static_cast<i64>(nproj) * 3);
+void projector_sums(Device& dev, const PwBasis& wb, int nks, int nproj, const c64* table, const c64* y,
+                    double* d_g) {
+  const int nk = wb.nk(), npw = wb.npw_pad();
   const double* kpg = wb.d_kpg();
   reduce_rows_tiled_k<3>(dev, nproj, static_cast<i64>(nks) * npw, [=] __device__(i64 q, i64 col, double* acc) {
     const i64 ks = col / npw;
@@ -30,10 +29,29 @@ void add_set_forces(Device& dev, const PwBasis& wb, int nks, const NonlocalProje
     acc[1] += kpg[kg + 1] * zi;
     acc[2] += kpg[kg + 2] * zi;
   }, d_g);
-  std::vector<double> gh(static_cast<std::size_t>(nproj) * 3, 0.0);
-  dev.download(gh.data(), d_g, gh.size() * sizeof(double));
-  for (int q = 0; q < nproj; ++q)
+}
+
+void add_projector_sums(const NonlocalProjectors& nl, const double* gh, std::vector<Vec3>& target) {
+  for (int q = 0; q < nl.nproj(); ++q)
     for (int c = 0; c < 3; ++c) target[nl.proj_atom()[q]][c] -= 2.0 * gh[3 * q + c];
+}
+
+void add_set_forces(Device& dev, const PwBasis& wb, int nks, const NonlocalProjectors& nl, const c64* table,
+                    const c64* y, std::vector<Vec3>& target) {
+  ArenaScope scope(dev.arena());
+  const i64 size = static_cast<i64>(nl.nproj()) * 3;
+  double* d_g = dev.arena().alloc<double>(size);
+  projector_sums(dev, wb, nks, nl.nproj(), table, y, d_g);
+  std::vector<double> gh(size);
+  dev.download(gh.data(), d_g, gh.size() * sizeof(double));
+  add_projector_sums(nl, gh.data(), target);
+}
+
+void sum_terms(ForceTerms& out) {
+  for (std::size_t a = 0; a < out.total.size(); ++a)
+    for (int c = 0; c < 3; ++c)
+      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c] +
+                        out.augmentation[a][c] + out.dipole[a][c];
 }
 
 }  // namespace
@@ -50,13 +68,10 @@ Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
       tables_(tables),
       dipole_(dipole ? dipole : potential.dipole()) {}
 
-ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
-                           const UltrasoftState* us, DerivativeShare* share) {
-  ScopedTimer timer(dev_, "forces");
+ForceTerms Forces::common(const double* rho, const double* tau, DerivativeShare* share) {
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = potential_.nspin(), natoms = atoms_.natoms();
-  const double vol = basis.lattice().volume();
   ForceTerms out;
   const Vec3 zero{{0.0, 0.0, 0.0}};
   out.local.assign(natoms, zero);
@@ -68,16 +83,19 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
+  if (waves_only_) {
+    out.ewald.assign(natoms, zero);
+    return out;
+  }
   {
     ScopedTimer t(dev_, "forces: Ewald");
     out.ewald = ions_.ewald(atoms_).forces;
   }
 
-  ArenaScope scope(dev_.arena());
-  Arena& ar = dev_.arena();
-
   // ---- local and core terms: one sum over the density sphere per atom ----
+  Arena& ar = dev_.arena();
   {
+    ArenaScope scope(ar);
     ScopedTimer t(dev_, "forces: local and core");
     c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
     c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);  // (only needed with a core charge)
@@ -149,6 +167,86 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       }
   }
 
+  if (dipole_ || potential_.environment()) {
+    ScopedTimer t(dev_, "forces: dipole");
+    ArenaScope dip_scope(dev_.arena());
+    const double* rtot = rho;
+    if (nspin == 2) {
+      double* rtot_buf = ar.alloc<double>(n);
+      parallel_for(dev_, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
+      rtot = rtot_buf;
+    }
+    std::vector<double> planar;
+    if (dipole_) {
+      const DipoleState ds = dipole_->evaluate(rtot, &planar);
+      out.dipole = dipole_->forces(atoms_, tables_, ds);
+    } else {
+      DipoleCorrection::planar_average_z(dev_, grid_, rtot, 1, true, planar);
+    }
+    if (const auto* env = potential_.environment()) env->evaluate(planar, nullptr, &out.dipole);
+  }
+  sum_terms(out);
+  return out;
+}
+
+void Forces::add_channel(ForceTerms& out, const c64* psi, const double* weight, int nband, int spin, int band_tile) {
+  const PwBasis& wb = ham_.basis();
+  LDFT_REQUIRE(wb.nk() == 1 && !wb.gamma_half() && !ham_.has_overlap() && !ham_.hubbard_ortho(),
+               "streamed forces need one complex k-point, NC potentials and atomic Hubbard projectors");
+  LDFT_REQUIRE(spin >= 0 && spin < potential_.nspin() && nband >= 0 && band_tile > 0,
+               "invalid streamed force channel dimensions");
+  if (nband == 0) return;
+  ScopedTimer timer(dev_, "forces: channel");
+  Arena& ar = dev_.arena();
+  ArenaScope scope(ar);
+  const int npw = wb.npw_pad();
+  const auto& beta = ham_.nonlocal();
+  const auto* hub = ham_.hubbard();
+  const i64 rows = static_cast<i64>(beta.nproj()) + (hub ? hub->nproj() : 0);
+  if (!rows) return;
+  double* sums = ar.alloc<double>(3 * rows);
+  const NonlocalProjectors* sets[] = {&beta, hub};
+  for (const auto* nl : sets) {
+    if (!nl || !nl->nproj()) continue;
+    ArenaScope set_scope(ar);
+    const int capacity = nl->tile_capacity();
+    const i64 np = static_cast<i64>(capacity) * std::min(nband, band_tile);
+    c64* p = ar.alloc<c64>(np);
+    c64* dp = ar.alloc<c64>(np);
+    c64* y = ar.alloc<c64>(static_cast<i64>(capacity) * npw);
+    double* dst = sums + (nl == hub ? 3LL * beta.nproj() : 0);
+    // Each tile contains complete D blocks. Accumulate Y_t = X (D_t B_t^H X W)^H
+    // over band tiles, then contract all three phase derivatives before replacing B_t.
+    for (const auto& t : nl->tiles()) {
+      const int count = t.count;
+      const c64* table = nullptr;
+      for (int b = 0; b < nband; b += band_tile) {
+        const int nb = std::min(nband - b, band_tile);
+        const c64* x = psi + static_cast<i64>(b) * npw;
+        table = nl->project_tile(t, x, p, dp, nb, spin);
+        parallel_for(dev_, static_cast<i64>(count) * nb, [=] __device__(i64 i) {
+          dp[i] = dp[i] * weight[b + i / count];
+        });
+        gemm_batched(dev_, 'N', 'C', npw, count, nb, c64{1, 0}, x, npw, 0, dp, count, 0,
+                     c64{b ? 1.0 : 0.0, 0}, y, npw, 0, 1);
+      }
+      projector_sums(dev_, wb, 1, count, table, y, dst + 3LL * t.first);
+    }
+  }
+  std::vector<double> host(3 * rows);
+  dev_.download(host.data(), sums, host.size() * sizeof(double));
+  add_projector_sums(beta, host.data(), out.nonlocal);
+  if (hub) add_projector_sums(*hub, host.data() + 3LL * beta.nproj(), out.hubbard);
+  sum_terms(out);
+}
+
+ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
+                           const UltrasoftState* us, DerivativeShare* share) {
+  ScopedTimer timer(dev_, "forces");
+  ForceTerms out = common(rho, tau, share);
+  Arena& ar = dev_.arena();
+  const int nspin = potential_.nspin();
+
   // ---- non-local term, and the Hubbard term of DFT+U (the same formula over another projector set) ----
   const NonlocalProjectors* sets[2] = {&ham_.nonlocal(), ham_.hubbard()};
   std::vector<Vec3>* targets[2] = {&out.nonlocal, &out.hubbard};
@@ -195,25 +293,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   }
 
   if (us && !waves_only_) us->aug->add_forces(us->veff, *us->bec, out.augmentation);
-  if (!waves_only_ && dipole_ != nullptr) {
-    ScopedTimer t(dev_, "forces: dipole");
-    ArenaScope dip_scope(dev_.arena());
-    const double* rtot = rho;
-    if (nspin == 2) {
-      double* rtot_buf = ar.alloc<double>(n);
-      parallel_for(dev_, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
-      rtot = rtot_buf;
-    }
-    const DipoleState ds = dipole_->evaluate(rtot);
-    out.dipole = dipole_->forces(atoms_, tables_, ds);
-  }
-  if (waves_only_)
-    for (auto* f : {&out.ewald, &out.local, &out.core, &out.dipole}) f->assign(natoms, zero);
-  for (int a = 0; a < natoms; ++a)
-    for (int c = 0; c < 3; ++c)
-      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c] +
-                        out.augmentation[a][c] + out.dipole[a][c];
-  (void)vol;
+  sum_terms(out);
   return out;
 }
 

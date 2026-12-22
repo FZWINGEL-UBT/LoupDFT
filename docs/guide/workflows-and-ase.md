@@ -4,7 +4,7 @@ On top of `loupdft.system.System` and the molecular GTO engine, LoupDFT ships pl
 
 ## Plane-wave ASE calculator (`loupdft.calculator.LoupDFT`)
 
-[`loupdft.calculator.LoupDFT`](../reference/api.md) implements ASE's `Calculator` interface with properties `energy`, `free_energy`, `forces`, `stress`, `magmom`, and `dipole`.
+[`loupdft.calculator.LoupDFT`](../reference/api.md) implements ASE's `Calculator` interface with properties `energy`, `free_energy`, `forces`, `stress`, `magmom`, `dipole`, `charges` and `magmoms`.
 
 ```python
 from ase.build import bulk
@@ -28,11 +28,11 @@ atoms.calc.close()           # release GPU arena explicitly when finished
 
 ### Units and conventions
 
-- **External ASE units:** Energies in eV (`energy` and `free_energy` both report the free energy $F = E - TS$, the quantity from which forces and stress derive), lengths in Å, forces in eV/Å, stress in ASE's tensile-positive 6-component Voigt order `[xx, yy, zz, yz, xz, xy]` in $\text{eV/Å}^3$ ($\sigma_{\text{ASE}} = -\sigma_{\text{engine}} \cdot \text{Ha}/\text{Bohr}^3$), and dipole moment in $e\cdot\text{Å}$.
+- **External ASE units:** Energies in eV (`energy` and `free_energy` both report $F = E - TS$ at fixed charge or $\Omega=F-\mu_\text{target}N$ at fixed potential), lengths in Å, forces in eV/Å, stress in ASE's tensile-positive 6-component Voigt order `[xx, yy, zz, yz, xz, xy]` in $\text{eV/Å}^3$ ($\sigma_{\text{ASE}} = -\sigma_{\text{engine}} \cdot \text{Ha}/\text{Bohr}^3$), and dipole moment in $e\cdot\text{Å}$.
 - **Periodic boundary conditions:** `atoms.pbc` must be `(True, True, True)` in general (place molecules and slabs in a periodic box with vacuum). When `coulomb_truncation="2d"` is set, `pbc=(True, True, False)` is also accepted provided `cell[2]` is non-zero.
 - **Lazy, shared derivatives:** Requesting only `energy` computes neither forces nor stress; requesting `forces` computes no stress; requesting both `forces` and `stress` in one `calculate` call invokes `System.forces_and_stress()`, sharing common terms.
 - **State reuse and cell adoption:** By default (`reuse=True`), fixed-cell moves call `System.set_positions()` for warm restarts, and small cell changes below `adopt_strain=0.005` (0.5%) call `System.adopt()` automatically (falling back cleanly to a cold start if memory or compatibility prevents adoption). Breaking a symmetry operation in use or entering the dipole jump region triggers a fresh `System`.
-- **Spin polarization:** If `spinpol=None` (default), `nspin=2` is enabled automatically whenever any entry of `atoms.get_initial_magnetic_moments()` exceeds `1e-8`. Distinct `(element, initial_moment)` pairs become distinct engine species so antiferromagnetic sublattices remain distinguishable under symmetry. Spin-polarized ASE calculations require a `smearing` tuple.
+- **Spin polarization:** If `spinpol=None` (default), `nspin=2` is enabled automatically when `fixed_moment` is specified (including zero) or any initial magnetic moment exceeds `1e-8` in magnitude. Distinct `(element, initial_moment)` pairs become distinct engine species so antiferromagnetic sublattices remain distinguishable under symmetry. Supply a `smearing` tuple for a spin-polarized calculation.
 - **Inspection & cleanup:** `calc.last` holds the engine's last SCF result dictionary (in Hartree atomic units, scaled by `copies` for extensive quantities when folded); `calc.counts` tracks `systems`, `scf`, `restarts`, `adoptions` (present once an adoption occurs), `forces`, and `stress`; `calc.close()` releases device memory while keeping `calc.results`.
 
 ### Calculator parameters
@@ -45,16 +45,24 @@ atoms.calc.close()           # release GPU arena explicitly when finished
 | `kshift` | `(0, 0, 0)` | Mesh half-step shifts `(s1, s2, s3)` (`0` or `1`) |
 | `xc` | `"pbe"` | Exchange-correlation functional (`"lda_pz"`, `"lda_pw"`, `"pbe"`, `"r2scan"`, ...) |
 | `nbands` | `0` | Band count (`0`: automatic occupied + margin) |
+| `empty_bands` | `None` | Replace the automatic empty-band margin, not compatible with an explicit positive `nbands` |
+| `fixed_moment` | `None` | Total $N_\uparrow-N_\downarrow$; implies spin polarization with `spinpol=None` |
+| `charge` | `None` | Whole-cell charge in $e$; otherwise read `atoms.info["charge"]` or use zero |
+| `countercharge_z` | `None` | Fractional position of the fixed planar counterelectrode |
+| `solvent_epsilon`, `solvent_zmin`, `solvent_zmax` | `None` | Permittivity and fractional endpoints of an ion-free planar dielectric interval |
+| `target_fermi`, `target_work_function` | `None` | Alternative vacuum-relative electron potential or work-function target in eV |
+| `charge_bounds` | `(-0.1, 0.1)` | Lower and upper whole-cell charges in $e$ for a potential target |
+| `potential_tol`, `potential_maxiter` | `1e-4`, `32` | Absolute residual in eV and maximum interior trials after evaluating the bracket ends |
 | `spinpol` | `None` | `None`: auto from initial magnetic moments; `True`/`False` explicit |
 | `smearing` | `None` | `None` or `(name, width_eV)`, e.g. `("marzari-vanderbilt", 0.2)` |
 | `symmetry` | `True` | Reduce k-mesh and symmetrize density/forces/stress via crystal space group |
-| `remove_net_force` | `True` | Subtract mean force (grid egg-box drift) from returned forces |
+| `remove_net_force` | `True` | Subtract mean grid drift only in neutral calculations without an applied field, gate or dielectric |
 | `d3` | `False` | Add D3(BJ) dispersion (`"pbe"`, `"pbe_qe"`, `"r2scan"`; requires `dftd3`) |
 | `reuse` | `True` | Keep `System` and electronic state across moves (`False` always starts cold) |
 | `adopt_strain` | `0.005` | Max strain element for automatic `System.adopt` (`0` disables) |
 | `fold` | `False` | Detect exact supercell repeats and solve via the primitive motif (`loupdft.folding`) |
 | `dipole_correction` | `False` | Enable self-consistent Neugebauer–Scheffler $z$-dipole correction (requires $\mathbf{a}_1,\mathbf{a}_2$ in $xy$-plane, $\mathbf{a}_3 = (0,0,L_z)$) |
-| `dipole_emaxpos` | `"auto"` | Fractional $z$ start of sawtooth turnaround ramp (`"auto"` or float in $[0, 1)$) |
+| `dipole_emaxpos` | `"auto"` | Fractional $z$ start of sawtooth turnaround ramp; `"auto"` centers the jump on the cell boundary for a gate or dielectric and in the largest vacuum gap otherwise |
 | `dipole_eopreg` | `0.1` | Fractional width of sawtooth turnaround ramp in $(0, 1)$ |
 | `dipole_eamp` | `0.0` | External electric field along $+z$ in **V/Å** (converted internally to Ha/Bohr) |
 | `coulomb_truncation` | `"none"` | `"none"` or `"2d"` (Sohier et al. 2017 2D Coulomb cutoff; incompatible with `dipole_correction=True`, compatible with bare `dipole_eamp != 0`) |
@@ -69,6 +77,40 @@ After any calculation, `LoupDFT` exposes helper methods in ASE units (**eV**, **
 - `calc.get_vacuum_levels()` → `(v_vac_low_eV, v_vac_high_eV)` in **eV**.
 - `calc.get_planar_potential()` → `{"z", "v_elstat", "rho"}`: 1D `float64` arrays of length `n3`, with `z` in **Å** (`[0, L_z)`), `v_elstat = V_loc + V_H + V_saw` (excluding $V_{\text{xc}}$) in **eV**, and `rho` in **$e/\text{Å}^3$**.
 - `atoms.get_dipole_moment()` / `calc.results["dipole"]` → `[0.0, 0.0, dipole_z_eA]` in **$e\cdot\text{Å}$** whenever `dipole_correction=True`, `dipole_eamp != 0`, or `coulomb_truncation="2d"` is active (raising `PropertyNotImplementedError` otherwise).
+
+### Fixed charge and constant potential
+
+Positive `charge` removes electrons; explicit `charge=0` overrides even a nonzero `atoms.info["charge"]`. Otherwise the calculator tracks changes to that info entry. For a charged periodic box the compensator is uniform; for a slab, choose a [fixed counterelectrode](plane-wave.md#charge-and-counterelectrodes). Its position determines which side is referenced and the capacitance. For example, for a slab centered around fractional $z=0.5$ with **ample vacuum** on both sides:
+
+```python
+# slab is an ASE Atoms, pp maps symbols to UPF paths. Use the same gate in both runs.
+calc = LoupDFT(pseudopotentials=pp, ecut=1000, kpts=(2, 2, 1), xc="pbe",
+               smearing=("marzari-vanderbilt", 0.1), spinpol=True,
+               dipole_correction=True, dipole_emaxpos=0.95, countercharge_z=0.78,
+               charge=0.05)
+slab.calc = calc
+F = slab.get_potential_energy()
+print(calc.results["nelec"], calc.results["charge_per_area"], calc.get_work_functions())
+
+# Use either target_work_function=W or target_fermi=-W, not both.
+# Do not leave a fixed charge in slab.info when switching to potential control.
+slab.info.pop("charge", None)
+calc.set(charge=None, target_work_function=4.8, charge_bounds=(-0.1, 0.1))
+omega = slab.get_potential_energy()
+forces = slab.get_forces()
+print(calc.results["charge"], calc.results["electron_mu"], calc.results["helmholtz_free_energy"])
+q, m = slab.get_charges(), slab.get_magnetic_moments()
+calc.close()
+```
+
+The numerical target and bracket are illustrative. Start with fixed-charge runs to choose a stable, metallic interval spanning the target. Specify a fixed `countercharge_z` even at zero charge, positive-width smearing, and either the dipole correction or the 2D cutoff. With a gate, the default dipole jump is centered on the cell boundary; keep the jump and gate fixed across geometries. Do not apply a simultaneous external field. The selected side must have a flat, low-density sample **beyond** the gate matching the conjugate potential to within 0.02 eV. Increase vacuum or move the gate if the check fails. For an optional [planar dielectric](plane-wave.md#fixed-planar-dielectric), keep the interval between the slab and gate clear of all atoms.
+
+Each trial is a separate converged SCF, one live `System` at a time. The solver brackets `electron_mu` $=dF/dN$ on the stable branch and requires the actual eV residual to meet `potential_tol`. An unbracketed target, failed SCF or unresolved residual raises an error. This assumes a continuous branch; check for competing magnetic states and vacuum electron spill. The absolute target is **not** a potential versus SHE. `get_fermi_level()` is the raw cell-gauge Fermi level; `get_work_functions()` reports two sampled surface values, not the reservoir potential.
+
+- `calc.results["nelec"]`, `["charge"]` and `["charge_per_area"]` report the electron count, net charge ($e$) and **whole-cell** net charge divided by $|\mathbf a_1\times\mathbf a_2|$ ($e/\mathrm{Å}^2$), **not** a partition between faces.
+- With a gate, `["electron_mu"]` and `["work_function"]` are the achieved conjugate electron potential and its negative (eV). At fixed potential `["grand_potential"]`, `["energy"]` and `["free_energy"]` all equal $\Omega=F-\mu_\text{target}N$; `["helmholtz_free_energy"]` retains $F$, including D3 if enabled. At stationarity the implicit charge response cancels from the derivative of $\Omega$, so the fixed-$N$ forces at the solution are its forces. Do not subtract their mean. Stress is unavailable with net charge, a gate or a dielectric.
+- `slab.get_charges()` and `slab.get_magnetic_moments()` request [Hirshfeld valence labels](plane-wave.md#occupied-and-empty-bands) ($e$, $\mu_B$) together from the converged density, without a second SCF. Their sums reproduce the cell charge and spin moment. Ask before `close()`. With `fold=True`, charge, fixed moment and band counts refer to the full input cell and atomic labels are mapped back to its original order.
+- **Field-induced charge:** compare two converged calculations differing only by `dipole_eamp`. `field_calc.get_induced_charge(zero_field_calc, zmin, zmax)` returns $-A\int_{z_\min}^{z_\max}[\bar n_E(z)-\bar n_0(z)]\,dz$ in $e$ (positive for electron depletion), using a periodic linear interpolant and Å bounds within `[0, Lz]`. Use identical geometry, total charge, grid and slab boundary conditions. A dipole-corrected reference retains its planar profile after `close()`. Divide by area for a surface density and check sensitivity to the dividing plane. `dipole_jump_charge` instead diagnoses density in the sawtooth turnaround.
 
 ## Molecular ASE calculator & geometry optimization (`loupdft.molecular_opt`)
 

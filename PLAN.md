@@ -2098,9 +2098,9 @@ Full suite: 608 passed (leeloo).
   with the occupations of all k-points, the density (and tau) per window. Device memory grows with the
   number of k-points only through the basis arrays (36 bytes per plane wave and k-point). The last
   window starts at nk - n: its overlap is solved twice and counted once.
-- **What it gives up.** Energies only: forces, stress, restarts from wavefunctions, DFT+U, ultrasoft and
-  PAW data sets and direct minimisation are refused with it. Two uploads and one download of every
-  vector per SCF step, and no single-precision phase.
+- **What it gives up.** Stress, restarts from wavefunctions, DFT+U, ultrasoft and PAW data sets and
+  direct minimisation are refused with it. Two uploads and one download of every vector per SCF step,
+  and no single-precision phase. Forces use one additional upload pass with the final occupations.
 - **Check** (tests/test_kwindows.py): Si (36 k-points), fcc Al with Fermi-Dirac smearing, spin-polarised
   LiF with r2SCAN, in windows of 1, 3, 4 and nk - 1 against the resident run: energy within 1e-9 Ha,
   eigenvalues and occupations 1e-7. A window of at least nk is the resident mode.
@@ -2437,12 +2437,10 @@ and an A100-SXM4-80GB on Modal.
   GPa, pressure sign throughout. QE's meta-GGA stress through libxc misses a large diagonal term, and part of
   the shear term for Ta. So QE is no stress reference for r2SCAN; vc-relax with it is invalid.
 
-**What this asks of LoupDFT.** Neither item has been started.
-1. **Forces and stress in `k_window`.** Today `k_window` keeps all k-points' wavefunctions in host memory but
-   refuses forces and stress. The extension:
-   - after convergence, one more pass over the windows: upload each window and add its kinetic, nonlocal and
-     tau contributions;
-   - the local, Hartree and XC parts already come from the density.
+**What this asks of LoupDFT.**
+1. **Forces and stress in `k_window`.** Forces now sum nonlocal contributions over the windows after
+   convergence and evaluate the common terms once. Stress remains unavailable: it would also need kinetic
+   and tau contributions from each window, with the local, Hartree and XC parts taken from the density.
 
    Device memory would then scale with the window, not with nk. 56-atom cells at 2×2×2 (one complex k at d12
    is about 16 GB) and the crystal frames would fit the 20 GB cards, at roughly nk × the time of one k-point
@@ -2943,7 +2941,7 @@ Sections 4, 9 and 10 hold the evidence.
 | Static VRAM arena, no allocation per step | built (`src/core/arena.*`; a checked mode for compute-sanitizer since 29 Nov) |
 | Unified padded [N_kspin, N_band_pad, N_pw_pad] layout | built (the L2 plane-wave layout) |
 | Multi-structure batching | built: frames of one cell packed as channels of one Hamiltonian (`System.label_packed`, 1 Dec 2026: one projector product, one batch of transforms, one LOBPCG solve and one density pass for all frames; norm-conserving, one spin, no symmetry; section 9, "The plan's open items"), and several different systems at once from host threads (`loupdft.concurrent`) |
-| (not in the blueprint) k-points beyond the card's memory | built as windows of k-points with the wavefunctions in host memory (`k_window`, section 9): energies only, norm-conserving. A deviation from "100% VRAM-resident", approved by the owner on 30 Nov for the ACWF meshes |
+| (not in the blueprint) k-points beyond the card's memory | built as windows of k-points with the wavefunctions in host memory (`k_window`, section 9): energies and forces, no stress, norm-conserving. A deviation from "100% VRAM-resident", approved by the owner on 30 Nov for the ACWF meshes |
 | CUDA Graphs | built as an option (`cuda_graphs`, off by default): the H product is captured and replayed. It gains 0 to 2.6% on label-sized cells (section 9, 1 Dec 2026): the host's reads between the solver's steps (eigenvalues, small factorisations) are where these cells wait, and they stay |
 | Pruned FFTs with the V_loc psi product fused | built with cuFFT and generated register kernels for the x transforms (cuFFTDx not approved) |
 | Fused PBE and r2SCAN XC kernels in FP64 | built (generated), gated against Libxc 7 |

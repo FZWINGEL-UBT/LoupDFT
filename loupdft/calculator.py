@@ -5,7 +5,8 @@
     atoms.get_potential_energy(); atoms.get_forces(); atoms.get_stress()
 
 ASE units on the outside (eV, Angstrom), Hartree atomic units inside. With a smearing, ``energy`` and
-``free_energy`` are both the free energy F = E - TS, the quantity the forces and the stress derive from.
+``free_energy`` are both F = E - TS at fixed charge, or the grand potential F - mu_target N at fixed
+electron potential. Forces derive from that same energy.
 
 The calculator keeps its engine system (and with it device memory) between calls:
 
@@ -26,12 +27,12 @@ import numpy as np
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes
 from ase.units import Bohr, Hartree
 
-from . import folding
+from . import electrode, folding
 from .system import System, split_params
 
 
 class LoupDFT(Calculator):
-    implemented_properties = ["energy", "free_energy", "forces", "stress", "magmom", "dipole"]
+    implemented_properties = ["energy", "free_energy", "forces", "stress", "magmom", "dipole", "charges", "magmoms"]
     discard_results_on_any_change = True  # set(...) of another parameter value invalidates the results
 
     default_parameters = dict(
@@ -41,6 +42,18 @@ class LoupDFT(Calculator):
         kshift=(0, 0, 0),        # 1 shifts the mesh by half a step along that axis
         xc="pbe",
         nbands=0,                # 0: occupied bands plus a margin
+        empty_bands=None,        # margin above the majority occupied count, instead of nbands
+        fixed_moment=None,       # total N_up - N_down, including all copies when folded
+        charge=None,             # cell charge in e (+ removes); None reads atoms.info["charge"], default zero
+        countercharge_z=None,    # fractional coordinate of the fixed planar counterelectrode
+        solvent_epsilon=None,    # fixed planar dielectric, between the following fractional z coordinates
+        solvent_zmin=None,
+        solvent_zmax=None,
+        target_fermi=None,       # reservoir chemical potential, relative to the selected vacuum, eV
+        target_work_function=None,  # alternatively, its negative, eV
+        charge_bounds=(-0.1, 0.1),  # lower and upper cell charge for a potential target, e
+        potential_tol=1e-4,      # absolute residual, eV
+        potential_maxiter=32,    # maximum interior charge trials after the two bracket ends
         spinpol=None,            # None: spin-polarised if any initial magnetic moment is non-zero
         smearing=None,           # None or (name, width in eV), e.g. ("marzari-vanderbilt", 0.2)
         symmetry=True,
@@ -59,16 +72,38 @@ class LoupDFT(Calculator):
     )
 
     def __init__(self, restart=None, label=None, atoms=None, **kwargs):
+        self._system = None
         super().__init__(restart=restart, label=label, atoms=atoms, **kwargs)
         self.last = None         # the engine's result dictionary of the last SCF
         self.counts = dict(systems=0, scf=0, restarts=0, forces=0, stress=0)
-        self._system = None      # the engine system of the current geometry
         self._key = None         # what it was built for (everything but the positions)
         self._disp = None        # dispersion terms of the current geometry
         self._fold = None        # the folding of the current geometry, when it is calculated through its motif
         self._slab_active = False  # whether dipole correction, external field, or 2D truncation was active
         self._planar = None      # cached planar_potential() in atomic units from the last slab SCF
         self._lz_ang = None      # |cell[2]| in Angstrom for planar potential z-axis conversion
+
+    def set(self, **kwargs):
+        # Keep mutable input dictionaries independent of the caller: editing and
+        # resubmitting the same dict must still trigger ASE's parameter comparison.
+        for key in ("scf", "pseudopotentials"):
+            if kwargs.get(key) is not None:
+                kwargs[key] = dict(kwargs[key])
+        return super().set(**kwargs)
+
+    def reset(self):
+        super().reset()
+        self.close()
+        self.last = self._planar = self._disp = self._fold = None
+
+    def check_state(self, atoms, tol=1e-15):
+        changes = super().check_state(atoms, tol)
+        # ASE's compare_atoms deliberately ignores info. A fractional electron is a real
+        # input change, not a displacement to compare to a geometry tolerance.
+        if self.atoms is not None and self.parameters.charge is None:
+            if not np.array_equal(self.atoms.info.get("charge"), atoms.info.get("charge")):
+                changes.append("charge")
+        return changes
 
     def close(self):
         """Free the engine system (device memory). The results stay."""
@@ -90,7 +125,20 @@ class LoupDFT(Calculator):
             raise ValueError("LoupDFT needs pseudopotentials={element: UPF path} and ecut (eV)")
 
         magmoms = atoms.get_initial_magnetic_moments()
-        spinpol = bool(np.any(np.abs(magmoms) > 1e-8)) if p.spinpol is None else bool(p.spinpol)
+        scf = dict(p.scf or {})
+        if "tot_charge" in scf:
+            raise ValueError("use charge=... or atoms.info['charge'], not scf['tot_charge']")
+        for key in ("empty_bands", "fixed_moment", "countercharge_z", "solvent_epsilon",
+                    "solvent_zmin", "solvent_zmax"):
+            if p[key] is not None:
+                if key in scf:
+                    raise ValueError(f"{key} specified both directly and in scf")
+                scf[key] = p[key]
+        spinpol = bool(p.spinpol)
+        if p.spinpol is None:
+            spinpol = "fixed_moment" in scf or bool(np.any(np.abs(magmoms) > 1e-8))
+        if "fixed_moment" in scf and not spinpol:
+            raise ValueError("fixed_moment requires spinpol=True")
         # one engine species per (element, initial moment): atoms meant to differ stay distinguishable
         keys, species, atom_species = [], [], []
         for sym, m in zip(atoms.get_chemical_symbols(), magmoms):
@@ -118,16 +166,19 @@ class LoupDFT(Calculator):
         if coulomb_trunc != "none":
             params["coulomb_truncation"] = coulomb_trunc
 
-        scf = dict(p.scf or {})
         if p.smearing is not None:
             scf["smearing"] = p.smearing[0]
             scf["smearing_width"] = float(p.smearing[1]) / Hartree
-        elif spinpol:
+        elif spinpol and "smearing" not in scf:
             raise ValueError("spin-polarised calculations need a smearing")
         # what shapes the system (Hubbard shells, precision, slab electrostatics, the smearing that sets the
         # number of bands) must be there when it is built: passed to scf() it would be refused
         build, scf = split_params(scf)
         params.update(build)
+        charge = atoms.info.get("charge") if p.charge is None else p.charge
+        target = electrode.target_mu(p, params, scf, charge)
+        if charge is not None:
+            params["tot_charge"] = electrode.finite(charge, "charge")
 
         pbc = tuple(bool(x) for x in atoms.pbc)
         coulomb_2d = str(params.get("coulomb_truncation", "none") or "none").lower() == "2d"
@@ -145,6 +196,8 @@ class LoupDFT(Calculator):
             bool(params.get("dipole_correction", False))
             or abs(float(params.get("dipole_eamp", 0.0))) > 0.0
             or coulomb_2d
+            or "countercharge_z" in params
+            or params.get("solvent_epsilon", 1) != 1
         )
 
         cell = np.asarray(atoms.cell, dtype=float) / Bohr
@@ -163,13 +216,65 @@ class LoupDFT(Calculator):
             mesh = dict(kpts=kpts, weights=weights)
             cell, frac = fold.motif["cell"], fold.motif["frac"]
             atom_species = [int(a) for a in fold.motif["atom_species"]]
-            if params.get("nbands"):
-                params["nbands"] = -(-params["nbands"] // fold.copies)
-            for name in ("fft1", "fft2", "fft3"):
-                params.pop(name, None)
-        key = (cell.tobytes(), tuple(species), tuple(atom_species), tuple(keys), float(p.ecut), kmesh, kshift,
-               bool(p.symmetry), tuple(sorted((k, repr(v)) for k, v in params.items())),
-               None if fold is None else (fold.supercell_matrix.tobytes(), fold.atom_map.tobytes()))
+            folding.motif_parameters(params, fold.copies)
+        copies = 1 if fold is None else fold.copies
+        geometry = dict(cell=cell, species=species, atom_species=atom_species, frac=frac,
+                        ecut=float(p.ecut) / Hartree, **mesh)
+        shape = (cell.tobytes(), tuple(species), tuple(atom_species), tuple(keys), float(p.ecut),
+                 kmesh, kshift, bool(p.symmetry),
+                 None if fold is None else (fold.supercell_matrix.tobytes(), fold.atom_map.tobytes()))
+        if target is None:
+            key = (*shape, tuple(sorted((k, repr(v)) for k, v in params.items())))
+            res = self._run_scf(geometry, params, scf, keys, spinpol, key)
+        else:
+            def trial(q):
+                self.close()  # never duplicate the live orbital workspace, even across a cell change
+                params["tot_charge"] = q / copies
+                result = self._run_scf(geometry, params, scf, keys, spinpol, None)
+                # The first endpoint has the most electrons. Keep its variational space
+                # fixed across the solve instead of jumping by a band at integer filling.
+                params.pop("empty_bands", None)
+                params["nbands"] = result["eigenvalues"].shape[1]
+                return result
+
+            res = electrode.solve_charge(trial, target, p.charge_bounds, p.potential_tol, p.potential_maxiter)
+        res["copies"] = copies
+        if fold is not None:
+            for ext in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
+                        "e_hubbard", "e_dipole", "e_countercharge", "e_solvation", "smearing_term",
+                        "magnetization", "abs_magnetization", "dipole", "dipole_el", "dipole_ion", "dipole_countercharge",
+                        "dipole_jump_charge", "nelec", "tot_charge", "e_paw", "e_paw_hartree_ae",
+                        "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps"):
+                res[ext] *= copies
+        self._fold = fold
+        self._slab_active = slab_active
+        self._field = params.get("dipole_eamp", 0.0)
+        self._fixed_source = folding.planar_source(params)
+        # Compare actual physical inputs, not launch details, SCF tolerances or field
+        # amplitude. A bare external field has a jump but its zero-field reference does not.
+        jump = None
+        if params.get("dipole_correction"):
+            jump = (res["dipole_emaxpos"], params.get("dipole_eopreg", 0.1))
+        hubbard = tuple((params.get(f"hubbard_u:{i}", 0.0), params.get(f"hubbard_shell:{i}", "").upper())
+                        for i in range(len(species)))
+        self._profile_key = (
+            shape, self._system.fft_dims, self._system.get_d("ecut_rho"), res["eigenvalues"].shape[1],
+            jump, coulomb_2d, res["countercharge_z"] if res["countercharge_side"] else None,
+            params.get("solvent_epsilon", 1), params.get("solvent_zmin"), params.get("solvent_zmax"),
+            params["nspin"], params.get("fixed_moment"), params["xc"], params.get("smearing", "none"),
+            scf.get("smearing_width", 0.0), hubbard, params.get("hubbard_projectors", "atomic"),
+            params.get("mgga_core_tau", 1), params.get("mgga_alpha_reg", -1), scf.get("mgga_vtau_floor", -0.9),
+            params.get("rs_projectors", 0.0), params.get("rs_mask", 2.0), params.get("dual_grid", 1),
+        )
+        self._lz_ang = float(np.linalg.norm(np.asarray(atoms.cell, dtype=float)[2]))
+        self._planar = self._system.planar_potential() if slab_active else None
+        self.last = res
+        self._disp = None
+        return target
+
+    def _run_scf(self, geometry, params, scf, keys, spinpol, key):
+        p = self.parameters
+        cell, frac = geometry["cell"], geometry["frac"]
 
         s = None
         if p.reuse and self._system is not None and self._key == key:
@@ -183,12 +288,11 @@ class LoupDFT(Calculator):
             # one's converged state, for which both are alive for a moment; anything else starts cold
             old = None
             if (p.reuse and p.adopt_strain > 0 and self._system is not None and self._key is not None
-                    and self._key[1:] == key[1:] and self.last is not None):
+                    and self._key[1:] == key[1:]):
                 strain = cell @ np.linalg.inv(np.frombuffer(self._key[0]).reshape(3, 3)) - np.eye(3)
                 if np.abs(strain).max() < p.adopt_strain:
                     old = self._system
-            make = lambda: System(cell=cell, species=species, atom_species=atom_species, frac=frac,
-                                  ecut=float(p.ecut) / Hartree, **mesh, **params)
+            make = lambda: System(**geometry, **params)
             if old is not None:
                 try:
                     s = make()
@@ -220,18 +324,7 @@ class LoupDFT(Calculator):
                                f"(density error {res['rho_err']:.2e}){hint}")
         res["nk"] = s.nk
         res["nsym"] = s.get_i("nsym")
-        res["copies"] = 1 if fold is None else fold.copies
-        if fold is not None:  # the cell as given: scale extensive quantities by copies, keep intensive unscaled
-            for ext in ("energy", "e_dipole", "magnetization", "dipole", "dipole_el", "dipole_ion",
-                        "dipole_jump_charge"):
-                if ext in res:
-                    res[ext] = res[ext] * fold.copies
-        self._fold = fold
-        self._slab_active = slab_active
-        self._lz_ang = float(np.linalg.norm(np.asarray(atoms.cell, dtype=float)[2]))
-        self._planar = s.planar_potential() if slab_active else None
-        self.last = res
-        self._disp = None
+        return res
 
     def get_fermi_level(self) -> float:
         """Fermi level of the last converged calculation in eV."""
@@ -292,6 +385,35 @@ class LoupDFT(Calculator):
             "rho": raw["rho"] / (Bohr ** 3),
         }
 
+    def get_induced_charge(self, zero_field, zmin, zmax) -> float:
+        """Signed induced charge (e) between zmin and zmax (Å) relative to a zero-field calculator.
+
+        The cell, atoms, positions, total charge, electrostatic boundary and FFT grid must agree.
+        Positive means electron depletion. Integrates the periodic linear interpolant of minus
+        the planar electron-density change, not the electron count in the sawtooth turnaround.
+        """
+        if not (self.last and self.last["converged"] and zero_field.last and zero_field.last["converged"]):
+            raise RuntimeError("no converged calculation available for both field and reference")
+        if not self._field or zero_field._field:
+            raise ValueError("compare a nonzero field to a zero-field reference")
+        a, b = self.atoms, zero_field.atoms
+        if (not np.array_equal(a.numbers, b.numbers) or not np.array_equal(a.pbc, b.pbc)
+                or not np.array_equal(a.cell, b.cell) or not np.array_equal(a.positions, b.positions)):
+            raise ValueError("field and reference need identical geometry")
+        if (self._profile_key != zero_field._profile_key or self.last["tot_charge"] != zero_field.last["tot_charge"]
+                or not np.array_equal(a.get_initial_magnetic_moments(), b.get_initial_magnetic_moments())):
+            raise ValueError("field and reference need the same electronic setup, grid, slab boundary and charge")
+
+        def density(calc):
+            if calc._planar is not None:
+                return calc._planar["rho"]
+            if calc._system is None:
+                raise RuntimeError("planar density unavailable after closing a non-slab calculation")
+            return calc._system.array("rho_planar", np.float64, calc._system.fft_dims[2])
+
+        return electrode.induced_charge(density(self), density(zero_field), a.cell.area(2),
+                                        self._lz_ang, zmin, zmax) / Bohr**3
+
     def _dispersion(self, atoms, gradients=True):
         if self._disp is None or (gradients and "forces" not in self._disp):
             from .dispersion import d3
@@ -305,14 +427,31 @@ class LoupDFT(Calculator):
         atoms = self.atoms
         if system_changes or self._system is None or self.last is None or "energy" not in self.results:
             self.results = {}
-            self._converge(atoms)
+            self.last = self._planar = None
+            try:
+                target = self._converge(atoms)
+            finally:
+                if self.last is None:
+                    self.close()  # a failed trial is neither a result nor a valid restart
             energy = self.last["energy"]
             if p.d3:
                 need_derivatives = "forces" in properties or "stress" in properties
                 self.last["e_dispersion"] = self._dispersion(atoms, need_derivatives)["energy"]
                 energy = energy + self.last["e_dispersion"]
-            self.results.update(energy=energy * Hartree, free_energy=energy * Hartree,
-                                magmom=self.last["magnetization"])
+            energy *= Hartree
+            charge = self.last["tot_charge"]
+            nelec = self.last["nelec"]
+            self.results.update(helmholtz_free_energy=energy, nelec=nelec, charge=charge,
+                                charge_per_area=charge / atoms.cell.area(2), magmom=self.last["magnetization"])
+            if self.last["countercharge_side"]:
+                mu = self.last["electron_mu"] * Hartree
+                self.results.update(electron_mu=mu, work_function=-mu)
+            if target is not None:
+                # The reservoir potential, not the cell-gauge Fermi level, is fixed.
+                # Stationarity in N cancels the implicit dN/dR in d(F - mu_target N)/dR.
+                energy -= target * nelec
+                self.results["grand_potential"] = energy
+            self.results.update(energy=energy, free_energy=energy)
             if self._slab_active:
                 dip_z = self.last.get("dipole", float("nan"))
                 if np.isfinite(dip_z):
@@ -322,6 +461,13 @@ class LoupDFT(Calculator):
                 "dipole requires dipole_correction=True, dipole_eamp != 0, or coulomb_truncation='2d'"
             )
         s = self._system
+        if "stress" in properties and self._fixed_source:
+            raise PropertyNotImplementedError("no stress with cell charge, a fixed counterelectrode or dielectric")
+        if ("charges" in properties or "magmoms" in properties) and "charges" not in self.results:
+            labels = s.hirshfeld()
+            if self._fold is not None:
+                labels = labels[self._fold.atom_map]
+            self.results["charges"], self.results["magmoms"] = labels.T
         # asked for together, forces and stress come from one request that shares their common terms
         missing = {q for q in ("forces", "stress") if q in properties and q not in self.results}
         both = s.forces_and_stress() if len(missing) == 2 else None
@@ -330,7 +476,7 @@ class LoupDFT(Calculator):
             if self._fold is not None:
                 forces = forces[self._fold.atom_map]
             self.counts["forces"] += 1
-            if p.remove_net_force:
+            if p.remove_net_force and not self._fixed_source and not self._field:
                 forces -= forces.mean(axis=0)
             if p.d3:
                 forces = forces + self._dispersion(atoms)["forces"]

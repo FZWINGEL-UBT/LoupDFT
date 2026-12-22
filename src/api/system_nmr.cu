@@ -12,7 +12,7 @@ namespace ldft {
 void System::nmr(const NmrOptions& opt) {
   const auto start = std::chrono::steady_clock::now();
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
-  LDFT_REQUIRE(!kwindows && davidson, "NMR: wavefunctions of all k-points on the device");
+  LDFT_REQUIRE(resident_waves(), "NMR: wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
   // The shifted Hamiltonians must describe the same operator as the ground state.
   LDFT_REQUIRE(scf_ham().hubbard() == nullptr, "NMR: DFT+U is not implemented");

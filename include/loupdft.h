@@ -60,10 +60,46 @@ int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const d
  * density, forces and stress are symmetrised. Atoms meant to differ (e.g. antiferromagnetic sublattices)
  * must be given as different species. */
 int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* shift, int use_symmetry);
-/* Parameters by name. Real: ecut (Ha), arena_mb. Integer: fft1 fft2 fft3 nbands nspin. String: xc. */
+/* Parameters by name. Real: ecut (Ha), arena_mb, tot_charge (+ removes electrons). Integer: fft1 fft2 fft3
+ * nbands nspin empty_bands (nonnegative, instead of nbands; set fixed_moment before commit). String: xc.
+ * Bulk uses uniform neutralization. Dipole-corrected or 2D slabs use an external plane at countercharge_z
+ * (fractional; charged default .8; set explicitly also at neutrality for a charge series). With the plane
+ * or solvent the default dipole jump is centered at the cell boundary. Fixed planar dielectric: solvent_epsilon,
+ * solvent_zmin, solvent_zmax (fractions, ion-free, dipole correction only). No charged or environment stress. */
 int ldft_system_set_d(ldft_system* s, const char* key, double value);
 int ldft_system_set_i(ldft_system* s, const char* key, int value);
 int ldft_system_set_s(ldft_system* s, const char* key, const char* value);
+/* eigensolver="streamed": double-precision, norm-conserving, one active k/spin per rank.
+ * Set band_tile, projector_tile and the maximum mix_history before commit. Preflight uses
+ * only the host, including for a list of GPUs not installed on this machine. */
+typedef struct ldft_streamed_shape {
+  int npw_pad, ng, fft1, fft2, fft3, nbands, nspin, nk;  /* nk local to this rank */
+  int mix_history, band_tile, projector_tile, fft_batch, rho_real_fft;
+  int natoms, nspecies;
+} ldft_streamed_shape;
+
+typedef struct ldft_streamed_plan {
+  ldft_streamed_shape shape;
+  int ngpu, gpu, nproj, nproj_hubbard, projector_capacity, hubbard_capacity;
+  /* Automatic arena reservation vs. actual request (arena_mb override); neither measures
+   * device memory. Host orbitals exclude basis, tables and other host allocations. */
+  int64_t arena_bytes, requested_arena_bytes, host_orbital_bytes;
+  /* Additive terms of arena_bytes; scratch_bytes is the largest overlapping work set. */
+  int64_t orbital_bytes, basis_bytes, fft_bytes, fields_bytes, projector_bytes, mixer_bytes;
+  int64_t scratch_bytes, guard_bytes;
+  /* Alternatives within scratch_bytes, not additional allocations. */
+  int64_t solver_bytes, potential_bytes, screening_bytes, force_bytes;
+  /* HIP dense-library planning allowance only (not a measured requirement or upper bound). */
+  int64_t external_dense_allowance_bytes;
+} ldft_streamed_plan;
+
+/* One rank (0..ngpu-1) of an uncommitted System. Does not mutate it or select a device. */
+int ldft_system_streamed_memory(const ldft_system* s, int rank, ldft_streamed_plan* plan);
+/* Dimension-only version for a single rank. atom_species[natoms] indexes projectors[nspecies]
+ * and hubbard[nspecies] (angular multiplicities included, zero for inactive species).
+ * Assumes no crystal symmetrisation. Requires no UPF files. */
+int ldft_streamed_memory_for_shape(const ldft_streamed_shape* shape, const int* atom_species,
+                                   const int* projectors, const int* hubbard, ldft_streamed_plan* plan);
 /* Builds the basis, the tables and the device state. */
 int ldft_system_commit(ldft_system* s);
 
@@ -71,6 +107,10 @@ int ldft_system_commit(ldft_system* s);
  * reals energy (free energy, Ha), e_one, e_hartree, e_xc, e_local, e_ewald, smearing_term, fermi, rho_err,
  * tau_err (meta-GGA), magnetization; integers scf_converged, scf_iterations, h_applications; arrays
  * eigenvalues and occupations [nks][nbands], rho and veff [nspin][nfft].
+ * hirshfeld [natoms][2] (valence charge, magnetic moment) is evaluated on demand after convergence.
+ * Reals nelec, tot_charge, e_countercharge, e_solvation, dipole_countercharge, countercharge_z, v_reference
+ * (electrostatic potential energy of an electron at the sheet, or zero for bulk), electron_mu = fermi -
+ * v_reference (dF/dN at fixed moment for smearing); integer countercharge_side (-1 low, +1 high, 0 absent).
  * Parameters: smearing (none, gaussian, fermi-dirac, methfessel-paxton, marzari-vanderbilt),
  * smearing_width (Ha), scf_max_iter, scf_etol (Ha/atom), scf_rtol, mix_alpha, mix_alpha_mag, mix_kerker_q0,
  * mix_history, mix_fcc_repeats (0 disables; N for an N by N by N conventional FCC supercell),

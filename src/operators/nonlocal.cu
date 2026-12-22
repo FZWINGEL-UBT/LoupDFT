@@ -8,18 +8,46 @@
 #include "numerics/special.hpp"
 
 namespace ldft {
+namespace {
+
+int plan_tiles(const std::vector<int>& counts, int limit, std::vector<NonlocalProjectors::Tile>* tiles) {
+  LDFT_REQUIRE(limit >= 0, "projector_tile must be nonnegative");
+  int first = 0, count = 0, capacity = 0;
+  auto finish = [&] {
+    if (tiles && count) tiles->push_back({first, count});
+    capacity = std::max(capacity, count);
+    first += count;
+    count = 0;
+  };
+  for (int n : counts) {
+    LDFT_REQUIRE(!limit || n <= limit, "projector_tile=" << limit << " cannot hold an atom with " << n << " projectors");
+    if (limit && n > limit - count) finish();
+    count += n;
+  }
+  finish();
+  return capacity;
+}
+
+}  // namespace
+
+int NonlocalProjectors::tile_capacity(const std::vector<int>& atom_counts, int projector_tile) {
+  return plan_tiles(atom_counts, projector_tile, nullptr);
+}
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
                                        const std::vector<Species>& species, const AtomList& atoms, bool with_single,
-                                       int nspin_d)
+                                       int nspin_d, int projector_tile)
     : dev_(dev), basis_(basis), views_(tables.d_betas()), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()),
       nspin_d_(nspin_d) {
   LDFT_REQUIRE(nspin_d == 1 || nspin_d == 2, "one or two spin blocks of coupling matrices");
   std::vector<std::vector<ProjectorChannel>> channels(species.size());
   int nmax = 0;
-  for (std::size_t s = 0; s < species.size(); ++s) {
+  for (int s : atoms.species()) {
+    if (!channels[s].empty()) continue;
+    LDFT_REQUIRE(!projector_tile || (!species[s].ultrasoft && !species[s].paw),
+                 "tiled projectors require norm-conserving pseudopotentials");
     for (int b = 0; b < species[s].nbeta(); ++b)
-      channels[s].push_back({tables.beta_offset(static_cast<int>(s)) + b, species[s].betas[b].l});
+      channels[s].push_back({tables.beta_offset(s) + b, species[s].betas[b].l});
     nmax = std::max(nmax, species[s].nproj());
   }
   // coupling blocks: D^a_{(b m),(b' m')} = dij[b][b'] if (l, m) = (l', m')
@@ -37,7 +65,7 @@ NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const 
       }
   }
   if (nspin_d == 2) dmat.insert(dmat.end(), dmat.begin(), dmat.begin() + dmat.size());  // the same for both spins
-  init(channels, atoms, &dmat, with_single);
+  init(channels, atoms, &dmat, with_single, projector_tile);
 }
 
 void NonlocalProjectors::set_qmat(const std::vector<double>& qmat) {
@@ -47,6 +75,7 @@ void NonlocalProjectors::set_qmat(const std::vector<double>& qmat) {
   bool any = false;
   for (double v : qmat) any = any || v != 0.0;
   if (!any) return;
+  LDFT_REQUIRE(!tiled_, "tiled projectors do not support an overlap");
   if (!d_qmat_) d_qmat_ = dev_.arena().alloc<double>(qsize);
   dev_.upload(d_qmat_, qmat.data(), qsize * sizeof(double));
   qmat_host_ = qmat;
@@ -55,14 +84,17 @@ void NonlocalProjectors::set_qmat(const std::vector<double>& qmat) {
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
                                        const std::vector<std::vector<ProjectorChannel>>& channels,
-                                       const AtomList& atoms, int nspin_d, bool with_single)
+                                       const AtomList& atoms, int nspin_d, bool with_single, int projector_tile)
     : dev_(dev), basis_(basis), views_(views), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()), nspin_d_(nspin_d) {
   LDFT_REQUIRE(nspin_d == 1 || nspin_d == 2, "one or two spin blocks of coupling matrices");
-  init(channels, atoms, nullptr, with_single);
+  init(channels, atoms, nullptr, with_single, projector_tile);
 }
 
 void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
-                              const std::vector<double>* dmat, bool with_single) {
+                              const std::vector<double>* dmat, bool with_single, int projector_tile) {
+  tiled_ = projector_tile > 0;
+  LDFT_REQUIRE(!tiled_ || (basis_.nk() == 1 && !basis_.gamma_half() && !with_single),
+               "tiled projectors require one k-point and complex double wavefunctions");
   std::vector<i32> p_atom, p_beta, p_l, p_lm, p_local, a_off, a_n;
   for (int a = 0; a < natoms_; ++a) {
     const auto& ch = channels[atoms.species()[a]];
@@ -85,6 +117,7 @@ void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& 
   atom_off_.assign(a_off.begin(), a_off.end());
   atom_n_.assign(a_n.begin(), a_n.end());
   nproj_ = static_cast<int>(p_atom.size());
+  tile_capacity_ = plan_tiles(atom_n_, projector_tile, &tiles_);
   if (nproj_ == 0) return;
 
   Arena& ar = dev_.arena();
@@ -106,8 +139,13 @@ void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& 
     LDFT_REQUIRE(dmat->size() == dsize, "coupling matrices have the wrong size");
     dev_.upload(d_dmat_, dmat->data(), dsize * sizeof(double));
   }
-  d_table_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
-  if (with_single) d_table32_ = ar.alloc<c32>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
+  if (tiled_) {
+    d_tile_ = ar.alloc<c64>(static_cast<i64>(tile_capacity_) * npw_pad_);
+  } else {
+    const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
+    d_table_ = ar.alloc<c64>(nt);
+    if (with_single) d_table32_ = ar.alloc<c32>(nt);
+  }
   // the distinct (radial table, lm) pairs: a projector is its pair's shape times its atom's phase
   std::vector<i32> p_shape, s_first;
   for (int p = 0; p < nproj_; ++p) {
@@ -118,9 +156,11 @@ void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& 
   }
   nshape_ = static_cast<int>(s_first.size());
   d_proj_shape_ = put(p_shape);
-  d_shape_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nshape_ * npw_pad_);
+  const i64 ns = static_cast<i64>(basis_.nk()) * nshape_ * npw_pad_;
+  if (tiled_) d_amplitude_ = ar.alloc<double>(ns);
+  else d_shape_ = ar.alloc<c64>(ns);
   d_shape_first_ = put(s_first);
-  d_moved_ = ar.alloc<i32>(std::max(natoms_, 1));
+  if (!tiled_) d_moved_ = ar.alloc<i32>(std::max(natoms_, 1));
   compute_shapes(d_shape_first_);
   update(atoms);
 }
@@ -143,6 +183,7 @@ void NonlocalProjectors::compute_shapes(const i32* first) {
   const i32* p_l = d_proj_l_;
   const i32* p_lm = d_proj_lm_;
   c64* shape = d_shape_;
+  double* amplitude = d_amplitude_;
   const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
   // real wavefunctions on half the sphere: the projectors are real functions as well (beta(-G) =
   // conj(beta(G)) with the factor (-i)^l), stored with the same scaling, sqrt(2) beta(G) for G != 0
@@ -153,7 +194,8 @@ void NonlocalProjectors::compute_shapes(const i32* first) {
     const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nshape));
     const i64 kg = static_cast<i64>(ik) * npw + g;
     if (fidx[kg] < 0) {
-      shape[i] = c64{0.0, 0.0};
+      if (amplitude) amplitude[i] = 0.0;
+      else shape[i] = c64{0.0, 0.0};
       return;
     }
     const double qx = kpg[3 * kg], qy = kpg[3 * kg + 1], qz = kpg[3 * kg + 2];
@@ -171,6 +213,11 @@ void NonlocalProjectors::compute_shapes(const i32* first) {
       for (int j = 0; j < l; ++j) ang /= q;
     }
     const double amp = pref * table_eval(betas[p_beta[p]].table, q) * ang * (half && g > 0 ? 1.4142135623730951 : 1.0);
+    if (amplitude) {
+      // (-i)^l is real for even l and imaginary for odd l. Keep just its signed component.
+      amplitude[i] = (l == 1 || l == 2) ? -amp : amp;
+      return;
+    }
     switch (l & 3) {  // (-i)^l
       case 0: shape[i] = c64{amp, 0.0}; break;
       case 1: shape[i] = c64{0.0, -amp}; break;
@@ -221,6 +268,47 @@ void NonlocalProjectors::write_columns(const double* cart, c64* table, c32* t32,
   });
 }
 
+const c64* NonlocalProjectors::tile_table(const Tile& tile) const {
+  LDFT_REQUIRE(basis_.nk() == 1 && !basis_.gamma_half() && channels_ == 1,
+               "projector tiles require a single complex k-point");
+  if (!tiled_) return d_table_;
+  if (loaded_first_ == tile.first) return d_tile_;
+
+  // One phase for all channels on the same atom and G. The shape and k+G are zero on padding.
+  const int first = tile.first, npw = npw_pad_;
+  const int a0 = proj_atom_[first], na = proj_atom_[first + tile.count - 1] + 1 - a0;
+  const double* cart = d_cart_;
+  const double* kpg = basis_.d_kpg();
+  const double* amplitude = d_amplitude_;
+  const i32 *off = d_atom_off_, *count = d_atom_n_, *shape = d_proj_shape_, *l = d_proj_l_;
+  c64* table = d_tile_;
+  parallel_for(dev_, static_cast<i64>(na) * npw, [=] __device__(i64 i) {
+    const int a = a0 + static_cast<int>(i / npw);
+    if (!count[a]) return;
+    const int g = static_cast<int>(i % npw);
+    const double* q = kpg + 3 * static_cast<i64>(g);
+    const double* r = cart + 3 * a;
+    double sn, cs;
+    sincos(-(q[0] * r[0] + q[1] * r[1] + q[2] * r[2]), &sn, &cs);
+    for (int p = off[a]; p < off[a] + count[a]; ++p) {
+      const double v = amplitude[static_cast<i64>(shape[p]) * npw + g];
+      table[static_cast<i64>(p - first) * npw + g] = (l[p] & 1) ? c64{-sn * v, cs * v} : c64{cs * v, sn * v};
+    }
+  });
+  loaded_first_ = first;
+  return table;
+}
+
+const c64* NonlocalProjectors::project_tile(const Tile& tile, const c64* psi, c64* p, c64* dp,
+                                           int nband, int spin) const {
+  const c64* table = tile_table(tile);
+  const int n = tile.count, npw = npw_pad_;
+  gemm_batched(dev_, 'C', 'N', n, nband, npw, c64{1, 0}, table, npw, static_cast<i64>(npw) * n,
+               psi, npw, static_cast<i64>(npw) * nband, c64{0, 0}, p, n, static_cast<i64>(n) * nband, 1);
+  if (dp) apply_d_tile(tile, p, dp, nband, spin);
+  return table;
+}
+
 void NonlocalProjectors::update(const AtomList& atoms) {
   if (nproj_ == 0) return;
   // Only the columns of atoms that moved since the last update (a phonon or finite-difference displacement,
@@ -234,9 +322,14 @@ void NonlocalProjectors::update(const AtomList& atoms) {
     for (int a = 0; a < natoms_; ++a)
       if (now[a][0] != last_cart_[a][0] || now[a][1] != last_cart_[a][1] || now[a][2] != last_cart_[a][2])
         moved.push_back(a);
+  if (tiled_) d_cart_ = atoms.d_cart();
   last_cart_ = now;
   if (partial && moved.empty()) return;
   ++version_;
+  if (tiled_) {
+    loaded_first_ = -1;
+    return;
+  }
   const bool some = partial && static_cast<int>(moved.size()) < natoms_;
   if (some) dev_.upload(d_moved_, moved.data(), moved.size() * sizeof(i32));
   const i32* sel = some ? d_moved_ : nullptr;
@@ -250,7 +343,7 @@ void NonlocalProjectors::update(const AtomList& atoms) {
 }
 
 void NonlocalProjectors::set_channels(int nchan) {
-  LDFT_REQUIRE(nchan >= 1 && !dress_ && !d_qmat_, "projector channels: norm-conserving sets only");
+  LDFT_REQUIRE(nchan >= 1 && !dress_ && !d_qmat_ && !tiled_, "projector channels: resident norm-conserving sets only");
   if (nproj_ == 0 || nchan == channels_) return;
   const i64 nt = static_cast<i64>(nchan) * basis_.nk() * nproj_ * npw_pad_;
   d_table_ = dev_.arena().alloc<c64>(nt);
@@ -261,7 +354,7 @@ void NonlocalProjectors::set_channels(int nchan) {
 
 void NonlocalProjectors::update_channels(const std::vector<const AtomList*>& frames) {
   if (nproj_ == 0) return;
-  LDFT_REQUIRE(static_cast<int>(frames.size()) == channels_, "update_channels: one frame per channel");
+  LDFT_REQUIRE(!tiled_ && static_cast<int>(frames.size()) == channels_, "update_channels: one resident frame per channel");
   const i64 per = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
   for (int c = 0; c < channels_; ++c) {
     LDFT_REQUIRE(frames[c]->natoms() == natoms_, "update_channels: the frames have other atoms");
@@ -274,7 +367,7 @@ void NonlocalProjectors::update_channels(const std::vector<const AtomList*>& fra
 void NonlocalProjectors::assign_table(const c64* table) {
   const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
   if (nt == 0) return;
-  LDFT_REQUIRE(!dress_, "a dressed projector set keeps its own table");
+  LDFT_REQUIRE(!dress_ && !tiled_, "assign_table requires undressed resident projectors");
   ++version_;
   last_cart_.clear();  // (the next update() writes every column)
   dev_.copy(d_table_, table, static_cast<std::size_t>(nt) * sizeof(c64));
@@ -285,6 +378,7 @@ void NonlocalProjectors::dress_with_overlap(const NonlocalProjectors* beta) {
   if (!beta || nproj_ == 0 || beta->nproj() == 0 || !beta->has_overlap()) return;
   LDFT_REQUIRE(&beta->basis() == &basis_, "the overlap's projectors live on another basis");
   LDFT_REQUIRE(!dress_, "the projectors are dressed already");
+  LDFT_REQUIRE(!tiled_, "tiled projectors do not support overlap dressing");
   const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
   dress_ = beta;
   d_plain_ = dev_.arena().alloc<c64>(nt);
@@ -434,26 +528,41 @@ void NonlocalProjectors::contract_strain(const AtomList& atoms, const c64* y, in
   for (int c = 0; c < 6; ++c) out6[c] = sum[c];
 }
 
+namespace {
+
 template <class R>
-void NonlocalProjectors::apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nband) const {
-  if (nproj_ == 0) return;
-  const int nproj = nproj_, nmax = nmax_, nk = basis_.nk(), nspin_d = nspin_d_, natoms = natoms_;
-  const i32* p_atom = d_proj_atom_;
-  const i32* p_local = d_proj_local_;
-  const i32* a_off = d_atom_off_;
-  const i32* a_n = d_atom_n_;
-  const double* dmat = d_dmat_;
-  parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
-    const int q = static_cast<int>(i % nproj);
-    const i64 w = i / nproj;
-    const int spin = nspin_d == 1 ? 0 : static_cast<int>((w / nband) / nk);
+void apply_d_block(Device& dev, const NonlocalProjectors& nl, const Cplx<R>* p, Cplx<R>* dp, i64 nvec,
+                   int nband, int first, int count, int spin0) {
+  const int nmax = nl.nmax(), nk = nl.basis().nk(), nspin_d = nl.nspin_d(), natoms = nl.natoms();
+  const i32* p_atom = nl.d_proj_atom_list();
+  const i32* p_local = nl.d_proj_local_list();
+  const i32* a_off = nl.d_atom_offset();
+  const i32* a_n = nl.d_atom_count();
+  const double* dmat = nl.d_dmat();
+  parallel_for(dev, nvec * count, [=] __device__(i64 i) {
+    const int q = first + static_cast<int>(i % count);
+    const i64 w = i / count;
+    const int spin = nspin_d == 1 ? 0 : spin0 + static_cast<int>((w / nband) / nk);
     const int a = p_atom[q];
     const double* row = dmat + ((static_cast<i64>(spin) * natoms + a) * nmax + p_local[q]) * nmax;
-    const Cplx<R>* pv = p + w * nproj + a_off[a];
+    const Cplx<R>* pv = p + w * count + (a_off[a] - first);
     Cplx<R> s{0, 0};
     for (int j = 0; j < a_n[a]; ++j) s += pv[j] * static_cast<R>(row[j]);
     dp[i] = s;
   });
+}
+
+}  // namespace
+
+template <class R>
+void NonlocalProjectors::apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nband) const {
+  if (nproj_ == 0) return;
+  apply_d_block(dev_, *this, p, dp, nvec, nband, 0, nproj_, 0);
+}
+
+void NonlocalProjectors::apply_d_tile(const Tile& tile, const c64* p, c64* dp, int nband, int spin) const {
+  LDFT_REQUIRE(spin == 0 || spin == 1, "invalid projector spin " << spin);
+  apply_d_block(dev_, *this, p, dp, nband, nband, tile.first, tile.count, spin);
 }
 
 template <class R>

@@ -9,11 +9,10 @@
 // all k-points are known, the density (vectors up, their weighted density added). The device memory no
 // longer grows with the number of k-points beyond the basis arrays (36 bytes per plane wave and k-point).
 //
-// To the SCF loop it is an eigensolver over all k-points whose vectors cannot be asked for: what needs
-// them (forces, stress, restarts from wavefunctions, DFT+U, an overlap operator, direct minimisation) is
-// refused where the system is built. Norm-conserving data sets, double precision.
-// The last window starts at nk - n: the k-points it shares with the one before are solved twice and enter
-// the density once.
+// Forces use one more pass with the final occupations. Stress, wavefunction restarts, DFT+U, an overlap
+// operator and direct minimisation are not supported. Norm-conserving data sets, double precision.
+// The last window starts at nk - n: the k-points it shares with the one before are solved twice but enter
+// the density and forces once.
 #pragma once
 #include <vector>
 
@@ -48,11 +47,22 @@ class KWindows : public Eigensolver {
   // rho[nspin][nfft] (and tau, if not null) of all k-points with the weights weight[nspin * nk][nband] (host).
   void build_density(const std::vector<double>& weight, double* rho, double* tau);
 
+  // Device view until the next window move or solve. For forces, use the final occupations (not the
+  // solver's convergence weights); multiply by the full mesh's k-weights and mask the overlap.
+  struct Window {
+    const c64* psi;
+    const double* weight;
+  };
+  Window load_occupied(int j, const std::vector<double>& occupations) {
+    return load(j, occupations, all_.kweight().data());
+  }
+
  private:
   int start(int j) const { return std::min(j * nkw_, all_.nk() - nkw_); }
   void move(int j);
   void upload(int j);
   void download(int j);
+  Window load(int j, const std::vector<double>& values, const double* kweight);
 
   Device& dev_;
   const PwBasis& all_;
@@ -66,7 +76,8 @@ class KWindows : public Eigensolver {
   int at_ = -1;  // the window the device objects stand at
   std::vector<c64> host_;    // [nspin * nk][nband][npw_pad]
   std::vector<double> eps_;  // [nspin * nk][nband]
-  double* d_w_ = nullptr;    // [nspin * nkw][nband]
+  std::vector<double> w_;    // [nspin * nkw][nband], staging for the solver, density and forces
+  double* d_w_ = nullptr;
   double* d_rho_ = nullptr;  // [nspin][nfft], a window's density
   double* d_tau_ = nullptr;
   bool random_ = true;

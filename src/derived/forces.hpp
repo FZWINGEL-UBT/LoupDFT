@@ -44,6 +44,12 @@ class Forces {
   // share: the terms in common with the stress of the same state, when both are computed.
   ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
                      const UltrasoftState* us = nullptr, DerivativeShare* share = nullptr);
+  // Streamed NC forces: common() once per rank (zero on waves-only ranks), then
+  // add_channel() for each local (k,spin) on the current one-k basis. The channel
+  // wavefunctions [nband][npw_pad] and weights [nband] = w_k f are on device.
+  ForceTerms common(const double* rho, const double* tau = nullptr, DerivativeShare* share = nullptr);
+  void add_channel(ForceTerms& out, const c64* psi, const double* weight, int nband, int spin, int band_tile);
+
   // The non-local term's products of the wavefunctions with the projectors in single precision (relative
   // error of the order of 1e-6, the norm-conserving pseudopotential set only): for states that are not
   // converged to that accuracy anyway, the accepted states of a mixed-precision XL-BOMD budget.

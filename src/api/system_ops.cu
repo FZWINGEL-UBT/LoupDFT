@@ -15,6 +15,13 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
   // the operators below act on full-sphere complex wavefunctions; a system of real wavefunctions builds
   // its full-sphere Hamiltonian for them now (the eigensolver and *_gamma entries use the half sphere)
   const bool tenxc_op = op == "tenxc_local" || op == "tenxc_local_target";
+  // These adapters pack every (spin,k) in one array. A streamed Hamiltonian addresses just one,
+  // while grid-only operators (including planar electrostatics) still see the full density.
+  if (channels) {
+    const bool wave_op = op.starts_with("apply_") || op.starts_with("density") || op.starts_with("hubbard_") ||
+                         op == "eigensolve" || op == "random_start" || op == "exchange_trials" || tenxc_op;
+    LDFT_REQUIRE(!wave_op, "test op '" << op << "' requires resident wavefunctions, not the streamed solver");
+  }
   if (gamma_real && op != "gamma_psi" && op != "exchange_trials" && !tenxc_op) ensure_full();
   // (and the Hubbard object of the full sphere: the name hubbard below)
   HubbardU* const hubbard = gamma_real ? hubbard_full.get() : this->hubbard.get();

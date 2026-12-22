@@ -3,16 +3,44 @@
 #include "core/parallel_for.cuh"
 
 namespace ldft {
+namespace {
+
+void add_planar_potential(Device& dev, i64 nfft, double* potential, const double* planes, int nz) {
+  parallel_for(dev, nfft, [=] __device__(i64 r) { potential[r] += planes[r % nz]; });
+}
+
+}  // namespace
 
 EffectivePotential::EffectivePotential(Device& dev, RhoGrid& grid, const IonicFields& ions, int xc_id, int nspin,
-                                       const Coulomb2D* coulomb_2d, const DipoleCorrection* dipole)
+                                       const Coulomb2D* coulomb_2d, const DipoleCorrection* dipole,
+                                       const PlanarEnvironment* environment)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
       xc_(dev, grid, xc_id, nspin),
       nspin_(nspin),
       coulomb_2d_(coulomb_2d),
-      dipole_(dipole) {}
+      dipole_(dipole),
+      environment_(environment) {}
+
+void EffectivePotential::slab(const double* rtot, double* potential, PotentialEnergies& en) const {
+  if (!dipole_ && !environment_) return;
+  std::vector<double> density;
+  if (dipole_)
+    en.dipole = dipole_->add_potential(rtot, potential, environment_ ? &density : nullptr).e_dipole;
+  if (!environment_) return;
+  if (!dipole_) DipoleCorrection::planar_average_z(dev_, grid_, rtot, 1, true, density);
+  std::vector<double> v;
+  const PlanarState st = environment_->evaluate(density, potential ? &v : nullptr);
+  en.environment = st.countercharge + st.solvation;
+  if (potential) {
+    ArenaScope scope(dev_.arena());
+    const int nz = grid_.basis().fft_dims()[2];
+    double* d_v = dev_.arena().alloc<double>(nz);
+    dev_.upload(d_v, v.data(), nz * sizeof(double));
+    add_planar_potential(dev_, grid_.nfft(), potential, d_v, nz);
+  }
+}
 
 double EffectivePotential::hartree(const c64* rho_g, c64* vh_g) {
   const double* g2v = grid_.basis().d_rho_g2();
@@ -56,7 +84,7 @@ PotentialEnergies EffectivePotential::energies(const double* rho, const double* 
   });
   en.hartree = 0.5 * vol * s[0];
   en.local = vol * s[1];
-  if (dipole_) en.dipole = dipole_->evaluate(rtot).e_dipole;
+  slab(rtot, nullptr, en);
   en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, nullptr, tau, nullptr,
                        ions_.tau_core_r());
   return en;
@@ -91,7 +119,7 @@ PotentialEnergies EffectivePotential::compute(const double* rho, double* veff, c
   double* vhl_r = ar.alloc<double>(n);
   grid_.g_to_r(vhl_g, vhl_r);
   // Add self-consistent sawtooth / external-field potential to vhl_r (added to all spin channels and en.veff_rho).
-  if (dipole_) en.dipole = dipole_->add_potential(rtot, vhl_r).e_dipole;
+  slab(rtot, vhl_r, en);
 
   double* v = veff ? veff : ar.alloc<double>(nspin * n);
   en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v, tau, vtau, ions_.tau_core_r());
@@ -119,7 +147,8 @@ void EffectivePotential::electrostatic_potential(const double* rho, double* v_el
   const c64* vloc = ions_.vloc_g();
   parallel_for(dev_, ng, [=] __device__(i64 g) { vhl_g[g] += vloc[g]; });
   grid_.g_to_r(vhl_g, v_elstat);
-  if (dipole_) dipole_->add_potential(rtot, v_elstat);
+  PotentialEnergies en;
+  slab(rtot, v_elstat, en);
 }
 
 }  // namespace ldft

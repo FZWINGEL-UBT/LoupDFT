@@ -48,12 +48,14 @@ struct SystemParams {
   double ecut_rho = 0.0;              // density cutoff, Ha (0: four times ecut)
   std::array<int, 3> fft{0, 0, 0};    // 0: smallest grid holding the density sphere
   int nbands = 0;                     // 0: chosen from the electron count
+  int empty_bands = -1;               // -1: automatic margin; otherwise above the majority occupied count
   int nspin = 1;
   int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
   // k-points held on the device at a time (solvers/kwindows.hpp); 0, or at least the number of k-points:
-  // all of them. With fewer, the wavefunctions live in host memory: energies only (no forces or stress),
+  // all of them. With fewer, the wavefunctions live in host memory: energies and forces (no stress),
   // norm-conserving data sets, the lobpcg solver in double precision.
   int k_window = 0;
+  int band_tile = 64, projector_tile = 96;  // streamed: bounds on the band and whole-atom projector panels
   double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
   int nmr = 0;                        // 1: the sized arena also holds System::nmr's working set (all
                                       // k-points in one pass and the start vectors of the shifted passes,
@@ -82,8 +84,9 @@ struct SystemParams {
   std::string xc = "pbe";
   std::string smearing = "none";
   std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
-  std::string eigensolver = "lobpcg";  // "lobpcg" (three blocks), "davidson" (two blocks) or "chefsi"
-  int chefsi_degree = 8;  // 0: adaptive (Chefsi)
+  std::string eigensolver = "lobpcg";  // lobpcg, davidson, chefsi, or streamed (one complex channel)
+  int chefsi_degree = 8;  // 0: adaptive (the default with streamed)
+  bool precision_set = false, degree_set = false;
   // meta-GGA terms with Cartesian gradients, for comparison: the operator (four transform pairs instead of
   // two), the kinetic energy density (four transforms instead of two) and its stress (three pairs for one)
   int tau_gradient_form = 0;
@@ -153,6 +156,7 @@ struct SystemParams {
   double dipole_eopreg = 0.1;
   double dipole_eamp = 0.0;
   std::string coulomb_truncation = "none";
+  PlanarOptions planar;
   ScfOptions scf;
 };
 
@@ -204,6 +208,10 @@ class System {
 
   // Build everything from the inputs.
   void commit();
+  // Shared by commit and the device-free capacity planner, on a fresh copy of the inputs.
+  void copy_inputs(const System& src);
+  void prepare_basis(int rank, int nranks);
+  int fft_batch() const;
   bool committed() const { return static_cast<bool>(dev); }
   // Device memory the calculation needs, from the sizes of the committed basis (bytes).
   std::size_t estimate_arena_bytes() const;
@@ -228,6 +236,7 @@ class System {
   std::unique_ptr<RhoGrid> grid;
   std::unique_ptr<Coulomb2D> coulomb_2d;
   std::unique_ptr<DipoleCorrection> dipole;
+  std::unique_ptr<PlanarEnvironment> environment;
   std::unique_ptr<IonicFields> ions;
   std::unique_ptr<EffectivePotential> potential;
   std::unique_ptr<WaveFft> wfft;
@@ -279,6 +288,8 @@ class System {
   std::unique_ptr<WaveBlocks> blocks;
   std::unique_ptr<Lobpcg<float>> solver32;
   std::unique_ptr<Eigensolver> davidson;
+  ChannelDriver* channels = nullptr;  // non-owning: davidson holds the streamed solver
+  bool resident_waves() const { return davidson && !kwindows && !channels; }
   std::unique_ptr<PwBasis> basis_k;   // k-point windows: the moving view of `basis`
   std::unique_ptr<KWindows> kwindows;
   std::unique_ptr<ScfDriver> scf_driver;
@@ -356,7 +367,8 @@ class System {
   void set_positions_rank(const std::vector<Vec3>& frac);
   std::unique_ptr<GipawData> gipaw_cache;
   void nmr_rank(const NmrOptions& opt, const GipawData& gipaw, int nocc);
-  void copy_inputs(const System& src);
+  int stream_history_capacity_ = 0;
+  void check_streamed_options() const;
   void drop_group() noexcept;
   // several GPUs: the group's sum of every term (each rank holds its k-points' part, rank 0 the rest)
   void reduce_terms(ForceTerms& f);

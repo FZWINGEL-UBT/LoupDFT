@@ -531,6 +531,21 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 nvec = static_cast<i64>(nks()) * nband;
   ArenaScope scope(dev_.arena());
+  if (nl_.tiled() || this->nl_.tiled() || active_spin_ != 0) {
+    LDFT_REQUIRE((nks() == 1 && std::is_same_v<R, double>), "streamed H requires one complex double channel");
+    if constexpr (std::is_same_v<R, double>) {
+      const i64 size = static_cast<i64>(nband) * nl_.tile_capacity();
+      c64* p = dev_.arena().alloc<c64>(size);
+      c64* dp = dev_.arena().alloc<c64>(size);
+      for (const auto& tile : nl_.tiles()) {
+        const c64* b = nl_.project_tile(tile, x, p, dp, nband, active_spin_);
+        const int n = tile.count;
+        gemm_batched(dev_, 'N', 'N', npw, nband, n, c64{1, 0}, b, npw, static_cast<i64>(npw) * n,
+                     dp, n, static_cast<i64>(n) * nband, c64{1, 0}, hx, npw, static_cast<i64>(npw) * nband, 1);
+      }
+    }
+    return;  // all scratch and tile uses are ordered on the owning stream
+  }
   Cplx<R>* p = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
   Cplx<R>* dp = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
   const Cplx<R>* table = nl_.table<R>();
@@ -895,6 +910,7 @@ template <class R>
 bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   GraphCache& c = *graphs_;
   if (c.off || dev_.capturing() || dev_.profiler().enabled || dev_.arena().checked()) return false;
+  if (nl_.tiled() || (hub_ && hub_->tiled()) || active_spin_ != 0) return false;
   const auto u = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p); };
   const double work = dev_.gemm_emulation_work();
   std::uintptr_t work_bits = 0;

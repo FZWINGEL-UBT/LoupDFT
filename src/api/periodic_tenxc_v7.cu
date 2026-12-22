@@ -675,7 +675,7 @@ TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt) {
   const ScfResult& r0 = s.last_scf;
   LDFT_REQUIRE(s.committed() && r0.converged && !r0.xl_accepted && std::isfinite(r0.energy),
                "TenXC v7: need a converged parent SCF at the current positions");
-  LDFT_REQUIRE(!s.comm && !s.kwindows && s.davidson, "TenXC v7: all wavefunctions must be resident on one GPU");
+  LDFT_REQUIRE(!s.comm && s.resident_waves(), "TenXC v7: all wavefunctions must be resident on one GPU");
   LDFT_REQUIRE(!s.ultrasoft && !s.paw, "TenXC v7: norm-conserving pseudopotentials required");
   LDFT_REQUIRE(!s.rs_proj, "TenXC v7: reciprocal-space projectors required");
   LDFT_REQUIRE(s.params.nspin == 1 || s.params.nspin == 2, "TenXC v7: nspin must be 1 or 2");

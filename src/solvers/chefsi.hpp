@@ -32,6 +32,13 @@
 
 namespace ldft {
 
+// Extremal estimates from a short Lanczos run on each channel. They include the last Lanczos residual;
+// these are estimates, not certified bounds for the whole operator.
+struct ChefsiSpectrum {
+  double low, high;
+};
+std::vector<ChefsiSpectrum> chefsi_spectrum(Device& dev, Hamiltonian& ham, const KSlice* slice, int steps, unsigned seed);
+
 class Chefsi : public Eigensolver {
  public:
   // single_filter: the polynomial in single precision (the Hamiltonian's projectors need their
@@ -48,8 +55,6 @@ class Chefsi : public Eigensolver {
   static constexpr int kMinDegree = 4, kMaxDegree = 40;
   int degree() const { return degree_; }  // 0: adaptive
   int last_degree() const { return last_degree_; }  // of the last filter applied
-  // Upper bounds of the spectrum per channel from `steps` Lanczos iterations (public: device lambdas).
-  std::vector<double> upper_bounds(int steps, unsigned seed);
   // (public: device lambdas) one filter of the given degree in single precision; par[nks][3] = c, e, sigma_1
   void filter_single(int degree, const std::vector<double>& par, const double* d_par, double* d_coef);
 
