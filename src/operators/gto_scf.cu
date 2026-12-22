@@ -238,8 +238,10 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
     j_buffer_ = nullptr;
   }
   double* j = j_buffer_ ? j_buffer_ : f;
+  bool deferred = false;
   if (!reuse_j_) {
     if (fit_.group) fit_.group->coulomb(scratch_, j, Memory::Root);
+    else if (k && !cosx_ && fit_.df->coulomb_defer(scratch_)) deferred = true;  // J on the exchange's bus pass
     else fit_.df->coulomb(scratch_, j);
   }
   if (reference) dev_.copy(xref_, x, no_ * sizeof(double));
@@ -271,6 +273,7 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
       if (tf32) --predictor_steps_;
       fit_.exchange(update ? dx : x, m, mode, k, tf32);
     }
+    if (deferred) fit_.df->coulomb_take(j);
     if (reference) dev_.copy(kref_, k, nn_ * sizeof(double));
     LDFT_CUDA(gpuEventRecord(k_end_.handle, dev_.stream()));
   }

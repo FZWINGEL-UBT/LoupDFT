@@ -1952,9 +1952,26 @@ void GtoDf::giao_occupied(const double* co, const double* rotation, double* out)
 }
 
 void GtoDf::exchange_reference(const double* x, int ncol, double* k) {
-  LDFT_REQUIRE(exchange_in_core() && ncol > 0, "gto: exchange_reference requires in-core DF and a nonempty factor");
+  LDFT_REQUIRE(!direct_ && ncol > 0, "gto: exchange_reference requires stored DF and a nonempty factor");
   set_exchange_right(x, ncol);
   const int ns = orb_.nsph;
+  if (by_host_) {  // the B X just cached in host memory, one block ahead on the copy stream
+    ArenaScope sc(dev_.arena());
+    double* slot[2];
+    for (int i = 0; i < 2; ++i) {
+      slot[i] = dev_.arena().alloc<double>(static_cast<i64>(ns) * pblk_ * ncol);
+      by_used(i);
+    }
+    by_fetch_issue(0, slot[0], 0);
+    for (int p0 = 0, b = 0; p0 < naux_eff_; p0 += pblk_, ++b) {
+      const int pb = std::min(pblk_, naux_eff_ - p0), at = b & 1;
+      if (p0 + pblk_ < naux_eff_) by_fetch_issue(p0 + pblk_, slot[!at], !at);
+      const double* bx = by_fetch_wait(slot[at], at);
+      gemm(dev_, 'N', 'T', ns, ns, pb * ncol, 1.0, bx, ns, bx, ns, p0 == 0 ? 0.0 : 1.0, k, ns);
+      by_used(at);
+    }
+    return;
+  }
   for (int p0 = 0; p0 < naux_eff_; p0 += pblk_) {
     const int pb = std::min(pblk_, naux_eff_ - p0);
     const double* bx = by_ + static_cast<i64>(p0) * ns * ncol;

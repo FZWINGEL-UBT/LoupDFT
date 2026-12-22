@@ -421,8 +421,8 @@ int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, do
                        double enuc, const double* tolerances, const double* h, const double* s,
                        const double* guess, int ninit, int single) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(!g->scf && (g->mgpu || (g->df && !g->df->direct() && !g->df->work_host() &&
-                 g->df->b_device_cols() == g->df->naux())), "gto: resident SCF requires an idle in-core DF fit");
+    LDFT_REQUIRE(!g->scf && (g->mgpu || (g->df && !g->df->direct())),
+                 "gto: resident SCF requires an idle stored DF fit");
     LDFT_REQUIRE(g->mgpu || ((xc < 0 || g->grid) && (!cosx || g->snk)), "gto: SCF grid not initialized");
     LDFT_REQUIRE(xc >= -1 && xc <= gto::kGtoXcKindMax, "gto: invalid SCF functional");
     const gto::GtoScf::Thresholds tol{tolerances[0], tolerances[1], tolerances[2], tolerances[3]};

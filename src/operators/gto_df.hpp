@@ -176,7 +176,7 @@ class GtoDf {
   // outside any arena scope) fixes the capacity.
   void reserve_exchange_right(int ncol);
   void set_exchange_right(const double* y, int ncol);
-  // Call reserve_exchange_right outside scratch scopes first. The in-core reference caches B X
+  // Call reserve_exchange_right outside scratch scopes first. The reference caches B X (stored DF)
   // and overwrites k with K[X, X] in FP64. Delta takes x = change from that
   // reference Y and overwrites k with K[x, Y] + K[x, Y]^T + K[x, x] (FP32 products, FP64 sums).
   // Both use device column-major factors nao x ncol and output nao x nao; delta leaves B Y intact.

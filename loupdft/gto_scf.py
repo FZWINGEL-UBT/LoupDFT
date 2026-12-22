@@ -798,7 +798,7 @@ class NativeRKS:
         # Re-evaluate on every solve: update_embedding/update_solvent reuse the fit.
         resident = os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1")
         self.resident_scf = (resident != "0" and nocc > 0 and (self._plain_rks() or self._lagged())
-                             and not self.k_local and self.fit._in_core_df
+                             and not self.k_local and self.fit.fit_method == "dense" and not self.fit.direct
                              and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0")
         if self.resident_scf:
             energy = self._resident_kernel(initial, occ, nocc, fine)
