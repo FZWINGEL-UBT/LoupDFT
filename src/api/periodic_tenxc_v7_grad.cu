@@ -6345,7 +6345,8 @@ TenXcV7GradResult periodic_tenxc_v7_derivatives(System& s, const TenXcV7Options&
   const ScfResult& r0 = s.last_scf;
   LDFT_REQUIRE(s.committed() && r0.converged && !r0.xl_accepted && std::isfinite(r0.energy),
                "TenXC v7 grad: need a converged parent SCF at the current positions");
-  LDFT_REQUIRE(!s.comm && !s.kwindows && s.davidson, "TenXC v7 grad: single-GPU resident wavefunctions required");
+  LDFT_REQUIRE(!s.comm && s.resident_waves(), "TenXC v7 grad: single-GPU resident wavefunctions required");
+  LDFT_REQUIRE(!want_stress || s.params.planar.charge == 0.0, "TenXC v7 grad: stress is not available with net charge");
   LDFT_REQUIRE(!s.ultrasoft && !s.paw && !s.rs_proj, "TenXC v7 grad: norm-conserving reciprocal projectors required");
   LDFT_REQUIRE(!s.hubbard && !s.dipole && !s.coulomb_2d,
                "TenXC v7 grad: Hubbard U, slab dipole, and 2D Coulomb truncation are not yet supported");

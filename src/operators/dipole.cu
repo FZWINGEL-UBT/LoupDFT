@@ -53,7 +53,9 @@ std::pair<double, double> circular_slab_center(const AtomList& atoms) {
   return {s_c, d_ion_frac};
 }
 
-double species_aug_radius(const Species& sp) {
+}  // namespace
+
+double DipoleCorrection::augmentation_radius(const Species& sp) {
   if (!sp.ultrasoft) return 0.0;
   if (sp.aug_cutoff_r > 0.0) return sp.aug_cutoff_r;
   if (sp.iraug > 0 && sp.iraug <= sp.mesh()) return sp.r[sp.iraug - 1];
@@ -71,8 +73,6 @@ double species_aug_radius(const Species& sp) {
   if (last_nz >= 0) return sp.r[last_nz];
   return kk > 0 ? sp.r[kk - 1] : 0.0;
 }
-
-}  // namespace
 
 std::size_t DipoleCorrection::arena_bytes(const RhoGrid& grid) {
   const std::size_t n3 = static_cast<std::size_t>(grid.basis().fft_dims()[2]);
@@ -136,7 +136,7 @@ DipoleCorrection::DipoleCorrection(Device& dev, const RhoGrid& grid, const AtomL
 
   if (species != nullptr) {
     aug_radius_.resize(species->size(), 0.0);
-    for (std::size_t s = 0; s < species->size(); ++s) aug_radius_[s] = species_aug_radius((*species)[s]);
+    for (std::size_t s = 0; s < species->size(); ++s) aug_radius_[s] = augmentation_radius((*species)[s]);
   }
 
   const int n3 = dims_[2];
@@ -157,7 +157,7 @@ void DipoleCorrection::update_ions(const AtomList& atoms, const SpeciesTables& t
                                    const std::vector<Species>* species) {
   if (species != nullptr) {
     aug_radius_.resize(species->size(), 0.0);
-    for (std::size_t s = 0; s < species->size(); ++s) aug_radius_[s] = species_aug_radius((*species)[s]);
+    for (std::size_t s = 0; s < species->size(); ++s) aug_radius_[s] = augmentation_radius((*species)[s]);
   }
   const int nat = atoms.natoms();
   double dip = 0.0;
@@ -218,11 +218,13 @@ void DipoleCorrection::planar_average_z(Device& dev, const RhoGrid& grid, const 
   for (int i3 = 0; i3 < n3; ++i3) out_n3[i3] *= inv_nxy;
 }
 
-DipoleState DipoleCorrection::evaluate(const double* rtot) const {
+DipoleState DipoleCorrection::evaluate(const double* rtot, std::vector<double>* rho_planar) const {
   const i64 nxy = static_cast<i64>(dims_[0]) * dims_[1];
   const int n3 = dims_[2];
   reduce_rows(dev_, n3, nxy, [=] __device__(i64 i3, i64 xy) { return rtot[xy * n3 + i3]; }, d_planar_);
-  std::vector<double> planar(n3);
+  std::vector<double> scratch;
+  auto& planar = rho_planar ? *rho_planar : scratch;
+  planar.resize(n3);
   dev_.download(planar.data(), d_planar_, static_cast<std::size_t>(n3) * sizeof(double));
 
   const double inv_nxy = 1.0 / static_cast<double>(nxy);
@@ -230,7 +232,8 @@ DipoleState DipoleCorrection::evaluate(const double* rtot) const {
   double dip_el = 0.0;
   double q_jump = 0.0;
   for (int i3 = 0; i3 < n3; ++i3) {
-    const double rbar = planar[i3] * inv_nxy;
+    planar[i3] *= inv_nxy;
+    const double rbar = planar[i3];
     dip_el -= dz_vol * rbar * u_saw_[i3];
     const double y = wrap01(static_cast<double>(i3) / static_cast<double>(n3) - emaxpos_used_);
     if (y <= opt_.eopreg) q_jump += dz_vol * rbar;
@@ -239,7 +242,8 @@ DipoleState DipoleCorrection::evaluate(const double* rtot) const {
   DipoleState st;
   st.dipole_ion = ion_dipole_;
   st.dipole_el = dip_el;
-  st.dipole = st.dipole_ion + st.dipole_el;
+  st.dipole_countercharge = opt_.counter_dipole;
+  st.dipole = st.dipole_ion + st.dipole_el + st.dipole_countercharge;
   st.dipole_field = opt_.dipfield ? (kFourPi / vol_) * st.dipole : 0.0;
   st.e_dipole = -opt_.eamp * st.dipole + (opt_.dipfield ? (kTwoPi / vol_) * st.dipole * st.dipole : 0.0);
   st.emaxpos_used = emaxpos_used_;
@@ -247,8 +251,8 @@ DipoleState DipoleCorrection::evaluate(const double* rtot) const {
   return st;
 }
 
-DipoleState DipoleCorrection::add_potential(const double* rtot, double* vhl_r) const {
-  const DipoleState st = evaluate(rtot);
+DipoleState DipoleCorrection::add_potential(const double* rtot, double* vhl_r, std::vector<double>* rho_planar) const {
+  const DipoleState st = evaluate(rtot, rho_planar);
   if (vhl_r != nullptr) {
     const double eff_field = opt_.eamp - st.dipole_field;
     const double* du = d_u_;
@@ -441,7 +445,7 @@ VacuumLevels DipoleCorrection::extract_vacuum_2d(const Lattice& lat, const AtomL
 }
 
 DipoleState DipoleCorrection::compute_2d_dipole(const Lattice& lat, const AtomList& atoms, const SpeciesTables& tables,
-                                                const std::vector<double>& rho_planar) {
+                                                const std::vector<double>& rho_planar, double sheet, double charge) {
   DipoleState st;
   const int n3 = static_cast<int>(rho_planar.size());
   if (n3 <= 0 || atoms.natoms() <= 0) return st;
@@ -468,7 +472,8 @@ DipoleState DipoleCorrection::compute_2d_dipole(const Lattice& lat, const AtomLi
 
   st.dipole_ion = dip_ion;
   st.dipole_el = dip_el;
-  st.dipole = dip_ion + dip_el;
+  st.dipole_countercharge = -charge * std::remainder(sheet - s_c, 1.0) * d_perp;
+  st.dipole = dip_ion + dip_el + st.dipole_countercharge;
   st.e_dipole = 0.0;
   st.dipole_field = 0.0;
   st.emaxpos_used = std::numeric_limits<double>::quiet_NaN();

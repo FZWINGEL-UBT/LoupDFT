@@ -1,6 +1,7 @@
 // Layer 5 (api): the C interface of the system object.
 #include <algorithm>
 #include "api/guard.hpp"
+#include "api/streamed_memory.hpp"
 #include "api/system.hpp"
 #include "api/system_tenxc.hpp"
 #include "api/periodic_tenxc_v4.hpp"
@@ -57,7 +58,9 @@ class OnHomeGpu {
 };
 
 template <class F>
-int guarded_on(ldft_system* s, F&& f) noexcept {
+int guarded_on(ldft_system* s, F&& f, bool committing = false) noexcept {
+  // Before commit all setters are host-only, even those following gpus/ngpu.
+  if (!committing && !s->sys.committed()) return guarded(f);
   return guarded([&] {
     OnHomeGpu on(s->sys);
     f();
@@ -134,8 +137,30 @@ int ldft_system_set_i(ldft_system* s, const char* key, int v) {
 int ldft_system_set_s(ldft_system* s, const char* key, const char* v) {
   return guarded_on(s, [&] { s->sys.set_s(key, v); });
 }
+int ldft_system_streamed_memory(const ldft_system* s, int rank, ldft_streamed_plan* plan) {
+  return guarded([&] {
+    LDFT_REQUIRE(s && plan && !s->sys.committed(), "preflight requires an uncommitted system and an output");
+    LDFT_REQUIRE(s->sys.params.eigensolver == "streamed", "preflight requires eigensolver='streamed'");
+    const auto gpus = parse_gpu_list(s->sys.params.gpus);
+    const int nranks = gpus.empty() ? 1 : static_cast<int>(gpus.size());
+    LDFT_REQUIRE(rank >= 0 && rank < nranks, "invalid preflight rank");
+    System local;
+    local.copy_inputs(s->sys);
+    local.prepare_basis(rank, nranks);
+    *plan = streamed_memory_plan(local);
+    plan->ngpu = nranks;
+    plan->gpu = gpus.empty() ? -1 : gpus[rank];
+  });
+}
+int ldft_streamed_memory_for_shape(const ldft_streamed_shape* shape, const int* atom_species,
+                                   const int* projectors, const int* hubbard, ldft_streamed_plan* plan) {
+  return guarded([&] {
+    LDFT_REQUIRE(shape && atom_species && projectors && hubbard && plan, "missing streamed memory inputs");
+    *plan = streamed_memory_plan(*shape, atom_species, projectors, hubbard);
+  });
+}
 int ldft_system_commit(ldft_system* s) {
-  return guarded_on(s, [&] { s->sys.commit(); });
+  return guarded_on(s, [&] { s->sys.commit(); }, true);
 }
 int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* v) {
   return guarded_on(s, [&] { *v = s->sys.get_i(key); });

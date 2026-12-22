@@ -243,6 +243,47 @@ Before relying on ROCm builds in production, an AMD GPU node (MI210/MI250X/MI300
 5. **HIP Graphs & performance tuning:** Capture behavior in `Hamiltonian::apply_graph` (falls back to normal launches if capture fails), FP64 `atomicAdd` CAS-loop cost on `gfx90a`, and lane-split tuning for spilling `fused_x` lengths.
 6. **Multi-GPU RCCL:** Distinct-card `librccl.so.1` collectives across multiple AMD GPUs (including idle group reuse and overlapped initialization).
 
+### Electrode Slab Benchmark (`tools/bench_electrode.py`)
+
+One process per GPU count; geometry comes from a user ASE structure file (cell[2] = (0, 0, Lz) required). Spin-polarised PBE, Marzari–Vanderbilt smearing, z-dipole correction and host D3(BJ); an unconverged SCF stops before forces. JSON (layout, nk/nbands, energies, timings, force arrays, VRAM) goes to stdout.
+
+Install: ROCm with `libamdhip64`, the HIP build (`HIP_ARCH=gfx90a tools/build_hip.sh`, loaded via `LOUPDFT_LIB`), and `pip install dftd3 ase numpy` (the import package is `dftd3`). Pseudopotentials default to the PseudoDojo NC PBE-standard set in `LOUPDFT_PSEUDO_DIR` (`--pp-dir`, or `--pp EL=path` per element). Suggested cutoffs in UPF headers and QE inputs are in **Ry**; this tool takes `--ecut-ev` in eV and `--ecut-rho-ha` in Hartree. Density-cutoff guidance for ultrasoft overrides: start at the suggested charge cutoff (PSLibrary Au 364 Ry = 182 Ha, Pt 401 Ry = 200.5 Ha; ~210 Ha is only a starting point) and raise `--ecut-rho-ha` until energies and forces stop changing — the charge grid, not the valence count, sets that memory. Example with the PSLibrary sets:
+
+```bash
+python tools/bench_electrode.py structure.extxyz --ngpu 1 \
+    --pp Au=$HOME/loupdft_electrode_pp/Au.pbe-n-rrkjus_psl.1.0.0.UPF \
+    --pp Pt=$HOME/loupdft_electrode_pp/Pt.pbe-n-rrkjus_psl.1.0.0.UPF \
+    --ecut-rho-ha 210 --eigensolver lobpcg > bench1.json
+```
+
+```bash
+for n in 1 2; do python tools/bench_electrode.py structure.extxyz --ngpu $n --plan-only > plan$n.json || echo "ngpu=$n plan failed"; done
+python tools/bench_electrode.py structure.extxyz --ngpu 1 --plan-only --nbands 2000 --u-fe-ev 3 --symmetry > plan1.json
+python tools/bench_electrode.py structure.extxyz --ngpu 2 --plan-only --nbands 2000 --u-fe-ev 3 --symmetry > plan2.json
+```
+
+Inspect `plan1.json`/`plan2.json` budgets before running any SCF:
+
+```bash
+for n in 1 2; do
+  python tools/bench_electrode.py structure.extxyz --ngpu $n > bench$n.json || echo "ngpu=$n failed"
+done
+python -c "import json, numpy as np; a=json.load(open('bench1.json')); b=json.load(open('bench2.json')); \
+print('speedup', a['t_scf_forces_d3_s']/b['t_scf_forces_d3_s']); \
+print('dE (Ha)', abs(a['energy_total_ha']-b['energy_total_ha'])); \
+print('max |dF| (Ha/Bohr)', float(np.abs(np.array(a['forces'])-np.array(b['forces'])).max()))"
+```
+
+For full-size planning, run `--plan-only` on your own exact geometry file (the planner sizes from composition, cell, cutoffs and k-mesh; no surrogate structure is provided here).
+
+Defaults: 1000 eV cutoff, `2,2,1` k-points with auto kshift `(1,1,0)` (zero on unit axes; `--kshift` overrides), FP64 precision with the stable metallic mixing recipe, 0.1 eV smearing, initial Fe moment 3 μB (`--initial-fe-moment-ub`, converted via the engine's `zval:<Fe species>`). The eigensolver defaults to `streamed` (native FP64 CheFSI, `band_tile=64`, `projector_tile=96`, sequential (k, spin) with host-backed FP64 orbitals, multi-k ranks without band splitting; norm-conserving pseudopotentials only, with PBE, atomic +U, smearing, dipole correction, charges, D3 and forces). Pass `--eigensolver lobpcg` explicitly for ultrasoft/PAW sets. The density cutoff defaults to 4× the wavefunction cutoff — density-grid linear dimensions ×2 (e.g. ≈180×180×360 points for the 610k-plane-wave 6×6×4 case); `--ecut-rho-ha` overrides it in Hartree. Options: `--empty-bands`, `--nbands N` (bands per spin, mutually exclusive with `--empty-bands`; the capacity sizing example is `--nbands 2000 --u-fe-ev 3 --symmetry` on a 6×6×4 Au(111) (a = 4.08 Å, Lz ≈ 32.7 Å) + C20H12N4Fe geometry at 1000 eV), `--u-fe-ev` (Dudarev U on Fe 3D; refused when the structure has no Fe), `--band-tile`, `--projector-tile`, `--no-d3`. The structure charge (`atoms.info['charge']`) is passed natively as `tot_charge` (positive removes electrons); `--countercharge-z <fraction>` places a fixed counterelectrode.
+
+`--plan-only` (streamed only; `--eigensolver lobpcg` is refused) prints the planner estimate directly — logical arena reservation per rank, host-orbital backing bytes for all ranks, per-rank breakdowns — without building a System, initialising HIP, or needing D3; the loops above run it for both counts.
+
+Streamed live records carry `streamed_active` (from `get_i('streamed')`; must be 1) plus rank-0 `arena_mb`/`arena_high_mb` and `host_wave_bytes` reported by the engine (rank-0 figures, not totals — uneven k splits make blind multiplication wrong). The planner's logical arena reservation (plan-only) is not a measurement; compare it against the sampled card-wide peak, never substitute one for the other.
+
+VRAM sampling maps each HIP ordinal to its PCI device with `hipDeviceGetPCIBusId`/`hipDeviceGetName` (libamdhip64) and reads `/sys/bus/pci/devices/<bdf>/mem_info_vram_used` — a synchronous baseline before the build, a running peak, and a final sample before the System closes. There is no fallback: without ROCm sysfs counters the run needs `--no-vram` (null VRAM, e.g. on CUDA).
+
 ---
 
 ## See Also

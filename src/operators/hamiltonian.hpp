@@ -50,6 +50,14 @@ class Hamiltonian {
   const PwBasis& basis() const { return basis_; }
   const NonlocalProjectors& nonlocal() const { return nl_; }
 
+  // One-channel solve: set_potential receives the selected spin's field. Use the same physical
+  // spin for the coupling matrices (notably DFT+U) even though the wave block starts at channel 0.
+  void set_active_spin(int spin) {
+    LDFT_REQUIRE(nks() == 1 && (spin == 0 || spin == 1), "active spin requires one Hamiltonian channel");
+    active_spin_ = spin;
+  }
+  int active_spin() const { return active_spin_; }
+
   // The local potential to apply: veff[nspin][nfft] on the device, and for a meta-GGA functional
   // vtau[nspin][nfft] = d e_xc / d tau_s. The pointers are kept, and with a vtau the field
   // A = veff + (1/4) lap vtau is made here: call again whenever the fields' contents change.
@@ -197,6 +205,7 @@ class Hamiltonian {
   WaveFft& wfft_;
   const NonlocalProjectors& nl_;
   int nspin_;
+  int active_spin_ = 0;
   const double* veff_ = nullptr;
   const double* vtau_ = nullptr;
   double* prepared_ = nullptr;  // A = veff + (1/4) lap vtau [nspin][nfft]

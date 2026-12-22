@@ -30,15 +30,33 @@ class NonlocalProjectors {
  public:
   // The pseudopotential's projectors with their coupling matrices.
   // with_single: also keep the table rounded to single precision (for single-precision wavefunctions)
+  // projector_tile: zero keeps the full table. Positive is a hard column limit, one k-point, full sphere,
+  // norm-conserving and double precision only. Both constructors take it.
   NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
                      const std::vector<Species>& species, const AtomList& atoms, bool with_single = false,
-                     int nspin_d = 1);
+                     int nspin_d = 1, int projector_tile = 0);
   // A projector set over any radial functions: channels[s] lists those of species s as entries of `views`
   // (device array). The coupling matrices start at zero, one block per spin (nspin_d) and atom; see
   // set_dmat. Used for the Hubbard shells of DFT+U.
   NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
                      const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms, int nspin_d,
-                     bool with_single = false);
+                     bool with_single = false, int projector_tile = 0);
+
+  // Whole atoms in input order: D never couples different tiles. A resident set has a single tile.
+  struct Tile {
+    int first, count;  // global projector offset, number of columns
+  };
+  static int tile_capacity(const std::vector<int>& atom_counts, int projector_tile);
+  int tile_capacity() const { return tile_capacity_; }
+  bool tiled() const { return tiled_; }
+  const std::vector<Tile>& tiles() const { return tiles_; }
+  // One k-point. The returned [tile.count][npw_pad] table is valid until a different tile, update or
+  // rebuild. Consumers run on the owning stream. No full d_table() / table<R>() exists when tiled.
+  const c64* tile_table(const Tile& tile) const;
+  // One spin. Project psi[nband][npw_pad] into p[nband][tile.count], optionally also dp = D p;
+  // return the same table as tile_table() for the back product or force contraction.
+  const c64* project_tile(const Tile& tile, const c64* psi, c64* p, c64* dp, int nband, int spin) const;
+  void apply_d_tile(const Tile& tile, const c64* p, c64* dp, int nband, int spin) const;
 
   // Rebuild the table for the atoms' current positions: the columns of the atoms that moved since the last
   // update (all of them after rebuild or assign_table, or for a dressed set); nothing if none moved.
@@ -130,7 +148,7 @@ class NonlocalProjectors {
 
  private:
   void init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
-            const std::vector<double>* dmat, bool with_single);
+            const std::vector<double>* dmat, bool with_single, int projector_tile);
   void dress_table();  // d_table_ (phi) -> S phi, keeping phi in d_plain_
 
   Device& dev_;
@@ -152,6 +170,13 @@ class NonlocalProjectors {
   unsigned long long version_ = 1;
   c64* d_table_ = nullptr;
   c32* d_table32_ = nullptr;
+  bool tiled_ = false;
+  int tile_capacity_ = 0;
+  std::vector<Tile> tiles_;
+  c64* d_tile_ = nullptr;
+  mutable int loaded_first_ = -1;
+  const double* d_cart_ = nullptr;  // positions of the current AtomList (tiled)
+  double* d_amplitude_ = nullptr;   // tiled: signed real or imaginary component of each shape
   // the position-independent factor of the projectors of one (radial table, lm) pair:
   // [nk][nshape][npw_pad], and the pair of every projector [nproj]
   int nshape_ = 0;

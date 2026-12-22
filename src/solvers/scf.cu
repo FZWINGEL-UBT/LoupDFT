@@ -54,7 +54,10 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
   rho_in_ = ar.alloc_zero<double>(nspin_ * n);
   rho_out_ = ar.alloc_zero<double>(nspin_ * n);
   veff_ = ar.alloc_zero<double>(nspin_ * n);
-  d_weight_ = ar.alloc_zero<double>(static_cast<i64>(ham.nks()) * davidson.nband());
+  channels_ = dynamic_cast<ChannelDriver*>(&davidson);
+  // A streamed Hamiltonian sees one channel, but a rank retains the weights of every physical spin and k.
+  const int local_channels = channels_ ? nspin_ * grid.basis().nk() : ham.nks();
+  d_weight_ = ar.alloc_zero<double>(static_cast<i64>(local_channels) * davidson.nband());
   if (potential.xc().needs_tau()) {
     tau_in_ = ar.alloc_zero<double>(nspin_ * n);
     tau_out_ = ar.alloc_zero<double>(nspin_ * n);
@@ -436,7 +439,7 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
 ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
   // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
-  const bool direct_ok = opt_in.direct_min != 0 && !kw_ && !comm_ && !(aug_ && hubbard_);
+  const bool direct_ok = opt_in.direct_min != 0 && !kw_ && !channels_ && !comm_ && !(aug_ && hubbard_);
   LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
                "direct_min = 2: not built with k-point windows or several GPUs, nor for DFT+U with ultrasoft or PAW "
                "data sets");
@@ -446,8 +449,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   const int ng = grid_.ng(), nspin = nspin_;
   // (k-point windows: all k-points, not the window's the Hamiltonian stands at)
   // (several GPUs: all k-points; the solvers and the density builder hold this rank's)
-  const int nk = kw_ ? kw_->nk() : slice_ ? slice_->nk_all : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
-  const std::vector<double>& kweight = kw_ ? kw_->kweight() : slice_ ? kweight_all_ : ham_.basis().kweight();
+  const int nk = slice_ ? slice_->nk_all : grid_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
+  const std::vector<double>& kweight = slice_ ? kweight_all_ : grid_.basis().kweight();
   LDFT_REQUIRE(!kw_ || (!aug_ && !hubbard_ && !solver32_ && opt_in.restart_xl_steps >= 0),
                "k-point windows: norm-conserving data sets in double precision, without DFT+U");
   const double vol = grid_.basis().lattice().volume();
@@ -606,7 +609,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   }
   ldos = ldos && opt.smearing != Smearing::None;
   double* ldos_spin = ldos ? ar.alloc<double>(static_cast<i64>(nspin) * n) : nullptr;
-  double* d_wdos = ldos ? ar.alloc<double>(static_cast<i64>(nks) * nb) : nullptr;
+  double* d_wdos = ldos && !kw_ ? ar.alloc<double>(static_cast<i64>(nspin) * grid_.basis().nk() * nb) : nullptr;
   std::vector<double> wdos(ldos ? static_cast<std::size_t>(nks) * nb : 0);
   // DFT+U: the occupations the Hubbard potential is made from, and those of the output wavefunctions
   std::vector<double> ns_in, ns_out;
@@ -698,7 +701,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   for (int it = 1; it <= opt.max_iter; ++it) {
     if (!repeat) {
       potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
-      ham_.set_potential(veff, vtau);
+      if (channels_) channels_->set_potential(veff);
+      else ham_.set_potential(veff, vtau);
       if (hubbard_) hubbard_->set_potential(ns_in);
       if (aug_) {
         // D_ij = D0_ij + int V_eff Q_ij with the input potential
@@ -830,11 +834,22 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.top_occupation = 0.0;
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
-    if (slice_) {
-      const std::vector<double> own = own_channels(weights, nb);
-      dev_.upload(d_weight_, own.data(), own.size() * sizeof(double));
-    } else if (!kw_) {
-      dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
+    // Stage both sets before loading orbitals: streamed density, LDOS and +U share the same pass.
+    auto stage_weights = [&](double* dst, const std::vector<double>& src) {
+      if (kw_) return;  // KWindows stages each window itself
+      if (slice_) {
+        const std::vector<double> own = own_channels(src, nb);
+        dev_.upload(dst, own.data(), own.size() * sizeof(double));
+      } else {
+        dev_.upload(dst, src.data(), src.size() * sizeof(double));
+      }
+    };
+    stage_weights(d_weight_, weights);
+    if (ldos) {
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nb; ++b)
+          wdos[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.dos_weight[ks * nb + b];
+      stage_weights(d_wdos, wdos);
     }
     // bands whose weight is exactly zero in every channel add nothing to the density (the empty bands of
     // an insulator; a smearing's small signed weights are not zero and stay)
@@ -842,7 +857,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     for (int ks = 0; ks < nks; ++ks)
       for (int b = nused; b < nb; ++b)
         if (weights[static_cast<std::size_t>(ks) * nb + b] != 0.0) nused = b + 1;
-    if (kw_) kw_->build_density(weights, rho_out, tau_out);
+    if (channels_) channels_->build_density(d_weight_, rho_out, d_wdos, ldos_spin, ns_out);
+    else if (kw_) kw_->build_density(weights, rho_out, tau_out);
     else if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out, nused);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out, nused);
     if (comm_) {  // (the group's sum over all k-points)
@@ -865,18 +881,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       }
     }
     if (ldos) {
-      for (int ks = 0; ks < nks; ++ks)
-        for (int b = 0; b < nb; ++b)
-          wdos[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.dos_weight[ks * nb + b];
-      if (slice_) {
-        const std::vector<double> own = own_channels(wdos, nb);
-        dev_.upload(d_wdos, own.data(), own.size() * sizeof(double));
-      } else {
-        dev_.upload(d_wdos, wdos.data(), wdos.size() * sizeof(double));
-      }
       if (kw_) kw_->build_density(wdos, ldos_spin, nullptr);
       else if (single) density_.build(solver32_->psi(), d_wdos, nb, ldos_spin);
-      else density_.build(davidson_.psi(), d_wdos, nb, ldos_spin);
+      else if (!channels_) density_.build(davidson_.psi(), d_wdos, nb, ldos_spin);
       if (comm_) comm_->allreduce_device(ldos_spin, static_cast<i64>(nspin) * n);
       if (nspin == 2) parallel_for(dev_, n, [=] __device__(i64 r) { ldos_spin[r] += ldos_spin[n + r]; });
       if (opt.mixer.ldos_model == 2) {
@@ -889,7 +896,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     double e_u = 0.0, vu_n = 0.0, ns_err = 0.0;
     if (hubbard_) {
       if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
-      else hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
+      else if (!channels_) hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
       if (slice_) comm_->allreduce(ns_out);
       hubbard_->symmetrize(ns_out);
       e_u = hubbard_->energy(ns_out);
@@ -956,7 +963,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_hubbard = e_u;
     res.hubbard_err = ns_err;
     res.hubbard_ns = ns_out;
-    res.energy = res.e_one + en.hartree + en.xc + en.dipole + res.e_ewald + occ.smearing_term + e_u;
+    res.energy = res.e_one + en.hartree + en.xc + en.dipole + en.environment + res.e_ewald + occ.smearing_term + e_u;
     if (paw_) {
       // the band energy holds sum D1(B_in) B_out: replaced by E_PAW(B_out) (QE's deband and epaw). Between
       // the steps (paw_step_energy = 0) E_PAW(B_out) is taken to first order from the input's evaluation,
@@ -1179,9 +1186,19 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_paw = pe_out.total;
     res.paw = pe_out;
   }
+  // The streamed residual and forces use the same derivative of E_U at the output occupations.
+  if (channels_ && hubbard_) hubbard_->set_potential(ns_out);
   if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_) {
-    std::tie(res.final_residual, res.final_orthonormality) =
-        output_residual(slice_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
+    if (channels_) {
+      ArenaScope check_scope(ar);
+      double* out = ar.alloc<double>(static_cast<i64>(nspin) * n);
+      potential_.compute(rho_out_, out);
+      std::tie(res.final_residual, res.final_orthonormality) =
+          channels_->output_residual(slice_ ? own_channels(res.occupations, nb) : res.occupations, out);
+    } else {
+      std::tie(res.final_residual, res.final_orthonormality) =
+          output_residual(slice_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
+    }
     if (comm_) {
       double errors[] = {res.final_residual, res.final_orthonormality};
       comm_->allreduce(errors, 2, Comm::Op::Max);
@@ -1211,7 +1228,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
                    << " of its capacity at a k-point, so states above it would hold electrons as well and the "
                       "energy is wrong. Set nbands higher (or max_top_occupation, to accept it).");
   // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
-  if (hubbard_) hubbard_->set_potential(ns_out);
+  if (!channels_ && hubbard_) hubbard_->set_potential(ns_out);
   if (!direct_called) finalize_slab_outputs(rho_out_, res);
   return res;
 }
@@ -1245,35 +1262,50 @@ void ScfDriver::finalize_slab_outputs(const double* rho, ScfResult& res) {
     res.dipole_ion = ds.dipole_ion;
     res.dipole_field = ds.dipole_field;
     res.dipole_jump_charge = ds.jump_charge;
-
-    const VacuumLevels vl =
-        c2d != nullptr
-            ? DipoleCorrection::extract_vacuum_2d(lat, atoms_, dip->options().eamp, res.fermi,
-                                                  res.v_elstat_planar, res.rho_planar)
-            : DipoleCorrection::extract_vacuum_dipole(lat, dip->emaxpos_used(), dip->options().eopreg,
-                                                      dip->options().eamp, res.fermi,
-                                                      res.v_elstat_planar, res.rho_planar);
-    res.v_vac_low = vl.v_vac_low;
-    res.v_vac_high = vl.v_vac_high;
-    res.work_function_low = vl.work_function_low;
-    res.work_function_high = vl.work_function_high;
-    res.vacuum_slope = vl.vacuum_slope;
+    res.dipole_countercharge = ds.dipole_countercharge;
   } else {
-    const DipoleState ds = DipoleCorrection::compute_2d_dipole(lat, atoms_, tables_, res.rho_planar);
+    const auto* env = potential_.environment();
+    const DipoleState ds = DipoleCorrection::compute_2d_dipole(lat, atoms_, tables_, res.rho_planar,
+                                                               env ? env->sheet() : 0.0, env ? env->charge() : 0.0);
+    res.dipole_countercharge = ds.dipole_countercharge;
     res.dipole = ds.dipole;
     res.dipole_el = ds.dipole_el;
     res.dipole_ion = ds.dipole_ion;
     res.dipole_field = 0.0;
     res.dipole_jump_charge = 0.0;
-
-    const VacuumLevels vl =
-        DipoleCorrection::extract_vacuum_2d(lat, atoms_, 0.0, res.fermi, res.v_elstat_planar, res.rho_planar);
-    res.v_vac_low = vl.v_vac_low;
-    res.v_vac_high = vl.v_vac_high;
-    res.work_function_low = vl.work_function_low;
-    res.work_function_high = vl.work_function_high;
-    res.vacuum_slope = vl.vacuum_slope;
   }
+  VacuumLevels vl;
+  if (const auto* env = potential_.environment()) {
+    const auto st = env->evaluate(res.rho_planar);
+    res.e_countercharge = st.countercharge;
+    res.e_solvation = st.solvation;
+    // At fixed N the sheet is external. Across charge states q=Z-N, hence
+    // dF/dN = mu_KS - (partial E / partial q)_rho, including the sawtooth.
+    // compute_occupations already averages both multipliers at fixed moment.
+    if (env->side()) {
+      res.v_reference = st.reference;
+      if (dip) {
+        const double u = dip->d_perp() * DipoleCorrection::saw(dip->emaxpos_used(), dip->options().eopreg,
+                                                               env->sheet());
+        res.v_reference += (dip->options().eamp - res.dipole_field) * u;
+      }
+    } else {
+      res.v_reference = std::nan("");
+    }
+    vl = env->vacuum(res.fermi, res.v_elstat_planar, res.rho_planar);
+  } else if (c2d) {
+    vl = DipoleCorrection::extract_vacuum_2d(lat, atoms_, dip ? dip->options().eamp : 0.0, res.fermi,
+                                            res.v_elstat_planar, res.rho_planar);
+  } else {
+    vl = DipoleCorrection::extract_vacuum_dipole(lat, dip->emaxpos_used(), dip->options().eopreg,
+                                                dip->options().eamp, res.fermi,
+                                                res.v_elstat_planar, res.rho_planar);
+  }
+  res.v_vac_low = vl.v_vac_low;
+  res.v_vac_high = vl.v_vac_high;
+  res.work_function_low = vl.work_function_low;
+  res.work_function_high = vl.work_function_high;
+  res.vacuum_slope = vl.vacuum_slope;
 }
 
 void ScfDriver::set_band_comm(Comm* comm) {
@@ -1312,7 +1344,7 @@ std::vector<double> ScfDriver::gather_channels(const std::vector<double>& mine, 
 }
 
 std::vector<double> ScfDriver::own_channels(const std::vector<double>& all, int per) const {
-  const int nall = slice_->nk_all, nk = ham_.basis().nk();
+  const int nall = slice_->nk_all, nk = grid_.basis().nk();
   std::vector<double> out(static_cast<std::size_t>(nspin_) * nk * per);
   for (int s = 0; s < nspin_; ++s)
     std::copy(all.begin() + (static_cast<std::size_t>(s) * nall + slice_->k_first) * per,

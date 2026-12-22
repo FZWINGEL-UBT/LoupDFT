@@ -62,7 +62,7 @@ ExchangeState require_exchange_state(const System& s) {
   const ScfResult& r = s.last_scf;
   LDFT_REQUIRE(s.committed() && r.converged && !r.xl_accepted && std::isfinite(r.energy),
                "EXX: need a converged SCF at the current positions");
-  LDFT_REQUIRE(!s.comm && !s.kwindows && s.davidson, "EXX: all wavefunctions must be resident on one GPU");
+  LDFT_REQUIRE(!s.comm && s.resident_waves(), "EXX: all wavefunctions must be resident on one GPU");
   LDFT_REQUIRE(!s.ultrasoft && !s.paw, "EXX: norm-conserving pseudopotentials only");
   LDFT_REQUIRE(s.params.nspin == 1, "EXX: one spin channel required");
   LDFT_REQUIRE(s.params.scf.smearing == Smearing::None, "EXX: fixed occupations only (no smearing)");

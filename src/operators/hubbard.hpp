@@ -41,10 +41,10 @@ class HubbardU {
  public:
   // shell[s]: index of the atomic wavefunction of species s that carries the correction, -1 for none;
   // u[s]: its U in Ha. with_single: also keep single-precision projectors. ortho: orthogonalised atomic
-  // projectors.
+  // projectors. For a streamed one-k basis, projector_tile bounds the resident atomic shell table.
   HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& tables, const std::vector<Species>& species,
            const AtomList& atoms, const std::vector<int>& shell, const std::vector<double>& u, int nspin,
-           bool with_single, bool ortho = false);
+           bool with_single, bool ortho = false, int projector_tile = 0);
   ~HubbardU();
 
   NonlocalProjectors& projectors() { return proj_; }
@@ -62,6 +62,11 @@ class HubbardU {
   // Occupations of the wavefunctions psi[nks][nband][npw_pad] with weights w_k f (device).
   template <class R>
   void occupations(const Cplx<R>* psi, const double* weight, int nband, std::vector<double>& ns) const;
+  // Add a single (k,spin) from the current one-k basis to ns (initially size() zeros).
+  // psi[nband][npw_pad] and weight[nband] = w_k f are on device. After the last channel,
+  // sum over k-ranks before symmetrize(), just as for occupations() above.
+  void add_channel(std::vector<double>& ns, const c64* psi, const double* weight, int nband, int spin,
+                   int band_tile) const;
   // The pseudo-atom's shell occupation spread evenly over m; with a starting magnetisation of the species
   // the majority spin is filled first.
   std::vector<double> starting_occupations(const std::vector<double>& start_mag) const;

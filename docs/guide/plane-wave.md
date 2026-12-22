@@ -1,6 +1,6 @@
 # Plane-Wave Periodic DFT
 
-LoupDFT's periodic engine runs the entire Kohn–Sham self-consistent field (SCF) cycle on a single GPU in C++20 and CUDA. Wavefunctions, densities, potentials, projectors, and mixing histories stay resident in a single pre-sized device arena, while the host only reads eigenvalues, computes occupations and mixing weights, and checks convergence.
+By default, LoupDFT's periodic engine runs the Kohn–Sham self-consistent field (SCF) cycle on a single GPU in C++20 and CUDA. Wavefunctions, densities, potentials, projectors, and mixing histories stay resident in a single pre-sized device arena, while the host reads eigenvalues, computes occupations and mixing weights, and checks convergence.
 
 For multi-GPU k-point and band parallelism or the AMD ROCm/HIP build, see [Multi-GPU & ROCm/HIP](multi-gpu-and-rocm.md). For molecular all-electron Gaussian calculations, see [Molecular GTO & DF-RKS](molecular-gto.md).
 
@@ -53,12 +53,75 @@ print("Stress (Ha/Bohr^3):\n", deriv["stress"])
 
 Key lifecycle points:
 
-- **Build-time vs. run-time parameters:** Parameters that shape the basis, GPU arena, or operators (`ecut`, `ecut_rho`, `fft1`/`fft2`/`fft3`, `nbands`, `nspin`, `xc`, `eigensolver`, `precision`, `real_gamma`, `dual_grid`, `fft_prune`, `fft_fused`, `fft_coop`, `paw_device`, `paw_device_share`, `hubbard_u:*`, `hubbard_shell:*`, `hubbard_projectors`, `dipole_correction`, `dipole_emaxpos`, `dipole_eopreg`, `dipole_eamp`, `coulomb_truncation`, `nmr`, `nmr_eig`, `gemm_emulation`, `k_window`, `gpus`/`ngpu`, etc.) are fixed at `System(...)` construction and refused if passed later to `s.scf(...)`. Use `loupdft.system.split_params(params)` to separate a mixed dictionary cleanly.
+- **Build-time vs. run-time parameters:** Parameters that shape the basis, GPU arena, or operators (`ecut`, `ecut_rho`, `fft1`/`fft2`/`fft3`, `nbands`, `nspin`, `xc`, `eigensolver`, `precision`, `real_gamma`, `dual_grid`, `fft_prune`, `fft_fused`, `fft_coop`, `paw_device`, `paw_device_share`, `hubbard_u:*`, `hubbard_shell:*`, `hubbard_projectors`, `dipole_correction`, `dipole_emaxpos`, `dipole_eopreg`, `dipole_eamp`, `coulomb_truncation`, `nmr`, `nmr_eig`, `gemm_emulation`, `k_window`, `band_tile`, `projector_tile`, `gpus`/`ngpu`, etc.) are fixed at `System(...)` construction and refused if passed later to `s.scf(...)`. Use `loupdft.system.split_params(params)` to separate a mixed dictionary cleanly.
 - **Lazy, shared derivatives:** Calling `s.forces()` computes only forces; `s.stress()` computes only stress; `s.forces_and_stress()` computes both in one request, sharing the density-sphere fields and wavefunction adjoints (25–33% less work than calling them separately). Each returns the total tensor plus its individual energy-term breakdowns (`forces_ewald`, `forces_local`, `forces_core`, `forces_nonlocal`, `forces_hubbard`, `forces_augmentation`, `forces_dipole`; and `stress_kinetic`, `stress_hartree`, `stress_local`, `stress_xc`, `stress_core`, `stress_nonlocal`, `stress_hubbard`, `stress_augmentation`, `stress_ewald`, `stress_dipole`).
 - **Default band count and top-band guard:** With `nbands=0` (default), the engine sets $n_{\text{bands}} = n_{\text{occ}} + \max(4, \lfloor n_{\text{occ}}/5 \rfloor)$ for fixed occupations, and $n_{\text{occ}} + \max(8, \lfloor (2 n_{\text{occ}} + 4)/5 \rfloor)$ when a smearing is given at construction. With smearing enabled, `scf()` fails if the highest band's filling exceeds `max_top_occupation` (default `1e-3`) at any k-point, catching under-provisioned empty bands before they corrupt the free energy.
 - **Constant basis under strain:** Pass `basis_cell` (a `(3, 3)` lattice matrix in Bohr) at construction to keep the plane-wave index sets and FFT grid fixed to a reference cell while evaluating $\mathbf{k}+\mathbf{G}$ vectors on the strained `cell`—used by finite-difference stress checks and [`loupdft.elastic`](workflows-and-ase.md).
 - **Dual grids (`ecut_rho > 4 * ecut`):** When `ecut_rho` exceeds $4\,\text{ecut}$ (typical for ultrasoft and PAW data sets at $8$–$12\times\text{ecut}$), `dual_grid=1` (default) builds a coarser $4\,\text{ecut}$ grid for wavefunction transforms and density accumulation, transferring fields to and from the fine density grid in reciprocal space (15–24% faster SCF at 8–12× cutoff). Set `dual_grid=0` to keep everything on the fine grid.
 - **Profiling and introspection:** Pass `profile=1` (at construction or to `s.set(profile=1)` to reset counters) and call `s.profile()` for sorted per-phase wall times. Scalar and array state can be inspected with `s.get_i(key)`, `s.get_d(key)`, and `s.array(name, dtype, shape)`.
+
+### Low-memory slab calculations with `eigensolver="streamed"`
+
+Use this mode when even **one k-point with both spins** takes too much device memory, or when you need to stream a calculation with atomic DFT+U. It supports PBE with norm-conserving UPFs, collinear spin, smearing, fixed total moment, charged cells, the slab dipole correction and analytic forces. It does **not** lower the precision, discard empty states or change the k-mesh.
+
+Each GPU owns a subset of k-points and keeps the full orbital block for **one (k-point, spin) channel** at a time. [Chebyshev-filtered subspace iteration](solvers-and-mixing.md#chebyshev-filtered-subspace-iteration-chefsi) works on band tiles, but orthogonalization and the projected eigenproblem still span all bands of that channel. The code gathers all eigenvalues **before** filling the bands, with one Fermi level across all ranks and both spins (one per spin at fixed moment). It then revisits the orbitals to accumulate the spin densities and Hubbard occupations. Analytic forces use the converged occupations and the same projectors. These extra transfers and repeated projector evaluations trade throughput for capacity; prefer resident SCF if it fits.
+
+#### Plan before allocating
+
+Use the actual cell, fractional positions, species order, UPFs and intended settings for both the host-only preflight and the run. Here `species[1]` is PseudoDojo Fe with a `3D` atomic wavefunction. The band count and $U$ illustrate a large spin-polarized slab, not converged choices for every system.
+
+```python
+from ase.units import Hartree
+from loupdft.system import System
+
+options = dict(
+    cell=cell, species=species, atom_species=atom_species, frac=frac,  # cell in Bohr
+    xc="pbe", ecut=1000.0 / Hartree, nbands=2000, nspin=2,
+    kmesh=(2, 2, 1), kshift=(1, 1, 0), symmetry=False,
+    smearing="marzari-vanderbilt", smearing_width=0.1 / Hartree,
+    dipole_correction=True, hubbard_projectors="atomic",
+    eigensolver="streamed", precision="double", gpus="0,1", gpu_split="k",
+    band_tile=64, projector_tile=96, mix_history=8,
+    **{"hubbard_u:1": 4.0 / Hartree, "hubbard_shell:1": "3D"},
+)
+plan = System.streamed_memory(**options)
+print("Largest automatic GPU arena (GiB):", plan["arena_bytes"] / 2**30)
+print("Total host orbitals (GiB):", plan["host_orbital_bytes"] / 2**30)
+for rank in plan["ranks"]:
+    print(rank["nk"], rank["npw_pad"], rank["arena_bytes"] / 2**30)
+```
+
+!!! warning "Check both host RAM and per-GPU headroom before running"
+    The orbital backing (`host_wave_bytes` on a live rank, `host_orbital_bytes` summed across ranks in the plan) is **not the full host RAM requirement**. Both GPUs share the node's RAM. Budget additional space for CPU basis arrays, tables, libraries, the application and the OS.
+
+    Each rank's `arena_bytes` is a planned reservation, **not measured peak VRAM**. The guard inside that reservation cannot pay for HIP/rocSOLVER, FFT plans, peer-to-peer staging or RCCL allocations outside it. The plan's `external_dense_allowance_bytes` and `peer_staging_bytes` are estimates, not bounds on all external allocations. As an initial planning margin, leave **about 8 GiB free per card** beyond its arena and other jobs' allocations. This is not a guarantee of fit. Measure peak usage through the SCF **and forces** on the target hardware before scaling up.
+
+```python
+with System(**options) as s:
+    print(s.gpu_layout)  # actual k-point ownership
+    r = s.scf(**{"start_mag:1": 0.25})
+    if not r["converged"]:
+        raise RuntimeError(f"Unconverged density: {r['rho_err']}")
+    forces = s.forces()["forces"]
+    print(r["energy"], r["magnetization"], r["top_occupation"])
+```
+
+- **Host RAM:** Each rank backs its orbitals in complex FP64: `16 * npw_pad * nbands * nspin * local_nk` bytes. Sum over ranks. For 610,000 padded plane waves and 2,000 bands, the active block alone is about **18.2 GiB** per GPU. With two spins and four unreduced k-points, the host orbitals alone require about **145.4 GiB** total (72.7 GiB per rank for equal shards). These are storage estimates, not measurements.
+- **Symmetry:** Start with the full mesh (`symmetry=False`). Use `symmetry=True` (`--symmetry` in the electrode benchmark) only for supported configurations checked against the full mesh at the same energy and force tolerances. Even time reversal alone can reduce the shifted mesh. Re-plan after changing the mesh or geometry, check the retained `nk`, and use no more GPUs than retained k-points.
+- **Device RAM:** In addition to that block, allow for the basis, FFT grids, density and potential, mixing history, projector tables, dense band matrices and scratch. At the example size a single 64-band complex tile takes about **0.58 GiB** and a 96-column complex projector tile about **0.87 GiB**; these two tiles are **not** the whole workspace. Lower `band_tile` (default `64`) and `projector_tile` (default `96`) to reduce scratch and re-plan. The projector tile must fit one complete atom of the largest species: count $2l+1$ columns for each `PP_BETA` radial projector. Neither width has to divide the total. Set the largest intended `mix_history` at construction. Adding GPUs does **not** split the active channel across devices.
+- **Convergence:** The streamed default `chefsi_degree=0` adapts the filter degree; use an integer at least `2` for fixed degree. Keep sufficient empty bands above the smeared majority-spin states. Converge energy, forces and work functions against the margin; check `top_occupation` rather than weakening the guard. Use `s.set_positions()` for warm moves at fixed cell. For ASE, pass the solver, tiles and GPU selection in `LoupDFT(scf={...})`, set `charge` and `dipole_correction` on the calculator, and use `d3=True` for the separate host-side D3(BJ) correction. ASE takes eV for cutoff and smearing width; Hubbard strengths in `scf` are still in Ha.
+- **Limits:** Use complex double precision, `ecut_rho=4*ecut`, reciprocal-space projectors and `hubbard_projectors="atomic"`. Use `s.forces()` only, not stress or combined derivatives. Do not combine with `k_window`, band splitting, real $\Gamma$, mixed precision, ultrasoft/PAW, meta-GGAs, orthogonalized Hubbard projectors, direct minimization, CUDA graphs, nondefault cold starts, wavefunction extrapolation, XL-BOMD or NMR.
+
+### Streaming k-points with `k_window`
+
+If the wavefunctions for all k-points do not fit on one GPU, pass `k_window=1` at construction to process one k-point at a time, **both spins together**. Use `s.scf()` followed by `s.forces()` for the free energy and analytic forces. Smearing, spin polarization and the slab dipole correction are supported. `s.get_i("k_windows")` reports the number of windows: a full `2×2×1` mesh with `symmetry=False` gives four for `k_window=1`, two for `k_window=2`. Zero (the default) or a window at least as large as the number of k-points after symmetry reduction keeps the resident path.
+
+Choose the largest window that fits. The host must hold the full complex-double orbital array (16 bytes × spins × k-points × bands × padded plane waves). The GPU must still fit **at least one k-point**, including the eigensolver workspace, projectors, density grids and the basis arrays for all k-points. Each SCF iteration transfers orbitals for the eigensolve and density passes; forces require one additional upload pass. An overlapping final window counts each k-point only once.
+
+`k_window` requires one GPU, norm-conserving pseudopotentials, double-precision LOBPCG and the standard density cutoff (`ecut_rho=4*ecut`). It cannot be combined with DFT+U, direct minimization or wavefunction restarts. Stress is unavailable: do not request `s.stress()` or `s.forces_and_stress()`.
+
+!!! warning "One k-point can still be too large"
+    In the slab example above, `k_window=1` needs about **36.4 GiB per device block** for both spins, and LOBPCG reserves ten full-size blocks. Use `eigensolver="streamed"` instead of `k_window` to process the two spins separately and avoid the full LOBPCG workspace.
 
 ## Pseudopotentials: NC, Ultrasoft, and PAW
 
@@ -129,8 +192,14 @@ and the six $\tau$-stress components follow the analogous single-pair identity. 
 Set `nspin=2` at construction for collinear spin-polarized calculations. Initial atomic spin polarization per species is set via `start_mag:<species>` in $[-1, 1]$ (run-time parameter).
 
 - **With smearing:** Both spin channels share a single Fermi level $\mu$ unless `fixed_moment` is set.
-- **With fixed occupations (`smearing="none"`):** `nspin=2` **requires** `fixed_moment` ($N_\uparrow - N_\downarrow$, run-time parameter), which fills each spin channel separately to its own Fermi level (`fermi_up`, `fermi_down`). `fixed_moment` also works together with any smearing scheme.
+- **With fixed occupations (`smearing="none"`):** `nspin=2` **requires** `fixed_moment` ($N_\uparrow - N_\downarrow$), which fills each spin channel separately to its own Fermi level (`fermi_up`, `fermi_down`). `fixed_moment` also works with smearing. Specify it at construction so the automatic band count accommodates the majority spin. It is a **whole-cell** constraint, not a local spin constraint on an Fe atom. For a chosen total $S_z=0,1,2$ use `fixed_moment=0,2,4`, respectively.
 - Non-collinear magnetism and spin-orbit coupling are not implemented.
+
+### Occupied and empty bands
+
+`nbands` is the number of bands **per spin and k-point**. With automatic sizing (`nbands=0`), use `empty_bands=m` to replace the standard empty-state margin with a nonnegative integer $m$. The band count is then $\lceil (N+|M|)/2\rceil + m$, where $M$ is the fixed moment or zero. Do not combine this with an explicit positive `nbands`. For a free spin moment the margin must also cover the majority-spin excess. Check the returned `top_occupation` and converge the margin against energies, forces and work functions. Do not relax `max_top_occupation` to fit a memory budget.
+
+After a converged calculation `s.hirshfeld()` returns a `[natoms, 2]` array of signed valence charges ($e$) and spin moments ($\mu_B$). These are **pseudo-valence**, not all-electron, Bader or Hubbard-projector populations. Following [Hirshfeld (1977)](https://doi.org/10.1007/BF00549096), both use the same normalized stockholder weight $w_a = n_a^0/\sum_b n_b^0$, with $n_a^0$ the sum of the UPF pseudo-atom (`PP_RHOATOM`) over its periodic images. The charge is $Z_a^\mathrm{val}-\int w_a n$ and the moment is $\int w_a(n_\uparrow-n_\downarrow)$. Negative proatom noise is clipped; in far vacuum outside every tabulated support the nearest periodic atom receives the weight (ties shared). The SCF density itself is never clipped. Core and compensating charges are excluded. Compare labels only with the same pseudopotentials and partition.
 
 ### Smearing schemes
 
@@ -170,7 +239,7 @@ Implements the Neugebauer–Scheffler (1992) / Bengtsson (1999) dipole layer and
 
 - **Build-time parameters:**
   - `dipole_correction=True` (default `False`): enables the self-consistent compensating dipole field $E_{\mathrm{dip}} = 4\pi \mu_z / \Omega$.
-  - `dipole_emaxpos="auto"` (default; or a float in $[0, 1)$): fractional $z$ start of the sawtooth turnaround ramp. `"auto"` centers the turnaround ramp in the largest periodic vacuum gap between atoms and **freezes** that position across `System.set_positions()` moves so relaxations and MD trajectories stay on a smooth potential energy surface.
+  - `dipole_emaxpos="auto"` (default; or a float in $[0, 1)$): fractional $z$ start of the sawtooth turnaround ramp. For ordinary neutral slabs `"auto"` centers the ramp in the largest periodic vacuum gap and freezes it across `System.set_positions()`. With a counterelectrode or dielectric the default instead centers the ramp on the cell boundary, independent of geometry.
   - `dipole_eopreg=0.1` (default, strictly in $(0, 1)$): fractional width of the turnaround ramp. The engine refuses atoms (and ultrasoft/PAW augmentation spheres) that enter the jump region $[\text{emaxpos}, \text{emaxpos} + \text{eopreg}]\bmod 1$.
   - `dipole_eamp=0.0` (default, Ha/Bohr): optional external electric field along $+z$ (active with `dipole_correction=True` or `False`).
 - **Variational energy, forces, and stress:** With $E_{\mathrm{eff}} = E_{\mathrm{amp}} - E_{\mathrm{dip}}$ and sawtooth profile $u(z) = \mathrm{saw}(s_z)\,L_z$, the potential $V_{\mathrm{saw}}(z) = E_{\mathrm{eff}}\,u(z)$ is the exact functional derivative of $E_{\mathrm{dip}} = -E_{\mathrm{amp}}\mu_z + \frac{2\pi}{\Omega}\mu_z^2$ (when `dipole_correction=True`), giving analytic ionic forces $\mathbf{F}_I^{\mathrm{dip}} = Z_I E_{\mathrm{eff}}\,\hat{\mathbf{z}}$ (`forces_dipole`) and exact analytic stress (`stress_dipole`).
@@ -200,6 +269,22 @@ Implements the Sohier–Calandra–Mauri (2017) 2D Coulomb cutoff (Quantum ESPRE
 - **Symmetry filtering:** Filters to the closed subgroup that does not mix $z$ with $x, y$ ($W_{20}=W_{21}=W_{02}=W_{12}=0$, keeping horizontal mirrors and inversions such as $D_{6h}$ for graphene and $D_{3d}$ for silicene).
 - **2D vacuum plateaus:** When `coulomb_truncation="2d"` and `dipole_eamp == 0`, `v_vac_low`, `v_vac_high`, `work_function_low`, and `work_function_high` are extracted from the flat vacuum plateaus around $z_c \pm L_z/4$ (strictly inside the $|z - z_c| < L_z/2$ cutoff window).
 - **Combining with external fields:** `coulomb_truncation="2d"` **cannot** be combined with `dipole_correction=True` (refused at build time — 2D truncation already decouples periodic images), but **can** be combined with a bare external sawtooth electric field (`coulomb_truncation="2d", dipole_correction=False, dipole_eamp != 0`).
+
+### Charge and counterelectrodes
+
+Set `System(..., tot_charge=q)` at construction. Positive $q$ **removes** electrons: `nelec` is $N=\sum_a Z_a^\mathrm{val}-q$. The SCF returns both `tot_charge` and `nelec`. Use a finite-width smearing for fractional filling. Integer closed shells can use fixed occupations; never round the charge to fill a band.
+
+- **3D periodic:** the omitted Coulomb zero mode corresponds to a uniform compensating background. This is a periodic charged-cell energy, **not** an isolated-ion limit. Converge cell size and use a consistent finite-size convention before comparing ions.
+- **Slab:** use `dipole_correction=True` or `coulomb_truncation="2d"`. A charged slab has an oppositely charged uniform sheet at fractional `countercharge_z` (default `0.8`). Set it explicitly for a reproducible capacitor geometry, including for the neutral reference. A value below the slab on the open branch selects the low side; above selects the high side. Choose a charge-free region well away from every ion and electron tail (at least 2 Bohr from ions), outside the jump and solvent. With `"2d"` the ions **and sheet** must span less than half the cell height; allow additional room for the electronic tails and flat vacuum. A sheet changes the physical capacitance: its location is not an arbitrary gauge.
+- **Derivatives:** request `s.forces()`; stress is unavailable for charged cells, fixed gates and dielectrics. The counterelectrode is anchored outside the atoms: the sum of forces on the atoms need not be zero.
+
+For a fixed sheet, `e_countercharge` includes coupling and sheet self-energy. The charge derivative includes the explicit change of compensating charge as $N$ changes. The potential conjugate to electron number is `electron_mu` $=dF/dN=E_F-$ `v_reference` in Ha, with $E_F=(E_{F,\uparrow}+E_{F,\downarrow})/2$ at fixed moment. `countercharge_side` is $-1$ (low), $+1$ (high), or $0$ (inactive). `work_function_low` and `work_function_high` are **independent samples**, not terms to substitute in this derivative. With a gate or dielectric they require a flat, low-density region outside the sources and return `NaN` if unavailable. Inspect `s.planar_potential()` and converge the vacuum and sampling grid. See [constant potential with ASE](workflows-and-ase.md#fixed-charge-and-constant-potential).
+
+### Fixed planar dielectric
+
+With the dipole correction, set `solvent_epsilon` (relative permittivity) and `solvent_zmin`, `solvent_zmax` (fractional endpoints, $0\le z_\min<z_\max\le1$). The interval must be ion-free and exclude both the sheet and the sawtooth jump. Do not combine with an external field or the 2D cutoff. Put it between the slab and the sheet, leaving room for the actual surface and explicit solvent. Keep both boundaries fixed across the dataset.
+
+The continuum screens only the longitudinal, plane-averaged field ($G_\parallel=0$). In Gaussian atomic units the energy change is $A\int(\epsilon^{-1}-1)D_z^2\,dz/(8\pi)$ from the planar Gauss law. It enters the SCF potential, energy (`e_solvation`), forces and charge derivative. This is a planar capacitor model, not an atom-shaped cavity, electrolyte double layer, general three-dimensional implicit solvent or replacement for local water chemistry.
 
 ## GPU acceleration: real $\Gamma$, pruned/fused FFTs, precision schedule, and Ozaki emulation
 

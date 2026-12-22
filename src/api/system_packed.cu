@@ -31,7 +31,7 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
   LDFT_REQUIRE(!gamma_real && ham && nonlocal && density, "label_packed: complex wavefunctions (real_gamma = 0)");
   LDFT_REQUIRE(!ultrasoft && !hubbard && params.nspin == 1, "label_packed: norm-conserving, one spin, no Hubbard term");
   LDFT_REQUIRE(symmetry.nops() <= 1, "label_packed: without symmetry (symmetry = False)");
-  LDFT_REQUIRE(!kwindows, "label_packed: not with k-point windows");
+  LDFT_REQUIRE(resident_waves(), "label_packed: not with k-point windows or streamed wavefunctions");
   LDFT_REQUIRE(params.coulomb_truncation == "none" && params.dipole_correction == 0 && params.dipole_eamp == 0.0,
                "label_packed: not implemented with slab electrostatics (dipole_correction, dipole_eamp, or "
                "coulomb_truncation='2d')");

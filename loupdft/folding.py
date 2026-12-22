@@ -25,7 +25,7 @@ from math import gcd
 
 import numpy as np
 
-from .system import System
+from .system import System, _empty_bands
 
 
 def _translations(cell, frac, species, tol):
@@ -146,7 +146,27 @@ class Folding:
         return out
 
 
-_EXTENSIVE_SLAB_KEYS = ("e_dipole", "dipole", "dipole_el", "dipole_ion", "dipole_jump_charge")
+def motif_parameters(params, copies):
+    """Convert cell totals in a private parameter dictionary to the repeating motif."""
+    if params.get("nbands"):
+        params["nbands"] = -(-int(params["nbands"]) // copies)
+    if "empty_bands" in params:
+        params["empty_bands"] = -(-_empty_bands(params["empty_bands"]) // copies)
+    for name in ("tot_charge", "fixed_moment"):
+        if name in params:
+            params[name] /= copies
+    for name in ("fft1", "fft2", "fft3"):
+        params.pop(name, None)
+
+
+def planar_source(params):
+    """Charged cells, fixed gates and dielectrics have no cell stress."""
+    return ("countercharge_z" in params or params.get("solvent_epsilon", 1) != 1
+            or params.get("tot_charge", 0) != 0)
+
+
+_EXTENSIVE_SLAB_KEYS = ("e_dipole", "dipole", "dipole_el", "dipole_ion", "dipole_jump_charge",
+                         "e_countercharge", "e_solvation", "dipole_countercharge")
 _INTENSIVE_SLAB_KEYS = (
     "dipole_field",
     "fermi",
@@ -156,6 +176,10 @@ _INTENSIVE_SLAB_KEYS = (
     "work_function_high",
     "dipole_emaxpos",
     "vacuum_slope",
+    "countercharge_z",
+    "countercharge_side",
+    "electron_mu",
+    "v_reference",
 )
 
 
@@ -224,31 +248,33 @@ def calculate(st: dict, params: dict, derivatives: bool = True, tol: float = 1e-
     are kept unscaled.
 
     Returns energy, forces, stress of the cell as given, copies (1: calculated as it is), iterations,
-    converged, and supercell_fft: the grid of the cell this calculation is exact for.
+    converged, and supercell_fft: the grid of the cell this calculation is exact for. With charge,
+    a fixed gate or a dielectric the derivative output contains forces only, not stress.
     """
+    p = dict(params)
+    if "fixed_moment" in scf:
+        p["fixed_moment"] = scf.pop("fixed_moment")
     slab_mode = (
-        bool(params.get("dipole_correction", False))
+        "countercharge_z" in params or params.get("solvent_epsilon", 1) != 1
+        or bool(params.get("dipole_correction", False))
         or abs(float(params.get("dipole_eamp", 0.0))) > 0.0
         or str(params.get("coulomb_truncation", "none") or "none").lower() == "2d"
     )
     f = find(st, tol, in_plane_only=slab_mode)
-    p = dict(params)
     target = st
     if f is not None:
         kpts, weights = f.kpoints(p.pop("kpts", None), p.pop("weights", None), p.pop("kmesh", (1, 1, 1)),
                                   p.pop("kshift", (0, 0, 0)))
         p.pop("symmetry", None)
         p.update(kpts=kpts, weights=weights)
-        if p.get("nbands", 0):
-            p["nbands"] = -(-int(p["nbands"]) // f.copies)
-        for key in ("fft1", "fft2", "fft3"):
-            p.pop(key, None)  # the motif takes its own grid
+        motif_parameters(p, f.copies)
         target = f.motif
     with System(**p, **target) as s:
         r = s.scf(**scf)
         copies = 1 if f is None else f.copies
         out = dict(converged=r["converged"], iterations=r["iterations"], copies=copies,
-                   energy=r["energy"], nk=s.nk)
+                   energy=r["energy"], nk=s.nk, nelec=r["nelec"] * copies,
+                   tot_charge=r["tot_charge"] * copies, magnetization=r["magnetization"] * copies)
         if slab_mode:
             for key in _EXTENSIVE_SLAB_KEYS:
                 if key in r:
@@ -259,7 +285,9 @@ def calculate(st: dict, params: dict, derivatives: bool = True, tol: float = 1e-
             pp = s.planar_potential()
             out["v_elstat_planar"] = pp["v_elstat"]
             out["rho_planar"] = pp["rho"]
-        d = s.forces_and_stress() if derivatives else {}
+        d = {}
+        if derivatives:
+            d = s.forces() if planar_source(p) else s.forces_and_stress()
         dims = np.array(s.fft_dims)
     if f is None:
         out.update({k: d[k] for k in ("forces", "stress") if k in d})

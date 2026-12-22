@@ -122,7 +122,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   // E(y) from its density (rho_out_, tau_out_ built): sum w <y|T + V_nl|y> + the density's terms
   PotentialEnergies en_last;
   auto energy_of = [&](const c64* y, const PotentialEnergies& en) {
-    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + en.dipole + res.e_ewald +
+    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + en.dipole + en.environment + res.e_ewald +
            (hubbard_ ? hubbard_->energy(ns) : 0.0);
   };
   // sum_ks sum_b w Re <a_b|c_b> (with mask: the masked columns' weights are zero)
@@ -358,7 +358,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   res.e_xc = en.xc;
   res.e_local = en.local;
   res.e_dipole = en.dipole;
-  res.energy = e_one + en.hartree + en.xc + en.dipole + res.e_ewald + e_u;
+  res.energy = e_one + en.hartree + en.xc + en.dipole + en.environment + res.e_ewald + e_u;
   res.de = std::fabs(res.energy - e) > std::fabs(de) ? res.energy - e : de;
   res.e_band = 0.0;
   for (int ks = 0; ks < nks; ++ks)

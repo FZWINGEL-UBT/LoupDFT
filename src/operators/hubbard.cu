@@ -28,12 +28,14 @@ std::vector<std::vector<ProjectorChannel>> hubbard_channels(const SpeciesTables&
 
 HubbardU::HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& tables, const std::vector<Species>& species,
                    const AtomList& atoms, const std::vector<int>& shell, const std::vector<double>& u, int nspin,
-                   bool with_single, bool ortho)
+                   bool with_single, bool ortho, int projector_tile)
     : dev_(dev),
       basis_(basis),
       nspin_(nspin),
       natoms_(atoms.natoms()),
-      proj_(dev, basis, tables.d_wfcs(), hubbard_channels(tables, species, shell), atoms, nspin, with_single) {
+      proj_(dev, basis, tables.d_wfcs(), hubbard_channels(tables, species, shell), atoms, nspin, with_single,
+            projector_tile) {
+  LDFT_REQUIRE(!projector_tile || !ortho, "streamed DFT+U needs atomic projectors");
   LDFT_REQUIRE(u.size() == species.size(), "one Hubbard U per species");
   for (int a = 0; a < natoms_; ++a) {
     const int s = atoms.species()[a];
@@ -100,6 +102,56 @@ void HubbardU::occupations(const Cplx<R>* psi, const double* weight, int nband, 
     double* b = ns.data() + blk * nm * nm;
     for (int i = 0; i < nm; ++i)
       for (int j = i; j < nm; ++j) b[i * nm + j] = b[j * nm + i] = 0.5 * scale * (b[i * nm + j] + b[j * nm + i]);
+  }
+}
+
+void HubbardU::add_channel(std::vector<double>& ns, const c64* psi, const double* weight, int nband, int spin,
+                           int band_tile) const {
+  LDFT_REQUIRE(ns.size() == size() && spin >= 0 && spin < nspin_ && band_tile > 0 && nband >= 0,
+               "invalid streamed Hubbard occupation dimensions");
+  LDFT_REQUIRE(basis_.nk() == 1 && !basis_.gamma_half() && !ortho_ && !proj_.overlap_set(),
+               "streamed Hubbard occupations need one complex k-point and atomic NC projectors");
+  if (nband == 0) return;
+  ScopedTimer timer(dev_, "Hubbard occupations");
+  ArenaScope scope(dev_.arena());
+  const int nm = nmax(), npw = basis_.npw_pad(), capacity = proj_.tile_capacity();
+  const i64 rows = static_cast<i64>(proj_.nproj()) * nm;
+  // A row per actual shell projector, not per atom. In particular a single Fe in a
+  // metal slab needs only five length-five rows per spin, independent of slab size.
+  c64* p = dev_.arena().alloc<c64>(static_cast<i64>(capacity) * std::min(nband, band_tile));
+  double* part = nband > band_tile ? dev_.arena().alloc<double>(static_cast<i64>(capacity) * nm) : nullptr;
+  double* block = dev_.arena().alloc<double>(rows);
+  const i32* local = proj_.d_proj_local_list();
+  for (const auto& t : proj_.tiles()) {
+    const int first = t.first, count = t.count;
+    const i64 nr = static_cast<i64>(count) * nm;
+    double* sum = block + static_cast<i64>(first) * nm;
+    for (int b = 0; b < nband; b += band_tile) {
+      const int nb = std::min(nband - b, band_tile);
+      proj_.project_tile(t, psi + static_cast<i64>(b) * npw, p, nullptr, nb, spin);
+      // The atom-aligned tile contains the entire shell. Compute its lower triangle;
+      // take Re for the time-reversal partner, not the magnitude of the projection.
+      reduce_rows(dev_, nr, nb, [=] __device__(i64 row, i64 j) {
+        const int q = static_cast<int>(row / nm), mp = static_cast<int>(row % nm);
+        const int m = local[first + q];
+        if (mp > m) return 0.0;
+        const c64 a = p[j * count + q], c = p[j * count + q - m + mp];
+        return weight[b + j] * (a.re * c.re + a.im * c.im);
+      }, b == 0 ? sum : part);
+      if (b != 0) parallel_for(dev_, nr, [=] __device__(i64 i) { sum[i] += part[i]; });
+    }
+  }
+  std::vector<double> matrix(rows);
+  dev_.download(matrix.data(), block, matrix.size() * sizeof(double));
+  const double scale = nspin_ == 1 ? 0.5 : 1.0;
+  for (int q = 0; q < proj_.nproj(); ++q) {
+    const int a = proj_.proj_atom()[q], m = q - proj_.atom_offset()[a];
+    double* dst = ns.data() + (static_cast<i64>(spin) * natoms_ + a) * nm * nm;
+    for (int mp = 0; mp <= m; ++mp) {
+      const double v = scale * matrix[static_cast<i64>(q) * nm + mp];
+      dst[m * nm + mp] += v;
+      if (m != mp) dst[mp * nm + m] += v;
+    }
   }
 }
 

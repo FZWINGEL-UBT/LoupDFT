@@ -9,6 +9,7 @@
 #include "operators/coulomb_2d.hpp"
 #include "operators/dipole.hpp"
 #include "operators/ionic_fields.hpp"
+#include "operators/planar_environment.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/xc_grid.hpp"
 
@@ -16,18 +17,21 @@ namespace ldft {
 
 struct PotentialEnergies {
   double hartree = 0.0, xc = 0.0, local = 0.0, dipole = 0.0;
+  double environment = 0.0;  // sheet Coulomb and dielectric terms, not the sawtooth
   double veff_rho = 0.0;  // integral of sum_s V_eff,s rho_s for the density passed in
 };
 
 class EffectivePotential {
  public:
   EffectivePotential(Device& dev, RhoGrid& grid, const IonicFields& ions, int xc_id, int nspin,
-                     const Coulomb2D* coulomb_2d = nullptr, const DipoleCorrection* dipole = nullptr);
+                     const Coulomb2D* coulomb_2d = nullptr, const DipoleCorrection* dipole = nullptr,
+                     const PlanarEnvironment* environment = nullptr);
 
   int nspin() const { return nspin_; }
   XcGrid& xc() { return xc_; }
   const Coulomb2D* coulomb_2d() const { return coulomb_2d_; }
   const DipoleCorrection* dipole() const { return dipole_; }
+  const PlanarEnvironment* environment() const { return environment_; }
 
   // rho: [nspin][nfft] valence spin densities. Writes veff[nspin][nfft] (if not null).
   // Meta-GGA functionals: tau[nspin][nfft] in, vtau[nspin][nfft] out (see XcGrid::evaluate).
@@ -53,6 +57,8 @@ class EffectivePotential {
   int nspin_;
   const Coulomb2D* coulomb_2d_ = nullptr;
   const DipoleCorrection* dipole_ = nullptr;
+  const PlanarEnvironment* environment_;
+  void slab(const double* rtot, double* potential, PotentialEnergies& en) const;
 };
 
 }  // namespace ldft

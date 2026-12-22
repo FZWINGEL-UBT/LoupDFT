@@ -1,4 +1,5 @@
 #include "api/system.hpp"
+#include "api/streamed_memory.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +11,7 @@
 
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
+#include "derived/hirshfeld.hpp"
 #include "numerics/dense_batched.hpp"
 #include "numerics/host_lapack.hpp"
 #include "operators/xc_functional.hpp"
@@ -38,7 +40,8 @@ bool build_time_key(const std::string& key) {
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
-                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows",
+                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows", "band_tile", "projector_tile",
+                                      "tot_charge", "empty_bands", "countercharge_z", "solvent_epsilon", "solvent_zmin", "solvent_zmax",
                                       "dipole_correction", "dipole_emaxpos", "dipole_eopreg", "dipole_eamp", "coulomb_truncation"};
   for (const char* n : names)
     if (key == n) return true;
@@ -60,6 +63,22 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "paw_device_share") params.paw_device_share = v;
   else if (key == "rs_projectors") params.rs_projectors = v;
   else if (key == "rs_mask") params.rs_mask = v;
+  else if (key == "tot_charge") {
+    LDFT_REQUIRE(std::isfinite(v), "tot_charge must be finite");
+    params.planar.charge = v;
+  }
+  else if (key == "countercharge_z") {
+    LDFT_REQUIRE(v >= 0.0 && v < 1.0, "countercharge_z must be in [0, 1)");
+    params.planar.sheet = v;
+  }
+  else if (key == "solvent_epsilon") {
+    LDFT_REQUIRE(std::isfinite(v) && v >= 1.0, "solvent_epsilon must be finite and at least 1");
+    params.planar.epsilon = v;
+  }
+  else if (key == "solvent_zmin" || key == "solvent_zmax") {
+    LDFT_REQUIRE(v >= 0.0 && v <= 1.0, key << " must be in [0, 1]");
+    (key == "solvent_zmin" ? params.planar.zmin : params.planar.zmax) = v;
+  }
   else if (key == "dipole_emaxpos") {
     LDFT_REQUIRE(std::isfinite(v) && v < 1.0, "dipole_emaxpos must be in [0, 1) or negative for 'auto'");
     params.dipole_emaxpos = v;
@@ -120,6 +139,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft2") params.fft[1] = v;
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
+  else if (key == "empty_bands") {
+    LDFT_REQUIRE(v >= 0, "empty_bands must be nonnegative");
+    params.empty_bands = v;
+  }
   else if (key == "nmr") params.nmr = v;
   else if (key == "ngpu") {  // GPUs 0 .. v-1 (params.gpus)
     LDFT_REQUIRE(v >= 0, "ngpu must be nonnegative");
@@ -127,6 +150,10 @@ void System::set_i(const std::string& key, int v) {
     for (int g = 0; g < v; ++g) params.gpus += (g ? "," : "") + std::to_string(g);
   }
   else if (key == "fft_batch") params.fft_batch = v;
+  else if (key == "band_tile" || key == "projector_tile") {
+    LDFT_REQUIRE(v > 0, key << " must be positive");
+    (key == "band_tile" ? params.band_tile : params.projector_tile) = v;
+  }
   else if (key == "mgga_core_tau") params.mgga_core_tau = v != 0;
   else if (key == "mgga_alpha_reg") params.mgga_alpha_reg = v;
   else if (key == "k_window") {
@@ -195,7 +222,10 @@ void System::set_i(const std::string& key, int v) {
     LDFT_REQUIRE(v >= 0, "restart_xl_eig is 0 (eig_iter) or an iteration count");
     params.scf.restart_xl_eig = static_cast<int>(v);
   }
-  else if (key == "chefsi_degree") params.chefsi_degree = v;
+  else if (key == "chefsi_degree") {
+    params.chefsi_degree = v;
+    params.degree_set = true;
+  }
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
   else if (key == "gpu_split_rows") {
@@ -273,7 +303,10 @@ void System::set_s(const std::string& key, const std::string& v) {
   if (key == "xc") params.xc = v;
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
-  else if (key == "precision") params.precision = v;
+  else if (key == "precision") {
+    params.precision = v;
+    params.precision_set = true;
+  }
   else if (key == "gpus") {
     (void)parse_gpu_list(v);  // (checked now)
     params.gpus = v;
@@ -307,17 +340,14 @@ void System::set_s(const std::string& key, const std::string& v) {
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
-namespace {
-
-int fft_batch_for(const System& s) {
-  if (s.params.fft_batch > 0) return s.params.fft_batch;
+int System::fft_batch() const {
+  if (params.fft_batch > 0) return params.fft_batch;
   // about 128 MB of double-complex work boxes
-  return static_cast<int>(std::min<i64>(256, std::max<i64>(1, (128ll << 20) / (s.basis->nfft() * 16))));
+  return static_cast<int>(std::min<i64>(256, std::max<i64>(1, (128ll << 20) / (basis->nfft() * 16))));
 }
 
-}  // namespace
-
 std::size_t System::estimate_arena_bytes() const {
+  if (params.eigensolver == "streamed") return streamed_memory_plan(*this).arena_bytes;
   // Every persistent buffer and the largest scratch use, from the basis sizes; 20% and 96 MiB on top
   // for alignment, the library work areas whose size is not known beforehand, and small tables.
   const double n = static_cast<double>(basis->nfft()), ng = basis->ng();
@@ -328,7 +358,7 @@ std::size_t System::estimate_arena_bytes() const {
   const double nk_all = basis->nk();
   const double nk = params.k_window > 0 && params.k_window < basis->nk() ? params.k_window : nk_all;
   const double nspin = params.nspin, nks = nk * nspin, nb = nbands;
-  const double batch = std::max(3, fft_batch_for(*this));
+  const double batch = std::max(3, fft_batch());
   double nproj = 0.0;
   for (int a = 0; a < natoms(); ++a) nproj += species[atom_species[a]].nproj();
   // Hubbard shells with real wavefunctions: the projector tables of the half sphere (both precisions and
@@ -444,7 +474,7 @@ Symmetry System::invariant_operations() const {
     return Symmetry::from_ops(lat, atom_species, atom_frac, {SymOp{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {0.0, 0.0, 0.0}}});
   Symmetry s = Symmetry::find(lat, atom_species, atom_frac);
   const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
-  if (dipole_active) s = s.dipole_compatible(2);
+  if (dipole_active || environment) s = s.dipole_compatible(2);
   else if (params.coulomb_truncation == "2d") s = s.coulomb_2d_compatible(2);
   s = s.grid_compatible(basis->fft_dims());
   if (basis_w) s = s.grid_compatible(basis_w->fft_dims());
@@ -582,7 +612,18 @@ void System::commit() {
   commit_rank();
 }
 
-void System::commit_rank() {
+void System::check_streamed_options() const {
+  const ScfOptions& o = params.scf;
+  LDFT_REQUIRE(!o.direct_min && !o.cuda_graphs && !o.start_guess,
+               "streamed: direct_min, cuda_graphs and nonrandom start_guess are not supported");
+  LDFT_REQUIRE(!o.restart_xl && !o.restart_xl_steps && o.restart_waves <= 0,
+               "streamed: restart_xl and restart_waves are not supported; the last orbitals are reused");
+  LDFT_REQUIRE(o.mixer.history > 0 && o.mixer.history <= stream_history_capacity_,
+               "streamed: mix_history must be positive and cannot exceed its build-time capacity of "
+                   << stream_history_capacity_);
+}
+
+void System::prepare_basis(int rank, int nranks) {
   LDFT_REQUIRE(have_cell, "no cell set");
   LDFT_REQUIRE(!atom_species.empty(), "no atoms set");
   LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
@@ -591,12 +632,29 @@ void System::commit_rank() {
   const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
   LDFT_REQUIRE(!(coulomb_2d_on && params.dipole_correction != 0),
                "dipole_correction and coulomb_truncation='2d' cannot both be enabled (double-counts dipole removal)");
+  auto& planar = params.planar;
+  const bool slab = coulomb_2d_on || params.dipole_correction != 0;
+  LDFT_REQUIRE(planar.sheet < 0.0 || slab, "countercharge_z requires dipole_correction or coulomb_truncation='2d'");
+  LDFT_REQUIRE(planar.charge == 0.0 || !dipole_active || slab,
+               "a charged slab with dipole_eamp requires dipole_correction or coulomb_truncation='2d'");
+  if (planar.charge != 0.0 && slab && planar.sheet < 0.0) planar.sheet = .8;
+  if (planar.epsilon > 1.0 || planar.zmin >= 0.0 || planar.zmax >= 0.0) {
+    LDFT_REQUIRE(params.dipole_correction && params.dipole_eamp == 0.0,
+                 "planar solvent requires dipole_correction without an external field");
+    LDFT_REQUIRE(planar.zmin >= 0.0 && planar.zmin < planar.zmax,
+                 "solvent requires 0 <= solvent_zmin < solvent_zmax <= 1");
+  }
+  // An external plane/continuum does not move with the atoms. Freeze even the
+  // default discontinuity at the cell boundary, including across fresh builds.
+  if (planar.active() && dipole_active && params.dipole_emaxpos < 0.0)
+    params.dipole_emaxpos = 1.0 - .5 * params.dipole_eopreg;
+  LDFT_REQUIRE(params.empty_bands < 0 || params.nbands == 0, "specify either nbands or empty_bands, not both");
   lat = Lattice(cell);
   bool with_u = false;
   for (double u : hubbard_u) with_u = with_u || u != 0.0;
   symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
   if (use_symmetry) {
-    if (dipole_active) symmetry = symmetry.dipole_compatible(2);
+    if (dipole_active || planar.active()) symmetry = symmetry.dipole_compatible(2);
     else if (coulomb_2d_on) symmetry = symmetry.coulomb_2d_compatible(2);
   }
   ultrasoft = false;
@@ -605,6 +663,31 @@ void System::commit_rank() {
       ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
   LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg" || params.eigensolver == "chefsi",
                "ultrasoft and PAW data sets need the lobpcg or chefsi eigensolver");
+  static const std::map<std::string, int> xc_names = {
+      {"lda_pz", kXcLdaPz}, {"pz", kXcLdaPz},       {"lda_pw", kXcLdaPw},   {"pw", kXcLdaPw}, {"pbe", kXcPbe},
+      {"lda_pw_qe", kXcLdaPwQe}, {"pbe_qe", kXcPbeQe}, {"r2scan", kXcR2scan}};
+  const auto it = xc_names.find(params.xc);
+  LDFT_REQUIRE(it != xc_names.end(), "unknown exchange-correlation functional '" << params.xc << "'");
+  xc_id = it->second;
+  const bool streamed = params.eigensolver == "streamed";
+  if (streamed) {
+    // The projector builder consumes the entire species table, even unused entries.
+    for (const Species& sp : species)
+      LDFT_REQUIRE(!sp.paw && !sp.ultrasoft, "streamed: all species must be norm-conserving, including " << sp.element);
+    if (!params.precision_set) params.precision = "double";
+    if (!params.degree_set) params.chefsi_degree = 0;
+    LDFT_REQUIRE(params.precision == "double", "streamed requires double precision, not mixed");
+    LDFT_REQUIRE(params.chefsi_degree == 0 || params.chefsi_degree >= 2, "streamed: chefsi_degree is 0 or at least 2");
+    LDFT_REQUIRE(!params.k_window && params.gpu_split != "bands",
+                 "streamed: use k-point parallelism without k_window or band splitting");
+    LDFT_REQUIRE(!params.nmr && params.rs_projectors == 0.0 && params.real_gamma != 1,
+                 "streamed: complex reciprocal-space projectors, no real_gamma or NMR");
+    LDFT_REQUIRE(!with_u || hubbard_projectors == "atomic", "streamed: only atomic Hubbard projectors");
+    LDFT_REQUIRE(!xc_is_mgga(xc_id), "streamed: meta-GGA is not supported");
+    LDFT_REQUIRE(params.ecut_rho <= 4.0 * params.ecut * (1.0 + 1e-12), "streamed: use ecut_rho = 4 * ecut");
+    stream_history_capacity_ = params.scf.mixer.history;
+    check_streamed_options();
+  }
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
@@ -628,18 +711,19 @@ void System::commit_rank() {
   kfrac_all = kfrac;
   kweight_all = kweight;
   double kweight_sum = 1.0;
-  band_split = comm && (params.gpu_split == "bands" ||
-                        (params.gpu_split == "auto" && static_cast<int>(kfrac.size()) < comm->size()));
+  band_split = nranks > 1 && (params.gpu_split == "bands" ||
+                              (params.gpu_split == "auto" && static_cast<int>(kfrac.size()) < nranks));
+  LDFT_REQUIRE(!streamed || !band_split, "streamed: need at least one irreducible k-point per GPU");
   if (band_split) {
     // several GPUs on one k-point: every rank holds all of it, the bands' transforms are split (stage B)
-    LDFT_REQUIRE(kfrac.size() == 1, "several GPUs: " << kfrac.size() << " k-points for " << comm->size()
+    LDFT_REQUIRE(kfrac.size() == 1, "several GPUs: " << kfrac.size() << " k-points for " << nranks
                                                      << " GPUs (the bands are split for one k-point only; with "
                                                         "several, give each GPU a k-point of its own)");
     kslice.nk_all = 1;
     kslice.k_first = 0;
-  } else if (comm) {
+  } else if (nranks > 1) {
     // several GPUs: this rank's slice of the k-points (rank q: [nk q / G, nk (q + 1) / G)), with their weights
-    const int nall = static_cast<int>(kfrac.size()), g = comm->size(), r = comm->rank();
+    const int nall = static_cast<int>(kfrac.size()), g = nranks, r = rank;
     LDFT_REQUIRE(nall >= g, "several GPUs: " << nall << " k-points for " << g
                                              << " GPUs (each GPU needs a k-point of its own)");
     const int k0 = static_cast<int>(static_cast<long long>(nall) * r / g);
@@ -652,19 +736,18 @@ void System::commit_rank() {
     kslice.k_first = k0;
   }
   atom_cart.clear();
-  nelec = 0.0;
-  double z_ion_total = 0.0;
+  // Uniform compensating background in 3D: Ewald removes ionic G=0 (including
+  // its background term), Hartree omits G=0 and the local PP keeps only the
+  // finite short-range alpha term there. Never rescale the ionic valences.
+  nelec = -planar.charge;
   for (int a = 0; a < natoms(); ++a) {
     LDFT_REQUIRE(atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()),
                  "atom " << a << " names species " << atom_species[a] << " which was not added");
     atom_cart.push_back(lat.frac_to_cart(atom_frac[a]));
     nelec += species[atom_species[a]].zval;
-    z_ion_total += species[atom_species[a]].zval;
   }
-  if (coulomb_2d_on || dipole_active) {
-    LDFT_REQUIRE(std::fabs(nelec - z_ion_total) < 1e-9,
-                 "slab electrostatics (dipole correction / 2D Coulomb truncation) requires a neutral cell");
-  }
+  LDFT_REQUIRE(nelec > 0.0 && nelec < std::numeric_limits<int>::max(),
+               "tot_charge gives an invalid electron count: " << nelec);
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
   basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr,
@@ -685,13 +768,54 @@ void System::commit_rank() {
   if (nbands <= 0) {
     // occupied bands plus a margin of empty ones (with a fixed moment, those of the majority spin)
     const double moment = params.nspin == 2 && std::isfinite(params.scf.fixed_moment) ? std::fabs(params.scf.fixed_moment) : 0.0;
-    const int nocc = static_cast<int>(std::ceil((nelec + moment) / 2.0 - 1e-9));
-    nbands = nocc + std::max(4, nocc / 5);
-    // with a smearing the states within a few widths above the Fermi level are needed as well
-    if (smearing_from_name(params.smearing) != Smearing::None) nbands = nocc + std::max(8, (2 * nocc + 4) / 5);
+    LDFT_REQUIRE(moment <= nelec + 1e-9, "fixed_moment exceeds the electron count");
+    const int nocc = std::max(1, static_cast<int>(std::ceil((nelec + moment) / 2.0 - 1e-9)));
+    const bool smear = smearing_from_name(params.smearing) != Smearing::None;
+    const i64 margin = params.empty_bands >= 0 ? params.empty_bands :
+        smear ? std::max<i64>(8, (2LL * nocc + 4) / 5) : std::max(4, nocc / 5);
+    LDFT_REQUIRE(margin <= std::numeric_limits<int>::max() - nocc, "empty_bands exceeds supported band count");
+    nbands = nocc + static_cast<int>(margin);
   }
-  LDFT_REQUIRE(!band_split || nbands >= comm->size(), "band split requires at least one band per rank");
-  const std::size_t arena_bytes =
+  LDFT_REQUIRE(!band_split || nbands >= nranks, "band split requires at least one band per rank");
+  if (with_u) {
+    hubbard_shell_index.assign(species.size(), -1);
+    hubbard_u_species.assign(species.size(), 0.0);
+    for (std::size_t s = 0; s < species.size(); ++s) {
+      if (s >= hubbard_u.size() || hubbard_u[s] == 0.0) continue;
+      LDFT_REQUIRE(s < hubbard_shell.size() && !hubbard_shell[s].empty(),
+                   "DFT+U: species " << s << " has a U but no shell (hubbard_shell:" << s << ")");
+      auto upper = [](std::string t) {
+        for (char& ch : t) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return t;
+      };
+      for (std::size_t w = 0; w < species[s].wfcs.size(); ++w)
+        if (upper(species[s].wfcs[w].label) == upper(hubbard_shell[s])) hubbard_shell_index[s] = static_cast<int>(w);
+      LDFT_REQUIRE(hubbard_shell_index[s] >= 0, "DFT+U: the pseudopotential of species " << s
+                   << " has no atomic wavefunction '" << hubbard_shell[s] << "'");
+      hubbard_u_species[s] = hubbard_u[s];
+    }
+  }
+  if (streamed) {
+    for (int k = 0; k < basis->nk(); ++k)
+      LDFT_REQUIRE(nbands <= basis->ndim(k), "streamed: nbands exceeds the plane-wave count at k=" << kslice.k_first + k);
+    for (int s : atom_species) {
+      const int w = with_u ? hubbard_shell_index[s] : -1;
+      const int count = std::max(species[s].nproj(), w < 0 ? 0 : 2 * species[s].wfcs[w].l + 1);
+      LDFT_REQUIRE(params.projector_tile >= count, "streamed: projector_tile must fit a whole atom ("
+                   << species[s].element << " needs " << count << ")");
+    }
+  }
+}
+
+void System::commit_rank() {
+  prepare_basis(comm ? comm->rank() : 0, ranks());
+  const bool streamed = params.eigensolver == "streamed";
+  const bool with_u = !hubbard_shell_index.empty();
+  const bool coulomb_2d_on = params.coulomb_truncation == "2d";
+  const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
+  const auto& planar = params.planar;
+  // The streamed plan also validates BLAS panel sizes, even with an explicit arena override.
+  const std::size_t arena_bytes = streamed ? streamed_memory_plan(*this).requested_arena_bytes :
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev.reset(Device::acquire(arena_bytes));
   dev->set_row_split(nullptr, 0, 0.0);  // (set below for a band-split group)
@@ -729,7 +853,9 @@ void System::commit_rank() {
                  "density cutoff of four times the wavefunctions'");
     basis_k = std::make_unique<PwBasis>(*basis, PwBasis::Window{0, params.k_window});
   }
-  const PwBasis& wave_basis = windows ? *basis_k : *basis;  // what the wavefunctions' objects are built on
+  if (streamed) basis_k = std::make_unique<PwBasis>(*basis, PwBasis::Window{0, 1});
+  const PwBasis& wave_basis = basis_k ? *basis_k : *basis;
+  const int wave_spins = streamed ? 1 : params.nspin;
   if (gamma_real) {
     basis_g->upload(*dev);
     const std::vector<i32> pos = basis_g->positions_in(*basis, false), neg = basis_g->positions_in(*basis, true);
@@ -745,16 +871,9 @@ void System::commit_rank() {
   for (const Species& sp : species)
     ff.push_back(params.table_cache != 0 ? FormFactors::cached(sp, qmax_rho, qmax_wfc) : FormFactors(sp, qmax_rho, qmax_wfc));
 
-  static const std::map<std::string, int> xc_names = {
-      {"lda_pz", kXcLdaPz}, {"pz", kXcLdaPz},       {"lda_pw", kXcLdaPw},   {"pw", kXcLdaPw}, {"pbe", kXcPbe},
-      {"lda_pw_qe", kXcLdaPwQe}, {"pbe_qe", kXcPbeQe}, {"r2scan", kXcR2scan}};
-  const auto it = xc_names.find(params.xc);
-  LDFT_REQUIRE(it != xc_names.end(), "unknown exchange-correlation functional '" << params.xc << "'");
-  xc_id = it->second;
-
   atoms = std::make_unique<AtomList>(*dev, lat, atom_species, atom_frac);
   tables = std::make_unique<SpeciesTables>(*dev, species, ff);
-  const int batch = fft_batch_for(*this);
+  const int batch = fft_batch();
   fft = std::make_unique<Fft3d>(*dev, basis->fft_dims()[0], basis->fft_dims()[1], basis->fft_dims()[2],
                                 std::max(batch, 3));
   grid = std::make_unique<RhoGrid>(*dev, *basis, *fft, params.rho_real_fft != 0);
@@ -770,8 +889,14 @@ void System::commit_rank() {
     dopt.emaxpos = params.dipole_emaxpos;
     dopt.eopreg = params.dipole_eopreg;
     dopt.eamp = params.dipole_eamp;
+    if (planar.sheet >= 0.0)
+      dopt.counter_dipole = -planar.charge * lat.a_len(2) *
+                           DipoleCorrection::saw(dopt.emaxpos, dopt.eopreg, planar.sheet);
     dipole = std::make_unique<DipoleCorrection>(*dev, *grid, *atoms, *tables, dopt, &species);
   }
+  if (planar.active())
+    environment = std::make_unique<PlanarEnvironment>(planar, *grid, *tables, *atoms, species, dipole.get(),
+                                                       coulomb_2d_on);
   ions = std::make_unique<IonicFields>(*dev, *grid, *tables, coulomb_2d.get());
   ions->set_core_tau(params.mgga_core_tau != 0);
   if (xc_is_mgga(xc_id) && params.mgga_core_tau != 0) {
@@ -794,8 +919,8 @@ void System::commit_rank() {
     }
   }
   ions->update(*atoms);
-  potential =
-      std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin, coulomb_2d.get(), dipole.get());
+  potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin, coulomb_2d.get(),
+                                                   dipole.get(), environment.get());
   if (params.xc_orbits) potential->xc().set_orbits(symmetry);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
   potential->xc().set_alpha_reg(params.mgga_alpha_reg > 0);  // (ultrasoft and PAW: on below, whatever it says)
@@ -819,8 +944,8 @@ void System::commit_rank() {
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
   } else {
     nonlocal = std::make_unique<NonlocalProjectors>(*dev, wave_basis, *tables, species, *atoms, tables32,
-                                                    ultrasoft ? params.nspin : 1);
-    ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+                                                    ultrasoft ? params.nspin : 1, streamed ? params.projector_tile : 0);
+    ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, wave_spins);
     ham->set_tau_form(params.tau_gradient_form == 0);
   }
   if (params.rs_projectors > 0.0) {
@@ -848,42 +973,28 @@ void System::commit_rank() {
     }
   }
   if (with_u) {
-    std::vector<int> shell(species.size(), -1);
-    std::vector<double> u(species.size(), 0.0);
-    for (std::size_t s = 0; s < species.size(); ++s) {
-      if (s >= hubbard_u.size() || hubbard_u[s] == 0.0) continue;
-      LDFT_REQUIRE(s < hubbard_shell.size() && !hubbard_shell[s].empty(),
-                   "DFT+U: species " << s << " has a U but no shell (hubbard_shell:" << s << ")");
-      auto upper = [](std::string t) {
-        for (char& ch : t) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        return t;
-      };
-      for (std::size_t w = 0; w < species[s].wfcs.size(); ++w)
-        if (upper(species[s].wfcs[w].label) == upper(hubbard_shell[s])) shell[s] = static_cast<int>(w);
-      LDFT_REQUIRE(shell[s] >= 0, "DFT+U: the pseudopotential of species " << s << " has no atomic wavefunction '"
-                                      << hubbard_shell[s] << "'");
-      u[s] = hubbard_u[s];
-    }
     // The Hubbard projectors are pseudo-atomic orbitals, real functions, and the occupation and coupling
     // matrices are real and symmetric: the operator keeps real wavefunctions real, so with them it lives
     // on the half sphere like the pseudopotential's projectors (seventh external review, 28 Nov 2026: a
     // system with U used to fall back to complex wavefunctions; LiF8 and Fe2 with r2SCAN+U 39% faster).
-    hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : *basis, *tables, species, *atoms, shell, u,
-                                         params.nspin, tables32, hubbard_projectors == "ortho-atomic");
+    hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : wave_basis, *tables, species, *atoms,
+                                         hubbard_shell_index, hubbard_u_species, params.nspin, tables32,
+                                         hubbard_projectors == "ortho-atomic", streamed ? params.projector_tile : 0);
     // (with ultrasoft and PAW data sets the projectors are S phi: the overlap was set above)
     if (ultrasoft) hubbard->set_overlap(&scf_nonlocal(), *atoms);
     hubbard->set_symmetry(symmetry, lat);
     scf_ham().set_hubbard(&hubbard->projectors(), hubbard->ortho());
-    hubbard_shell_index = shell;
-    hubbard_u_species = u;
   }
   if (!gamma_real) {
-    density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+    density = std::make_unique<DensityBuilder>(*dev, *wfft, wave_spins);
     density->set_tau_form(params.tau_gradient_form == 0);
   }
   Hamiltonian* const ham_scf = &scf_ham();  // (the name ham below: the one the solvers and the SCF use)
   if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
     // the same plane-wave spheres on the grid of four times the wavefunction cutoff
+    const Lattice blat = have_basis_cell ? Lattice(basis_cell) : lat;
+    double kweight_sum = 0.0;
+    for (double w : kweight) kweight_sum += w;
     auto bw = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, std::array<int, 3>{0, 0, 0},
                                         have_basis_cell ? &blat : nullptr, gamma_real, 0.0, kweight_sum);
     const auto& small = bw->rho_sphere().miller;
@@ -910,7 +1021,12 @@ void System::commit_rank() {
     }
   }
   std::function<void()> promote, demote;
-  if (params.eigensolver == "lobpcg") {
+  if (streamed) {
+    auto driver = std::make_unique<ChannelDriver>(*dev, *basis, *basis_k, *nonlocal, *atoms, *ham, *density,
+                                                  hubbard.get(), params.nspin, nbands, params.band_tile, params.chefsi_degree);
+    channels = driver.get();
+    davidson = std::move(driver);
+  } else if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
         *dev, static_cast<i64>(ham_scf->nks()) * nbands * ham_scf->basis().npw_pad());
     if (mixed) {
@@ -972,6 +1088,7 @@ void System::commit_rank() {
 void System::adopt(System& src) {
   LDFT_REQUIRE(committed() && src.committed() && this != &src, "adopt needs two committed systems");
   LDFT_REQUIRE(!comm && !src.comm, "adopt is not built for several GPUs");
+  LDFT_REQUIRE(!channels && !src.channels, "adopt requires resident wavefunctions, not streamed");
   LDFT_REQUIRE(solver32 && last_scf.iterations == 0, "adopt needs a fresh system in mixed precision");
   LDFT_REQUIRE(src.last_scf.iterations > 0 && src.last_scf.converged, "the source has no converged state");
   LDFT_REQUIRE(params.nspin == src.params.nspin && nbands == src.nbands && atom_species == src.atom_species &&
@@ -992,6 +1109,8 @@ void System::adopt(System& src) {
       emax_ok = std::fabs(de) < 1e-9;
     }
     LDFT_REQUIRE(params.coulomb_truncation == src.params.coulomb_truncation &&
+                     params.planar.sheet == src.params.planar.sheet && params.planar.epsilon == src.params.planar.epsilon &&
+                     params.planar.zmin == src.params.planar.zmin && params.planar.zmax == src.params.planar.zmax &&
                      params.dipole_correction == src.params.dipole_correction &&
                      std::fabs(params.dipole_eopreg - src.params.dipole_eopreg) < 1e-12 &&
                      std::fabs(params.dipole_eamp - src.params.dipole_eamp) < 1e-12 && emax_ok,
@@ -1191,12 +1310,14 @@ c64* System::contract_gamma(const c64* full, int nband) {
 }
 
 void System::derivatives(bool want_forces, bool want_stress) {
+  LDFT_REQUIRE(!channels || !want_stress, "stress is not available with the streamed eigensolver");
+  LDFT_REQUIRE(!want_stress || (params.planar.charge == 0.0 && !environment),
+               "stress is not available with net charge, a fixed counterplane or a planar solvent");
   on_ranks([&](System& s) { s.derivatives_rank(want_forces, want_stress); });
 }
 
 void System::derivatives_rank(bool want_forces, bool want_stress) {
-  LDFT_REQUIRE(!kwindows, "forces and stress are not available with k_window: the wavefunctions of all "
-                          "k-points are not on the device");
+  LDFT_REQUIRE(!kwindows || !want_stress, "stress is not available with k_window");
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
   if (augmentation) {
     // the potential of the output density screens D and holds the augmentation charges
@@ -1287,10 +1408,37 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables, dipole.get());
     forces->set_single_adjoints(single_adjoints);
-    forces->set_waves_only(kpar() && comm->rank() > 0);
-    last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
-                                  scf_driver->tau(), nullptr, share);
-    reduce_terms(last_forces);
+    if (channels) {
+      forces->set_waves_only(kpar() && comm->rank() > 0);
+      last_forces = forces->common(scf_driver->rho());
+      channels->visit([&](int ks, int spin, const c64* x) {
+        const double* w = scf_driver->d_weights() + static_cast<i64>(ks) * nbands;
+        forces->add_channel(last_forces, x, w, nbands, spin, params.band_tile);
+      });
+      reduce_terms(last_forces);
+    } else if (kwindows) {
+      // The density (including tau) is already global. Only the nonlocal force depends on the
+      // window for norm-conserving sets without U. Sum before completing the irreducible mesh.
+      for (int j = 0; j < kwindows->nwindows(); ++j) {
+        const auto w = kwindows->load_occupied(j, last_scf.occupations);
+        forces->set_waves_only(j != 0);
+        auto part = forces->compute(w.psi, w.weight, nbands, scf_driver->rho(), scf_driver->tau());
+        if (j == 0) {
+          last_forces = std::move(part);
+        } else {
+          for (int a = 0; a < natoms(); ++a)
+            for (int c = 0; c < 3; ++c) {
+              last_forces.nonlocal[a][c] += part.nonlocal[a][c];
+              last_forces.total[a][c] += part.nonlocal[a][c];
+            }
+        }
+      }
+    } else {
+      forces->set_waves_only(kpar() && comm->rank() > 0);
+      last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
+                                    scf_driver->tau(), nullptr, share);
+      reduce_terms(last_forces);
+    }
     if (symmetry.nops() > 1)
       for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
                       &last_forces.hubbard, &last_forces.dipole, &last_forces.total})
@@ -1325,6 +1473,7 @@ bool System::extrapolate_waves() const {
 }
 
 void System::set_positions(const std::vector<Vec3>& frac) {
+  if (channels) check_streamed_options();
   on_ranks([&](System& s) { s.set_positions_rank(frac); });
 }
 
@@ -1342,6 +1491,7 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
     ArenaScope check_scope(dev->arena());
     AtomList cand(*dev, lat, atom_species, frac);
     if (coulomb_2d) coulomb_2d->validate_atoms(cand, *tables);
+    if (environment) environment->validate(cand);
     if (dipole) dipole->update_ions(cand, *tables, &species);
   }
   last_scf = ScfResult();  // invalidate before the first change, even if a later update fails
@@ -1353,6 +1503,7 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
   atom_frac = frac;
   for (int a = 0; a < natoms(); ++a) atom_cart[a] = lat.frac_to_cart(frac[a]);
   atoms->set_positions(*dev, lat, frac);
+  if (environment) environment->update(*atoms);
   {
     ScopedTimer t(*dev, "move: ionic fields");
     ions->update(*atoms);
@@ -1382,6 +1533,7 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
 
 void System::scf() {
   LDFT_REQUIRE(committed(), "system not committed");
+  if (channels) check_streamed_options();
   LDFT_REQUIRE(!comm || params.scf.direct_min == 0, "several GPUs: direct_min is not supported");
   on_ranks([](System& s) { s.scf_rank(); });
 }
@@ -1402,6 +1554,10 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nk") return comm ? kslice.nk_all : basis->nk();  // (several GPUs: all k-points)
   if (key == "ngpu") return ranks();
   if (key == "band_split") return band_split;
+  if (key == "streamed") return channels != nullptr;
+  if (key == "band_tile") return channels ? params.band_tile : 0;
+  if (key == "projector_tile") return channels ? params.projector_tile : 0;
+  if (key == "host_wave_bytes") return channels ? channels->host_bytes() : 0;
   if (key == "nsym") return symmetry.nops();
   if (key == "invariant_nsym") return invariant_operations().nops();
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
@@ -1458,6 +1614,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
   if (key == "dipole_correction") return params.dipole_correction != 0 ? 1 : 0;
   if (key == "coulomb_2d") return coulomb_2d ? 1 : 0;
+  if (key == "countercharge_side") return environment ? environment->side() : 0;
   // 1: the single-precision SCF steps take the PAW one-centre terms in single precision (paw_single)
   if (key == "paw_single") return paw && paw->single_ok() ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
@@ -1496,6 +1653,13 @@ double System::get_d(const std::string& key) const {
   if (key == "e_ewald") return last_scf.e_ewald;
   if (key == "e_hubbard") return last_scf.e_hubbard;
   if (key == "e_dipole") return last_scf.e_dipole;
+  if (key == "e_countercharge") return last_scf.e_countercharge;
+  if (key == "e_solvation") return last_scf.e_solvation;
+  if (key == "dipole_countercharge") return last_scf.dipole_countercharge;
+  if (key == "tot_charge") return params.planar.charge;
+  if (key == "countercharge_z") return params.planar.sheet < 0.0 ? std::nan("") : params.planar.sheet;
+  if (key == "v_reference") return last_scf.v_reference;
+  if (key == "electron_mu") return last_scf.fermi - last_scf.v_reference;
   if (key == "dipole") return last_scf.dipole;
   if (key == "dipole_el") return last_scf.dipole_el;
   if (key == "dipole_ion") return last_scf.dipole_ion;
@@ -1636,6 +1800,13 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     DipoleCorrection::planar_average_z(*dev, *grid, scf_driver->rho(), params.nspin, true, planar);
     return copy_host(planar, buf, bytes, name);
   }
+  if (name == "hirshfeld") {
+    LDFT_REQUIRE(last_scf.converged, "Hirshfeld populations require a converged SCF");
+    std::vector<double> rho(params.nspin * basis->nfft());
+    dev->download(rho.data(), scf_driver->rho(), rho.size() * sizeof(double));
+    return copy_host(hirshfeld(lat, basis->fft_dims(), atom_species, atom_frac, species, params.nspin, rho.data()),
+                     buf, bytes, name);
+  }
   if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
   if (name.rfind("nmr_", 0) == 0) {
@@ -1679,7 +1850,8 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "occupations") return copy_host(last_scf.occupations, buf, bytes, name);
   if (name == "energy_history") return copy_host(last_scf.energy_history, buf, bytes, name);
   if (name == "psi") {  // the SCF's wavefunctions [nks][nband][npw_pad] (complex; the measurements' copy)
-    LDFT_REQUIRE(!gamma_real && !kwindows && davidson, "array 'psi': complex wavefunctions (real_gamma = 0), no windows");
+    LDFT_REQUIRE(!gamma_real && resident_waves(),
+                 "array 'psi': complex wavefunctions (real_gamma = 0), no windows or streaming");
     return dev_copy(davidson->psi(), static_cast<i64>(params.nspin) * nk * nbands * np * static_cast<i64>(sizeof(c64)));
   }
   if (name == "rho") return dev_copy(scf_driver->rho(), params.nspin * basis->nfft() * sizeof(double));
@@ -1700,7 +1872,10 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "d_rho_g") return dev_copy(basis->d_rho_g(), ng * 3 * sizeof(double));
   LDFT_REQUIRE(nonlocal || (name != "nl_table" && name != "nl_dmat"),
                "the full-sphere projectors are not built with real wavefunctions: use real_gamma=0 to read them");
-  if (name == "nl_table") return dev_copy(nonlocal->d_table(), nk * nonlocal->nproj() * np * sizeof(c64));
+  if (name == "nl_table") {
+    LDFT_REQUIRE(!channels && !kwindows, "array 'nl_table' requires resident projectors");
+    return dev_copy(nonlocal->d_table(), nk * nonlocal->nproj() * np * sizeof(c64));
+  }
   if (name == "nl_dmat")
     return dev_copy(nonlocal->d_dmat(), static_cast<i64>(natoms()) * nonlocal->nmax() * nonlocal->nmax() * sizeof(double));
   if (name == "vloc_g") return dev_copy(ions->vloc_g(), ng * sizeof(c64));
