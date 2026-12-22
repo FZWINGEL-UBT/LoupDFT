@@ -163,6 +163,14 @@ void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k, b
   }
 }
 
+bool GtoScf::fits(Operators fit, int nocc, int history, bool exchange, bool xc) {
+  const auto& dev = fit.group ? fit.group->root_device() : fit.df->device();
+  const int n = fit.group ? fit.group->nao() : fit.df->nao();
+  std::size_t free = 0, total = 0;
+  LDFT_CUDA(gpuMemGetInfo(&free, &total));
+  return workspace(n, nocc, history, exchange, xc, recycle_mode(dev, n, nocc)) <= free;
+}
+
 GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
                Thresholds thresholds, const double* h, const double* s)
     : fit_(fit), dev_(fit.group ? fit.group->root_device() : fit.df->device()),
@@ -238,8 +246,10 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
     j_buffer_ = nullptr;
   }
   double* j = j_buffer_ ? j_buffer_ : f;
+  bool deferred = false;
   if (!reuse_j_) {
     if (fit_.group) fit_.group->coulomb(scratch_, j, Memory::Root);
+    else if (k && !cosx_ && fit_.df->coulomb_defer(scratch_)) deferred = true;  // J on the exchange's bus pass
     else fit_.df->coulomb(scratch_, j);
   }
   if (reference) dev_.copy(xref_, x, no_ * sizeof(double));
@@ -271,6 +281,7 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
       if (tf32) --predictor_steps_;
       fit_.exchange(update ? dx : x, m, mode, k, tf32);
     }
+    if (deferred) fit_.df->coulomb_take(j);
     if (reference) dev_.copy(kref_, k, nn_ * sizeof(double));
     LDFT_CUDA(gpuEventRecord(k_end_.handle, dev_.stream()));
   }
@@ -329,6 +340,7 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
 }
 
 void GtoScf::advance(bool restart, bool extrapolate, double damping, double shift) {
+  canonical_ = false;
   reuse_j_ = false;
   diis_.mix(f_, scratch_, restart, extrapolate, damping);
   if (shift > 0.0) {
@@ -565,9 +577,15 @@ void GtoScf::diagonalize(int columns, double step, bool refresh) {
   product(dev_, 'N', 'N', n, columns, n, orth_, z, c_);
 }
 
-void GtoScf::finish(double* eps, double* c, double* k_time) {
-  // Return canonical orbitals of the last unextrapolated Fock, even at max_cycle.
+void GtoScf::canonicalize() {
+  reuse_j_ = false;
   diagonalize(n_);
+  canonical_ = true;
+}
+
+void GtoScf::finish(double* eps, double* c, double* k_time) {
+  // A refreshed evaluation may already have verified the density of these very orbitals.
+  if (!canonical_) diagonalize(n_);
   dev_.download(eps, eps_, n_ * sizeof(double));
   dev_.download(c, c_, nn_ * sizeof(double));
   *k_time = k_time_;

@@ -1959,6 +1959,10 @@ class TenXCV7:
                 part_a_b = 16 * nbuf_b + part_a_ne2 * ne2_b
                 part_b_b = (15 * nbuf_b + 14 * ne2_b) if self.mr_mode == "diff" else 0
                 nmr_peak_b = max(part_a_b, part_b_b) + (384 << 20)
+            # The closed-shell response functions take an arena of their own from free memory when this one is too
+            # small (PostScfArenaGuard): reserving their peak here as well would only take that memory away.
+            if self.mol.spin == 0 and os.environ.get("LOUPDFT_V7_DECOUPLE_CORR_ARENA", "1") != "0":
+                nmr_peak_b = min(nmr_peak_b, 4 << 30)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
                 resp_cap = max(giao_peak_b, int(0.80 * room_b) - b_j_est - w_bytes - (256 << 20))

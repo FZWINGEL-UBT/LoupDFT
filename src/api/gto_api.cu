@@ -9,6 +9,7 @@
 #include "api/guard.hpp"
 #include "core/device.hpp"
 #include "loupdft_gto.h"
+#include "operators/gto_arena_guard.hpp"
 #include "operators/gto_df.hpp"
 #include "operators/gto_ldf.hpp"
 #include "operators/gto_grid.hpp"
@@ -416,12 +417,19 @@ int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const d
   });
 }
 
+int ldft_gto_scf_fits(ldft_gto* g, int nocc, int history, int exchange, int xc, int* fits) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(fits && (g->mgpu || g->df), "gto: SCF workspace query requires a dense fit");
+    *fits = gto::GtoScf::fits(g->operators(), nocc, history, exchange != 0, xc != 0);
+  });
+}
+
 int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
                        double enuc, const double* tolerances, const double* h, const double* s,
                        const double* guess, int ninit, int single) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(!g->scf && (g->mgpu || (g->df && !g->df->direct() && !g->df->work_host() &&
-                 g->df->b_device_cols() == g->df->naux())), "gto: resident SCF requires an idle in-core DF fit");
+    LDFT_REQUIRE(!g->scf && (g->mgpu || (g->df && !g->df->direct())),
+                 "gto: resident SCF requires an idle stored DF fit");
     LDFT_REQUIRE(g->mgpu || ((xc < 0 || g->grid) && (!cosx || g->snk)), "gto: SCF grid not initialized");
     LDFT_REQUIRE(xc >= -1 && xc <= gto::kGtoXcKindMax, "gto: invalid SCF functional");
     const gto::GtoScf::Thresholds tol{tolerances[0], tolerances[1], tolerances[2], tolerances[3]};
@@ -448,6 +456,27 @@ int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double dampi
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->scf, "gto: SCF advance without an active solve");
     g->scf->advance(restart != 0, extrapolate != 0, damping, shift);
+  });
+}
+
+int ldft_gto_scf_set_core(ldft_gto* g, const double* h) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && h, "gto: SCF core update without an active solve");
+    g->scf->set_core(h);
+  });
+}
+
+int ldft_gto_scf_occupied(ldft_gto* g, double* c) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && c, "gto: SCF orbitals without an active solve");
+    g->scf->occupied(c);
+  });
+}
+
+int ldft_gto_scf_canonicalize(ldft_gto* g) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf, "gto: SCF canonicalization without an active solve");
+    g->scf->canonicalize();
   });
 }
 
@@ -1736,6 +1765,9 @@ int ldft_gto_gamma_lagrangian_nmr_ex(ldft_gto* g, const double* co, int nocc, co
     const i64 n_gam = static_cast<i64>(neff) * noc * nv;
     const i64 n_ai = static_cast<i64>(nocc) * nv;
     const i64 n_ic = static_cast<i64>(ncore) * noc;
+    // Gamma, its half-transformed products (ns noc neff each) and the occupied B blocks, plus integral scratch.
+    const i64 want = 4 * n_gam + (8LL * n + 5LL * nocc) * noc * g->df->naux_raw();
+    const gto::PostScfArenaGuard guard(*g->df, static_cast<std::size_t>(want) * sizeof(double) + (1ULL << 30));
     auto& ar = g->dev->arena();
     ArenaScope sc(ar);
     double* dco = (nocc > 0) ? ar.alloc<double>(static_cast<i64>(n) * nocc) : nullptr;

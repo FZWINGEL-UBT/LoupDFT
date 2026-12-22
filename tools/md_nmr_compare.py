@@ -298,6 +298,11 @@ def reference(a, xc, path, solvent_factory):
 
 
 def cmd_nmr(a):
+    if a.xc.lower().replace(" ", "").removeprefix("c-").startswith("tenxc"):
+        if a.lagged_hooks:
+            sys.exit("--lagged-hooks requires NativeRKS (e.g. pbe0), not TenXC")
+        if a.warm_start:
+            sys.exit("--warm-start: TenXC SCFs take no initial density; use it with NativeRKS functionals (pbe0, ...)")
     import numpy as np
     from solv_nmr_timing import MemSampler, TimedPolarizer, physical_index, setup_env
     d = Path(a.dir)
@@ -317,22 +322,24 @@ def cmd_nmr(a):
     import loupdft.molecular_nmr as mn
     from loupdft.qmml import (SnapshotNMRConfig, SnapshotNMRPipeline, kabsch_align, reorthonormalize_dm0,
                               rotate_shielding_tensors, unwrap_and_carve_droplet)
-    if a.warm_start and a.xc.lower().startswith("tenxc"):
-        sys.exit("--warm-start: TenXC SCFs take no initial density; use it with NativeRKS functionals (pbe0, ...)")
     from loupdft.solvation import ImplicitSolvent
     pauli = load_pauli(a.pauli)
     settings = dict(tag=a.tag or a.xc, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid=a.grid, level=a.level, r_drop=r_drop,
                     r_qm_shell=a.r_qm_shell, outer=a.outer, polar_model=a.polar_model, sigma=a.sigma,
-                    split=bool(a.split), pauli=pauli, gpu=phys, warm_start=bool(a.warm_start),
+                    split=bool(a.split), pauli=pauli, lagged_hooks=bool(a.lagged_hooks), gpu=phys, warm_start=bool(a.warm_start),
                     adaptive_pcm=bool(a.adaptive_pcm), frames=a.frames,
                     host=os.uname().nodename, lib=os.environ["LOUPDFT_LIB"],
                     slurm_job=os.environ.get("SLURM_JOB_ID"))
     old = json.loads((out / "settings.json").read_text()) if (out / "settings.json").exists() else None
-    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli")
+    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli",
+            "lagged_hooks", "adaptive_pcm", "warm_start")
     if old:                           # runs from before these options: MACE-POLAR-1 width, no split, no wall
         old.setdefault("sigma", 1.5)
         old.setdefault("split", False)
         old.setdefault("pauli", None)
+        old.setdefault("lagged_hooks", False)
+        old.setdefault("adaptive_pcm", False)
+        old.setdefault("warm_start", False)
     if old and any(old.get(k) != settings[k] for k in keys):
         sys.exit(f"{out} holds frames from other settings ({ {k: old.get(k) for k in keys} }); use another --dir "
                  "or delete it")
@@ -426,6 +433,8 @@ def cmd_nmr(a):
                 # A warm density skips the coarse-grid and single-precision start-up phases: they cost a fixed ~10
                 # cycles even from a converged density (ala4 L3A: 12 cycles staged, 3 without).
                 scf_opts = {"verbose": False}
+                if a.lagged_hooks:
+                    scf_opts["lagged_hooks"] = True
                 if rot is not None:
                     scf_opts.update(coarse_grid_level=None, single_switch=None)
 
@@ -449,6 +458,7 @@ def cmd_nmr(a):
                     ref = np.array(np.asarray(drop.qm_positions)[:n_sol])
                 both = time.perf_counter() - t1
                 rec.update(nmr_s=timer.s, scf_s=both - (timer.s or 0.0), cycles=int(getattr(mf, "cycles", -1)),
+                           hook_updates=int(getattr(mf, "hook_updates", 0)),
                            e_tot=float(mf.e_tot), nao=int(mf.mol.nao),
                            iso=[round(float(x), 5) for x in np.asarray(iso)[:n_sol]], status="ok")
                 if pol is not None:
@@ -690,6 +700,8 @@ def main():
     q.add_argument("--split", action="store_true",
                    help="2m/3a: each water atom's MACE-POLAR charge as point nucleus + Gaussian electron cloud "
                    "(charge penetration) instead of one Gaussian of --sigma")
+    q.add_argument("--lagged-hooks", action="store_true",
+                   help="NativeRKS: refresh solvent/embedding intermittently, then check tight self-consistency")
     q.add_argument("--pauli", default=None,
                    help="JSON file {element: [A_Ha, beta_Bohr^-2]} (e.g. from tools/fit_pauli_wall.py): a local "
                    "Gaussian exchange-repulsion wall on each embedded atom (2m, 3a, 3b, 2c)")

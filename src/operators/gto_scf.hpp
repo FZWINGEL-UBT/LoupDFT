@@ -25,10 +25,15 @@ class GtoScf {
   };
   GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
          Thresholds thresholds, const double* h, const double* s);
+  static bool fits(Operators fit, int nocc, int history, bool exchange, bool xc);
   void guess(const double* initial, int columns, bool single);
   // Only scalar energy, residual norm, electron count and decision bits leave the GPU.
   void evaluate(Mode mode, bool coarse, double* metrics);
   void advance(bool restart, bool extrapolate, double damping, double shift);
+  // Replace the core Hamiltonian during a solve (external potential that follows the density).
+  void set_core(const double* h) { dev_.upload(h_, h, nn_ * sizeof(double)); }
+  void occupied(double* c) const { dev_.download(c, c_, no_ * sizeof(double)); }
+  void canonicalize();
   void finish(double* eps, double* c, double* k_time);
   // Internal diagonalization helper; nvcc requires public device-lambda owners.
   const double* recycled_occupied(bool refresh);
@@ -54,6 +59,7 @@ class GtoScf {
   // J across a phase switch. Only an unchanged density may reuse it.
   double* j_buffer_ = nullptr;
   bool reuse_j_ = false;
+  bool canonical_ = false;
   double* basis_ = nullptr;  // orthonormal frame for the full Fock, including every virtual
   double residual_, recycle_below_ = 1e-1;
   int attempts_ = 0, accepted_ = 0;

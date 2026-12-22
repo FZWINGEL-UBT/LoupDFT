@@ -219,6 +219,27 @@ def test_s0_ext1e_vmat_phi_field_hess_vs_pyscf(basis, cart):
         eng.close()
 
 
+def test_ext_phi_field_bounded_scratch():
+    """Single and multi-width site outputs fit even when partial reductions don't."""
+    from contextlib import closing
+    from loupdft._lib import release_cached_devices
+
+    mol = _water_mol()
+    dm = scf.hf.init_guess_by_minao(mol)
+    z, phi = np.meshgrid((np.arange(64) + 0.5) / 32 - 1, np.arange(96) * (2 * np.pi / 96), indexing="ij")
+    r = np.sqrt(1 - z * z)
+    sites = 6 * np.stack((r * np.cos(phi), r * np.sin(phi), z), axis=-1).reshape(-1, 3)
+    # A pooled larger device would hide the 1 MiB scratch limit.
+    release_cached_devices()
+    with closing(SolvEngine(mol, arena_mib=1)) as small, closing(SolvEngine(mol)) as ref:
+        for engine_call, coords, widths in (("ext_phi_field", sites, None),
+                                           ("ext_phi_field_multi", sites[::2], [0.0, 0.8])):
+            want = getattr(ref, engine_call)(dm, coords, widths, need_field=True, need_hess=True)
+            got = getattr(small, engine_call)(dm, coords, widths, need_field=True, need_hess=True)
+            for x, y in zip(got, want):
+                np.testing.assert_allclose(x, y, rtol=0, atol=1e-11)
+
+
 def test_s0_ext1e_giao_h1_and_grad_qm():
     mol = _water_mol(basis="def2-tzvpp")
     mf = scf.RHF(mol).run()
