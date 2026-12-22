@@ -103,11 +103,13 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
 /* Multi-GPU SCF: F D S - S D F on rank zero, D = 2 Co Co^T. F, symmetric S row-major;
  * Co (nao x nocc), err (nao x nao) column-major. */
 int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err);
-/* Resident in-core RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
+/* Check the separate resident solve/DIIS allocation against current device memory for a stored DF fit. */
+int ldft_gto_scf_fits(ldft_gto* g, int nocc, int history, int exchange, int xc, int* fits);
+/* Resident stored-DF RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
  * xc = -1 (HF), 0 (LDA) or 1 (PBE family). tolerances = [energy, commutator, grid, single].
  * Set grid to zero without a coarse phase. Loose coarse-grid starts can use TF32
  * exchange products for the initial guess and at most eight coarse iterations.
- * No AO matrices cross the host boundary between begin and end. */
+ * Optional external hooks can exchange occupied orbitals and the updated core during the solve. */
 int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
                        double enuc, const double* tolerances, const double* h, const double* s,
                        const double* guess, int ninit, int single);
@@ -119,6 +121,9 @@ int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double dampi
  * evaluate on, and the current occupied orbitals (n x nocc, column-major). */
 int ldft_gto_scf_set_core(ldft_gto* g, const double* h);
 int ldft_gto_scf_occupied(ldft_gto* g, double* c);
+/* Diagonalize the current unextrapolated Fock before checking the canonical density. Subsequent
+ * evaluations preserve these orbitals for end() unless advance() starts another iteration. */
+int ldft_gto_scf_canonicalize(ldft_gto* g);
 /* Returns final canonical orbital energies, column-major coefficients and K seconds. Pass null eps to
  * abandon an incomplete solve. Releases the SCF workspace in both cases. */
 int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time);

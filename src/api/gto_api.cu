@@ -417,6 +417,13 @@ int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const d
   });
 }
 
+int ldft_gto_scf_fits(ldft_gto* g, int nocc, int history, int exchange, int xc, int* fits) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(fits && (g->mgpu || g->df), "gto: SCF workspace query requires a dense fit");
+    *fits = gto::GtoScf::fits(g->operators(), nocc, history, exchange != 0, xc != 0);
+  });
+}
+
 int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
                        double enuc, const double* tolerances, const double* h, const double* s,
                        const double* guess, int ninit, int single) {
@@ -463,6 +470,13 @@ int ldft_gto_scf_occupied(ldft_gto* g, double* c) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->scf && c, "gto: SCF orbitals without an active solve");
     g->scf->occupied(c);
+  });
+}
+
+int ldft_gto_scf_canonicalize(ldft_gto* g) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf, "gto: SCF canonicalization without an active solve");
+    g->scf->canonicalize();
   });
 }
 

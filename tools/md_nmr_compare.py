@@ -342,6 +342,11 @@ def reference(a, xc, path, solvent_factory):
 
 
 def cmd_nmr(a):
+    if a.xc.lower().replace(" ", "").removeprefix("c-").startswith("tenxc"):
+        if a.lagged_hooks:
+            sys.exit("--lagged-hooks requires NativeRKS (e.g. pbe0), not TenXC")
+        if a.warm_start:
+            sys.exit("--warm-start: TenXC SCFs take no initial density; use it with NativeRKS functionals (pbe0, ...)")
     import numpy as np
     from solv_nmr_timing import MemSampler, TimedPolarizer, physical_index, setup_env
     d = Path(a.dir)
@@ -364,8 +369,6 @@ def cmd_nmr(a):
     import loupdft.molecular_nmr as mn
     from loupdft.qmml import (SnapshotNMRConfig, SnapshotNMRPipeline, kabsch_align, reorthonormalize_dm0,
                               rotate_shielding_tensors, unwrap_and_carve_droplet)
-    if a.warm_start and a.xc.lower().startswith("tenxc"):
-        sys.exit("--warm-start: TenXC SCFs take no initial density; use it with NativeRKS functionals (pbe0, ...)")
     from loupdft.solvation import ImplicitSolvent
     pauli = load_pauli(a.pauli)
     settings = dict(tag=a.tag or a.xc, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid=a.grid, level=a.level, r_drop=r_drop,
@@ -378,8 +381,9 @@ def cmd_nmr(a):
                     host=os.uname().nodename, lib=os.environ["LOUPDFT_LIB"],
                     slurm_job=os.environ.get("SLURM_JOB_ID"))
     old = json.loads((out / "settings.json").read_text()) if (out / "settings.json").exists() else None
-    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli", "projector", "shell_basis",
-            "outer_cavity", "outer_pad", "periodic", "outer_solvent")
+    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli",
+            "projector", "shell_basis", "outer_cavity", "outer_pad", "periodic", "outer_solvent",
+            "freeze_polarizer", "lagged_hooks", "adaptive_pcm", "warm_start")
     if old:                           # runs from before these options: MACE-POLAR-1 width, no split, no wall
         old.setdefault("sigma", 1.5)
         old.setdefault("split", False)
@@ -390,6 +394,10 @@ def cmd_nmr(a):
         old.setdefault("outer_solvent", "water")
         old.setdefault("outer_cavity", "qm")
         old.setdefault("outer_pad", a.outer_pad)
+        old.setdefault("freeze_polarizer", False)
+        old.setdefault("lagged_hooks", False)
+        old.setdefault("adaptive_pcm", False)
+        old.setdefault("warm_start", False)
     if old and any(old.get(k) != settings[k] for k in keys):
         sys.exit(f"{out} holds frames from other settings ({ {k: old.get(k) for k in keys} }); use another --dir "
                  "or delete it")
@@ -767,7 +775,7 @@ def main():
                    help="embed the whole periodic box with Ewald electrostatics (needs --outer none; sets r_drop to all)")
     q.add_argument("--outer-solvent", default="water", help="dielectric of the outer continuum")
     q.add_argument("--lagged-hooks", action="store_true",
-                   help="SCF on the GPU; solvent and embedding potentials refreshed only when the density has moved")
+                   help="NativeRKS: refresh solvent/embedding intermittently, then check tight self-consistency")
     q.add_argument("--outer-cavity", choices=("auto", "qm", "droplet"), default="auto",
                    help="continuum cavity: around the droplet, or around the QM atoms (overlaps the embedded waters); "
                    "auto: the droplet where the level and continuum support it")
