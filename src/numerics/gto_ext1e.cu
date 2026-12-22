@@ -424,169 +424,13 @@ __global__ LDFT_HIP_BOUNDS(32 * kVmatGenWarps) void ext1e_vmat_gen_kernel(
 // 2. ext1e_phi_field: potential, E-field (-grad Phi), and optional 3x3 Hessian (d_i d_j Phi)
 // ========================================================================================================
 
-constexpr int kPhiBlock = 128;
-
-// One block of 128 threads per site; each thread loops over small pairs (la <= 2 && lb <= 2).
-template <bool kField, bool kHess>
-__global__ LDFT_HIP_BOUNDS(kPhiBlock) void ext1e_phi_small_kernel(
-    const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
-    const int* pair_b, int npair, const double* d_cart, int ncart_tot, const double* coords, const double* zetas,
-    int nsites, double* phi_out, double* efield_out, double* hess_out) {
-  const int s = static_cast<int>(blockIdx.x);
-  if (s >= nsites) return;
-  const int tid = static_cast<int>(threadIdx.x);
-  const double Cx = coords[3 * s + 0], Cy = coords[3 * s + 1], Cz = coords[3 * s + 2];
-  const double zeta = zetas ? zetas[s] : 0.0;
-  const double z2 = zeta * zeta;
-
-  double acc_phi = 0.0;
-  double acc_e[3] = {0.0, 0.0, 0.0};
-  double acc_h[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-
-  constexpr int kMaxF = kHess ? 2 : (kField ? 1 : 0);
-
-  for (int pid = tid; pid < npair; pid += kPhiBlock) {
-    const int sa_idx = pair_a[pid], sb_idx = pair_b[pid];
-    const Shell A = shells[sa_idx], B = shells[sb_idx];
-    const int la = A.l, lb = B.l;
-    const int na = ncart(la), nb = ncart(lb);
-    const int nr = (la + lb + kMaxF) / 2 + 1;
-    const int sb = lb + 1;
-    const double sym_wt = (sa_idx == sb_idx) ? 1.0 : 2.0;
-    const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
-    const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
-    const double fac = A.fac * B.fac;
-
-    // Load local density block D_loc[ia * nb + ib]
-    double d_loc[36];
-    double dmax = 0.0;
-    for (int ia = 0; ia < na; ++ia) {
-      const i64 row = static_cast<i64>(A.cart + ia) * ncart_tot + B.cart;
-      for (int ib = 0; ib < nb; ++ib) {
-        const double dv = sym_wt * d_cart[row + ib];
-        d_loc[ia * nb + ib] = dv;
-        const double ad = fabs(dv);
-        if (ad > dmax) dmax = ad;
-      }
-    }
-    if (dmax < 1e-18) continue;
-
-    int pa_x[6], pa_y[6], pa_z[6], pb_x[6], pb_y[6], pb_z[6];
-    for (int i = 0; i < na; ++i) cart_powers(la, i, pa_x[i], pa_y[i], pa_z[i]);
-    for (int j = 0; j < nb; ++j) cart_powers(lb, j, pb_x[j], pb_y[j], pb_z[j]);
-
-    for (int ia_ = 0; ia_ < A.nprim; ++ia_) {
-      const double al = exps[A.prim + ia_];
-      const double ca = coefs[A.prim + ia_];
-      for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
-        const double be = exps[B.prim + ib_];
-        const double p = al + be;
-        const double kab = exp(-al * be / p * ab2) * ca * coefs[B.prim + ib_] * fac;
-        if (fabs(kab) * dmax < kPairScreenCut * 1e-2) continue;
-        const double inv_p = 1.0 / p;
-        const double P[3] = {(al * A.center[0] + be * B.center[0]) * inv_p,
-                             (al * A.center[1] + be * B.center[1]) * inv_p,
-                             (al * A.center[2] + be * B.center[2]) * inv_p};
-        const double PA[3] = {P[0] - A.center[0], P[1] - A.center[1], P[2] - A.center[2]};
-        const double PC[3] = {P[0] - Cx, P[1] - Cy, P[2] - Cz};
-        const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
-
-        double theta = 1.0, pref = (2.0 * kPi * inv_p) * kab;
-        if (zeta > 0.0) {
-          theta = z2 / (p + z2);
-          pref *= sqrt(theta);
-        }
-        const double T = p * theta * pc2;
-
-        for (int r = 0; r < nr; ++r) {
-          const double u = theta * rys_value(rys, nr, T, r);
-          const double wr = rys_value(rys, nr, T, nr + r);
-          const double b10 = 0.5 * (1.0 - u) * inv_p;
-          double I0[3][9];
-          double I1[3][kMaxF >= 1 ? 9 : 1];
-          double I2[3][kMaxF >= 2 ? 9 : 1];
-          for (int ax = 0; ax < 3; ++ax) {
-            const double c00 = PA[ax] - u * PC[ax];
-            eval_axis_1d<kMaxF>(la, lb, c00, b10, AB[ax], p, u, PC[ax], ax == 0 ? wr * pref : 1.0, I0[ax], I1[ax],
-                                I2[ax]);
-          }
-          for (int ia = 0; ia < na; ++ia) {
-            const int ix0 = pa_x[ia] * sb, iy0 = pa_y[ia] * sb, iz0 = pa_z[ia] * sb;
-            for (int ib = 0; ib < nb; ++ib) {
-              const double w = d_loc[ia * nb + ib];
-              if (w == 0.0) continue;
-              const int ox = ix0 + pb_x[ib], oy = iy0 + pb_y[ib], oz = iz0 + pb_z[ib];
-              const double v0x = I0[0][ox], v0y = I0[1][oy], v0z = I0[2][oz];
-              acc_phi -= w * (v0x * v0y * v0z);
-              if constexpr (kField || kHess) {
-                const double v1x = I1[0][ox], v1y = I1[1][oy], v1z = I1[2][oz];
-                if constexpr (kField) {
-                  acc_e[0] += w * (v1x * v0y * v0z);
-                  acc_e[1] += w * (v0x * v1y * v0z);
-                  acc_e[2] += w * (v0x * v0y * v1z);
-                }
-                if constexpr (kHess) {
-                  acc_h[0] -= w * (I2[0][ox] * v0y * v0z);
-                  acc_h[1] -= w * (v1x * v1y * v0z);
-                  acc_h[2] -= w * (v1x * v0y * v1z);
-                  acc_h[3] -= w * (v0x * I2[1][oy] * v0z);
-                  acc_h[4] -= w * (v0x * v1y * v1z);
-                  acc_h[5] -= w * (v0x * v0y * I2[2][oz]);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  constexpr int kComp = 1 + (kField ? 3 : 0) + (kHess ? 6 : 0);
-  __shared__ double sh[kComp][kPhiBlock];
-  int c = 0;
-  sh[c++][tid] = acc_phi;
-  if constexpr (kField) {
-    sh[c++][tid] = acc_e[0];
-    sh[c++][tid] = acc_e[1];
-    sh[c++][tid] = acc_e[2];
-  }
-  if constexpr (kHess) {
-    for (int k = 0; k < 6; ++k) sh[c++][tid] = acc_h[k];
-  }
-  __syncthreads();
-  for (int stride = kPhiBlock / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      for (int k = 0; k < kComp; ++k) sh[k][tid] += sh[k][tid + stride];
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    int k = 0;
-    if (phi_out) phi_out[s] = sh[k][0];
-    ++k;
-    if constexpr (kField) {
-      if (efield_out) {
-        efield_out[3 * s + 0] = sh[k + 0][0];
-        efield_out[3 * s + 1] = sh[k + 1][0];
-        efield_out[3 * s + 2] = sh[k + 2][0];
-      }
-      k += 3;
-    }
-    if constexpr (kHess) {
-      if (hess_out) {
-        for (int h = 0; h < 6; ++h) hess_out[6 * s + h] = sh[k + h][0];
-      }
-    }
-  }
-}
-
-// Multi-width variant for pairs with la <= 2 && lb <= 2 (site-parallel layout).
+// Pairs with la <= 2 && lb <= 2 (site-parallel layout).
 // One thread per site, 64 sites per block; blockIdx.y takes a contiguous chunk of pairs, so every thread of a
 // wavefront walks the same pair (warp-uniform control flow, broadcast loads of shell and density data) and the
 // pair setup and density block are shared by all NW Gaussian widths. Each pair chunk writes its own partial sums
 // (no atomics, so results are bitwise reproducible) into part[chunk][w][s][comp], comp = phi, field xyz, Hessian
 // (xx, xy, xz, yy, yz, zz) as requested; ext1e_phi_field_multi adds the chunks in a fixed order.
-// zw.z[w] <= 0 means a bare 1/r probe.
+// zw.z[w] <= 0 means a bare 1/r probe. site_zetas (nullable, NW = 1): one width per site instead.
 constexpr int kPhiMultiBlock = 64;
 constexpr int kPhiMaxWidths = 4;
 struct PhiWidths {
@@ -597,7 +441,7 @@ template <bool kField, bool kHess, int NW>
 __global__ LDFT_HIP_BOUNDS(kPhiMultiBlock) void ext1e_phi_multi_small_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, int chunk, const double* d_cart, int ncart_tot, const double* coords,
-    PhiWidths zw, int nsites, double* part) {
+    PhiWidths zw, const double* site_zetas, int nsites, double* part) {
   const int s = static_cast<int>(blockIdx.x) * kPhiMultiBlock + static_cast<int>(threadIdx.x);
   const int p_begin = static_cast<int>(blockIdx.y) * chunk;
   const int p_end = min(npair, p_begin + chunk);
@@ -606,6 +450,7 @@ __global__ LDFT_HIP_BOUNDS(kPhiMultiBlock) void ext1e_phi_multi_small_kernel(
   const double Cx = active ? coords[3 * s + 0] : 0.0;
   const double Cy = active ? coords[3 * s + 1] : 0.0;
   const double Cz = active ? coords[3 * s + 2] : 0.0;
+  const double site_zeta = (active && site_zetas) ? site_zetas[s] : 0.0;
 
   double acc_phi[NW];
   double acc_e[NW][3];
@@ -668,7 +513,7 @@ __global__ LDFT_HIP_BOUNDS(kPhiMultiBlock) void ext1e_phi_multi_small_kernel(
 
 #pragma unroll
         for (int w = 0; w < NW; ++w) {
-          const double zeta = zw.z[w];
+          const double zeta = site_zetas ? site_zeta : zw.z[w];
           double theta = 1.0, pref = pref0;
           if (zeta > 0.0) {
             const double z2 = zeta * zeta;
@@ -890,6 +735,150 @@ __global__ LDFT_HIP_BOUNDS(32 * kPhiGenWarps) void ext1e_phi_gen_add_kernel(
 // 3. ext1e_giao_h1: H1[x, mu, nu] = +1/2 [(R_mu - R_nu) x <mu| r V_ext(r) |nu>]_x
 // ========================================================================================================
 
+// Fast register path for la <= 2 && lb <= 2, sites over the threads of the block as in ext1e_vmat_small_kernel.
+template <bool kHasDip, bool kHasPauli>
+__global__ LDFT_HIP_BOUNDS(kVmatSmallBlock) void ext1e_giao_small_kernel(
+    const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
+    const int* pair_b, int npair, const double* coords, const double* charges, const double* dipoles,
+    const double* zetas, const double* amps, const double* betas, int nsites, double* h1_cart, int ncart_tot) {
+  const int pid = static_cast<int>(blockIdx.x);
+  if (pid >= npair) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const Shell A = shells[pair_a[pid]], B = shells[pair_b[pid]];
+  const int la = A.l, lb = B.l, lbt = lb + 1;
+  const int na = ncart(la), nb = ncart(lb), nel = na * nb;
+  const int nr = (la + lbt + (kHasDip ? 1 : 0)) / 2 + 1;
+  const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
+  const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+  if (ab2 < 1e-24) return;
+  const double fac = A.fac * B.fac;
+
+  double acc[3][36];  // <mu| r V |nu>
+  for (int e = 0; e < nel; ++e) acc[0][e] = acc[1][e] = acc[2][e] = 0.0;
+
+  // Small Cartesian power lookup for la <= 2, lb <= 2
+  int pa_x[6], pa_y[6], pa_z[6], pb_x[6], pb_y[6], pb_z[6];
+  for (int i = 0; i < na; ++i) cart_powers(la, i, pa_x[i], pa_y[i], pa_z[i]);
+  for (int j = 0; j < nb; ++j) cart_powers(lb, j, pb_x[j], pb_y[j], pb_z[j]);
+
+  const int sb = lbt + 1;
+  for (int ia_ = 0; ia_ < A.nprim; ++ia_) {
+    const double al = exps[A.prim + ia_];
+    const double ca = coefs[A.prim + ia_];
+    for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+      const double be = exps[B.prim + ib_];
+      const double p = al + be;
+      const double kab = exp(-al * be / p * ab2) * ca * coefs[B.prim + ib_] * fac;
+      if (fabs(kab) < kPairScreenCut) continue;
+      const double inv_p = 1.0 / p;
+      const double P[3] = {(al * A.center[0] + be * B.center[0]) * inv_p,
+                           (al * A.center[1] + be * B.center[1]) * inv_p,
+                           (al * A.center[2] + be * B.center[2]) * inv_p};
+      const double PA[3] = {P[0] - A.center[0], P[1] - A.center[1], P[2] - A.center[2]};
+      const double pref0 = (2.0 * kPi * inv_p) * kab;
+
+      for (int s = tid; s < nsites; s += kVmatSmallBlock) {
+        const double qa = charges ? charges[s] : 0.0;
+        const double px = kHasDip ? dipoles[3 * s + 0] : 0.0;
+        const double py = kHasDip ? dipoles[3 * s + 1] : 0.0;
+        const double pz = kHasDip ? dipoles[3 * s + 2] : 0.0;
+        const bool has_el = !(qa == 0.0 && (!kHasDip || (px == 0.0 && py == 0.0 && pz == 0.0)));
+        const double amp = kHasPauli ? amps[s] : 0.0;
+        if (!has_el && amp == 0.0) continue;
+
+        const double PC[3] = {P[0] - coords[3 * s + 0], P[1] - coords[3 * s + 1], P[2] - coords[3 * s + 2]};
+        const double pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
+        if constexpr (kHasPauli) {
+          double ppref, inv_2q, qd[3];
+          if (amp != 0.0 && pauli_prefactor(amp, betas[s], p, P, PC, pc2, coords + 3 * s, A.center, kab, ppref,
+                                            inv_2q, qd)) {
+            double G[3][12];
+            for (int ax = 0; ax < 3; ++ax) eval_gauss_1d(la, lbt, qd[ax], AB[ax], inv_2q, G[ax]);
+            int el = 0;
+            for (int ia = 0; ia < na; ++ia) {
+              const int ix0 = pa_x[ia] * sb, iy0 = pa_y[ia] * sb, iz0 = pa_z[ia] * sb;
+              for (int ib = 0; ib < nb; ++ib, ++el) {
+                const double *gx = G[0] + ix0 + pb_x[ib], *gy = G[1] + iy0 + pb_y[ib], *gz = G[2] + iz0 + pb_z[ib];
+                acc[0][el] += ppref * (gx[1] + B.center[0] * gx[0]) * gy[0] * gz[0];
+                acc[1][el] += ppref * gx[0] * (gy[1] + B.center[1] * gy[0]) * gz[0];
+                acc[2][el] += ppref * gx[0] * gy[0] * (gz[1] + B.center[2] * gz[0]);
+              }
+            }
+          }
+        }
+        if (!has_el) continue;
+        const double zeta = zetas ? zetas[s] : 0.0;
+        double theta = 1.0, pref = pref0;
+        if (zeta > 0.0) {
+          const double z2 = zeta * zeta;
+          theta = z2 / (p + z2);
+          pref = pref0 * sqrt(theta);
+        }
+        const double T = p * theta * pc2;
+
+        for (int r = 0; r < nr; ++r) {
+          const double xr = rys_value(rys, nr, T, r);
+          const double wr = rys_value(rys, nr, T, nr + r);
+          const double u = theta * xr;
+          const double b10 = 0.5 * (1.0 - u) * inv_p;
+          double I0[3][12], I1[3][12];
+          for (int ax = 0; ax < 3; ++ax) {
+            const double c00 = PA[ax] - u * PC[ax];
+            eval_axis_1d<kHasDip ? 1 : 0>(la, lbt, c00, b10, AB[ax], p, u, PC[ax], ax == 0 ? wr * pref : 1.0,
+                                          I0[ax], I1[ax], nullptr);
+          }
+          int el = 0;
+          for (int ia = 0; ia < na; ++ia) {
+            const int ix0 = pa_x[ia] * sb, iy0 = pa_y[ia] * sb, iz0 = pa_z[ia] * sb;
+            for (int ib = 0; ib < nb; ++ib, ++el) {
+              const int ox = ix0 + pb_x[ib], oy = iy0 + pb_y[ib], oz = iz0 + pb_z[ib];
+              // f: the axis factor, g: times the coordinate (r = (r - B) + B), d / e: their dipole derivatives
+              const double fx = I0[0][ox], fy = I0[1][oy], fz = I0[2][oz];
+              const double gx = I0[0][ox + 1] + B.center[0] * fx, gy = I0[1][oy + 1] + B.center[1] * fy,
+                           gz = I0[2][oz + 1] + B.center[2] * fz;
+              double mx = qa * gx * fy * fz, my = qa * fx * gy * fz, mz = qa * fx * fy * gz;
+              if constexpr (kHasDip) {
+                const double dx = I1[0][ox], dy = I1[1][oy], dz = I1[2][oz];
+                const double ex = I1[0][ox + 1] + B.center[0] * dx, ey = I1[1][oy + 1] + B.center[1] * dy,
+                             ez = I1[2][oz + 1] + B.center[2] * dz;
+                mx += px * ex * fy * fz + py * gx * dy * fz + pz * gx * fy * dz;
+                my += px * dx * gy * fz + py * fx * ey * fz + pz * fx * gy * dz;
+                mz += px * dx * fy * gz + py * fx * dy * gz + pz * fx * fy * ez;
+              }
+              acc[0][el] -= mx;
+              acc[1][el] -= my;
+              acc[2][el] -= mz;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  __shared__ double sh[3][kVmatSmallBlock];
+  const i64 stride_c = static_cast<i64>(ncart_tot) * ncart_tot;
+  for (int el = 0; el < nel; ++el) {
+    for (int c = 0; c < 3; ++c) sh[c][tid] = acc[c][el];
+    __syncthreads();
+    for (int stride = kVmatSmallBlock / 2; stride > 0; stride >>= 1) {
+      if (tid < stride)
+        for (int c = 0; c < 3; ++c) sh[c][tid] += sh[c][tid + stride];
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const i64 fa = A.cart + el / nb, fb = B.cart + el % nb;
+      for (int c = 0; c < 3; ++c) {
+        const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+        const double h = 0.5 * (AB[c1] * sh[c2][0] - AB[c2] * sh[c1][0]);
+        h1_cart[c * stride_c + fa * ncart_tot + fb] = h;
+        h1_cart[c * stride_c + fb * ncart_tot + fa] = -h;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// General path, l <= 6.
 constexpr int kGiaoWarps = 2;  // 64 threads/block, keeps shared memory <= 42 KB even for (i, i)
 
 template <bool kHasDip, bool kHasPauli>
@@ -1982,73 +1971,6 @@ void ext1e_vmat(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const d
   cart_to_sph_mat_rm(dev, orb, v_cart, v_out);
 }
 
-void ext1e_phi_field(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* dm_sph,
-                     const double* coords, const double* zetas, int nsites, double* phi_out, double* efield_out,
-                     double* hess_out) {
-  if (nsites <= 0) return;
-  if (!phi_out && !efield_out && !hess_out) return;
-  if (pairs.npair <= 0) {
-    if (phi_out) dev.zero(phi_out, static_cast<std::size_t>(nsites) * sizeof(double));
-    if (efield_out) dev.zero(efield_out, static_cast<std::size_t>(nsites) * 3 * sizeof(double));
-    if (hess_out) dev.zero(hess_out, static_cast<std::size_t>(nsites) * 6 * sizeof(double));
-    return;
-  }
-  ArenaScope sc(dev.arena());
-  const int nc = orb.ncart;
-  double* d_cart = dev.arena().alloc<double>(static_cast<i64>(nc) * nc);
-  sph_to_cart_mat(dev, orb, dm_sph, d_cart);
-
-  const bool need_e = (efield_out != nullptr);
-  const bool need_h = (hess_out != nullptr);
-
-  if (pairs.nsmall > 0) {
-    if (need_h && need_e) {
-      ext1e_phi_small_kernel<true, true><<<nsites, kPhiBlock, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, d_cart, nc, coords, zetas, nsites,
-          phi_out, efield_out, hess_out);
-    } else if (need_h) {
-      ext1e_phi_small_kernel<false, true><<<nsites, kPhiBlock, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, d_cart, nc, coords, zetas, nsites,
-          phi_out, efield_out, hess_out);
-    } else if (need_e) {
-      ext1e_phi_small_kernel<true, false><<<nsites, kPhiBlock, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, d_cart, nc, coords, zetas, nsites,
-          phi_out, efield_out, hess_out);
-    } else {
-      ext1e_phi_small_kernel<false, false><<<nsites, kPhiBlock, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, d_cart, nc, coords, zetas, nsites,
-          phi_out, efield_out, hess_out);
-    }
-    LDFT_CUDA(gpuGetLastError());
-  } else {
-    if (phi_out) dev.zero(phi_out, static_cast<std::size_t>(nsites) * sizeof(double));
-    if (efield_out) dev.zero(efield_out, static_cast<std::size_t>(nsites) * 3 * sizeof(double));
-    if (hess_out) dev.zero(hess_out, static_cast<std::size_t>(nsites) * 6 * sizeof(double));
-  }
-
-  const int nbig = pairs.npair - pairs.nsmall;
-  if (nbig > 0) {
-    if (need_h && need_e) {
-      ext1e_phi_gen_add_kernel<true, true><<<nsites, 32 * kPhiGenWarps, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, d_cart, nc,
-          coords, zetas, nsites, phi_out, efield_out, hess_out);
-    } else if (need_h) {
-      ext1e_phi_gen_add_kernel<false, true><<<nsites, 32 * kPhiGenWarps, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, d_cart, nc,
-          coords, zetas, nsites, phi_out, efield_out, hess_out);
-    } else if (need_e) {
-      ext1e_phi_gen_add_kernel<true, false><<<nsites, 32 * kPhiGenWarps, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, d_cart, nc,
-          coords, zetas, nsites, phi_out, efield_out, hess_out);
-    } else {
-      ext1e_phi_gen_add_kernel<false, false><<<nsites, 32 * kPhiGenWarps, 0, dev.stream()>>>(
-          orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, d_cart, nc,
-          coords, zetas, nsites, phi_out, efield_out, hess_out);
-    }
-    LDFT_CUDA(gpuGetLastError());
-  }
-}
-
 namespace {
 int multiprocessor_count(const Device& dev) {
   static std::mutex mu;
@@ -2062,11 +1984,10 @@ int multiprocessor_count(const Device& dev) {
   cache[dev.id()] = n;
   return n;
 }
-}  // namespace
 
-void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys,
-                           const double* dm_sph, const double* coords, const double* widths_zeta, int nwidths,
-                           int nsites, double* phi_out, double* efield_out, double* hess_out) {
+void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys,
+                    const double* dm_sph, const double* coords, const double* widths_zeta, const double* site_zetas,
+                    int nwidths, int nsites, double* phi_out, double* efield_out, double* hess_out) {
   LDFT_REQUIRE(nwidths >= 1 && nwidths <= kPhiMaxWidths,
                "ext1e_phi_field_multi: 1.." << kPhiMaxWidths << " widths supported, got " << nwidths);
   if (nsites <= 0) return;
@@ -2085,7 +2006,7 @@ void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pai
   const bool need_h = (hess_out != nullptr);
 
   PhiWidths zw{};
-  for (int w = 0; w < nwidths; ++w) zw.z[w] = widths_zeta[w];
+  for (int w = 0; w < nwidths; ++w) zw.z[w] = widths_zeta ? widths_zeta[w] : 0.0;
 
   if (pairs.nsmall > 0) {
     // Enough blocks to fill the GPU: site tiles x pair chunks (each chunk >= 8 pairs).
@@ -2102,7 +2023,7 @@ void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pai
       constexpr int kNW = decltype(nwc)::value;
       ext1e_phi_multi_small_kernel<kF, kH, kNW><<<grid, kPhiMultiBlock, 0, dev.stream()>>>(
           orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, chunk, d_cart, nc, coords, zw,
-          nsites, part);
+          site_zetas, nsites, part);
     };
     auto by_width = [&](auto fld, auto hes) {
       switch (nwidths) {
@@ -2145,11 +2066,11 @@ void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pai
 
   const int nbig = pairs.npair - pairs.nsmall;
   if (nbig > 0) {
-    double* zs = dev.arena().alloc<double>(nsites);
-    std::vector<double> zh(nsites);
+    double* zfill = site_zetas ? nullptr : dev.arena().alloc<double>(nsites);
+    const double* zs = site_zetas ? site_zetas : zfill;
     for (int w = 0; w < nwidths; ++w) {
-      std::fill(zh.begin(), zh.end(), widths_zeta[w] > 0.0 ? widths_zeta[w] : 0.0);
-      dev.upload(zs, zh.data(), static_cast<std::size_t>(nsites) * sizeof(double));
+      const double z = zw.z[w] > 0.0 ? zw.z[w] : 0.0;
+      if (zfill) parallel_for(dev, nsites, [=] __device__(i64 i) { zfill[i] = z; });
       const i64 o = static_cast<i64>(w) * nsites;
       double* ph = phi_out ? phi_out + o : nullptr;
       double* ef = efield_out ? efield_out + 3 * o : nullptr;
@@ -2163,6 +2084,20 @@ void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pai
       LDFT_CUDA(gpuGetLastError());
     }
   }
+}
+}  // namespace
+
+void ext1e_phi_field(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* dm_sph,
+                     const double* coords, const double* zetas, int nsites, double* phi_out, double* efield_out,
+                     double* hess_out) {
+  phi_field_impl(dev, orb, pairs, rys, dm_sph, coords, nullptr, zetas, 1, nsites, phi_out, efield_out, hess_out);
+}
+
+void ext1e_phi_field_multi(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, const double* rys,
+                           const double* dm_sph, const double* coords, const double* widths_zeta, int nwidths,
+                           int nsites, double* phi_out, double* efield_out, double* hess_out) {
+  phi_field_impl(dev, orb, pairs, rys, dm_sph, coords, widths_zeta, nullptr, nwidths, nsites, phi_out, efield_out,
+                 hess_out);
 }
 
 void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, const double* rys, const double* coords,
@@ -2180,9 +2115,16 @@ void ext1e_giao_h1(Device& dev, const ExtBasis& orb, const ExtPairs& pairs_2c, c
   double* h1_cart = dev.arena().alloc_zero<double>(3 * ncc);
   dispatch2(dipoles != nullptr, has_pauli, [&](auto dip, auto pau) {
     constexpr bool kD = decltype(dip)::value, kP = decltype(pau)::value;
-    ext1e_giao_kernel<kD, kP><<<pairs_2c.npair, 32 * kGiaoWarps, 0, dev.stream()>>>(
-        orb.shells, orb.exps, orb.coefs, rys, pairs_2c.a, pairs_2c.b, pairs_2c.npair, coords, charges, dipoles, zetas,
-        pauli_amps, pauli_betas, nsites, h1_cart, nc);
+    const int nsmall = pairs_2c.nsmall, nbig = pairs_2c.npair - nsmall;
+    if (nsmall > 0)
+      ext1e_giao_small_kernel<kD, kP><<<nsmall, kVmatSmallBlock, 0, dev.stream()>>>(
+          orb.shells, orb.exps, orb.coefs, rys, pairs_2c.a, pairs_2c.b, nsmall, coords, charges, dipoles, zetas,
+          pauli_amps, pauli_betas, nsites, h1_cart, nc);
+    LDFT_CUDA(gpuGetLastError());
+    if (nbig > 0)
+      ext1e_giao_kernel<kD, kP><<<nbig, 32 * kGiaoWarps, 0, dev.stream()>>>(
+          orb.shells, orb.exps, orb.coefs, rys, pairs_2c.a + nsmall, pairs_2c.b + nsmall, nbig, coords, charges,
+          dipoles, zetas, pauli_amps, pauli_betas, nsites, h1_cart, nc);
   });
   LDFT_CUDA(gpuGetLastError());
   for (int x = 0; x < 3; ++x) {
