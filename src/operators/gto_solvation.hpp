@@ -84,6 +84,9 @@ class GtoPcm {
 
   // Solves PCM equations for symmetric density d_dm_sph (device nao x nao), computes solvation energy E_PCM,
   // and writes the symmetric Fock reaction-field matrix to d_v_out (device nao x nao).
+  // Fixed external Gaussian charges and dipoles (host arrays; dipoles, zetas nullable) that polarize the continuum
+  // together with the solute's density. Replaces the previous set; nsites = 0 removes it.
+  void set_sites(int nsites, const double* coords, const double* charges, const double* dipoles, const double* zetas);
   double solve(const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* d_dm_sph, double* d_v_out,
                double tol = 1e-12, int max_iter = 200);
 
@@ -146,6 +149,7 @@ class GtoPcm {
   int* d_owner_ = nullptr;       // npts (QM atom index)
 
   // Persistent state across SCF iterations (for warm starts, GIAO, and gradients)
+  double* d_v_ext_ = nullptr;   // potential of the external sites on the surface (set_sites), or null
   double* d_v_nuc_ = nullptr;  // npts
   double* d_phi_ = nullptr;    // npts
   double* d_q_ = nullptr;      // npts
@@ -334,6 +338,46 @@ class GtoPe {
   int* d_mol_ids_ = nullptr;        // nsites (optional; -1 if unused)
   double* d_e_perm_ = nullptr;      // nsites x 3
   double* d_mu_ind_ = nullptr;      // nsites x 3
+};
+
+// ========================================================================================================
+// GtoProjector: V = sum_k w_k |k><k| over the occupied orbitals |k> of frozen solvent molecules
+// (Huzinaga & Cantu, J. Chem. Phys. 55, 5543 (1971); loupdft/projector.py builds the orbitals)
+// ========================================================================================================
+
+class GtoProjector {
+ public:
+  explicit GtoProjector(Device& dev) : dev_(dev) {}
+  ~GtoProjector() { release(); }
+  GtoProjector(const GtoProjector&) = delete;
+  GtoProjector& operator=(const GtoProjector&) = delete;
+
+  // nmol molecules of nsh_mol shells each (same shell sequence), nocc orbitals each. c_cart (host): the orbitals in
+  // Cartesian functions, (nmol, nocc, ncart_mol) C order. weights, centers (host): per orbital w_k and the center
+  // (nmol * nocc, 3) of the molecule's London phase.
+  void setup(const ExtBasis& orb, int nmol, int nsh_mol, std::vector<Shell> shells, const double* exps,
+             const double* coefs, int nprim, int nocc, const double* c_cart, const double* weights,
+             const double* centers);
+  void vmat(double* d_v) const;                                                         // (nao, nao)
+  void giao_h1(const ExtBasis& orb, const double* d_ao_centers, double* d_h1) const;     // (3, nao, nao) row-major
+  void energies(const double* d_dm, double* d_e) const;                                 // w_k <k|D|k>, (norb)
+  void grad_ao(const ExtBasis& orb, const double* d_dm, double* d_g) const;             // (nao, 3): sum per atom
+  int norb() const { return nmol_ * nocc_; }
+
+ private:
+  void release();
+  void half(const ExtBasis& orb, CrossWhat what, double* d_out) const;  // (nao x norb) column-major per component
+
+  Device& dev_;
+  int nmol_ = 0, nsh_mol_ = 0, nocc_ = 0, ncart_mol_ = 0, nao_ = 0;
+  Shell* d_shells_ = nullptr;
+  double* d_exps_ = nullptr;
+  double* d_coefs_ = nullptr;
+  double* d_c_ = nullptr;     // ncart_mol x nocc x nmol
+  double* d_w_ = nullptr;     // norb
+  double* d_cen_ = nullptr;   // norb x 3
+  double* d_s_ = nullptr;     // <m|k>, nao x norb
+  double* d_sw_ = nullptr;    // <m|k> w_k
 };
 
 }  // namespace ldft::gto

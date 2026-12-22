@@ -1141,6 +1141,7 @@ void GtoPcm::free_buffers() {
   dev_free(d_k_inv_);
   dev_free(d_owner_);
   dev_free(d_v_nuc_);
+  dev_free(d_v_ext_);
   dev_free(d_phi_);
   dev_free(d_q_);
   dev_free(d_y_adj_);
@@ -1292,6 +1293,47 @@ void GtoPcm::setup(int natm, const double* atom_coords, const double* atom_charg
     }
     vn[i] = s;
   });
+}
+
+void GtoPcm::set_sites(int nsites, const double* coords, const double* charges, const double* dipoles,
+                       const double* zetas) {
+  LDFT_REQUIRE(npts_ > 0, "GtoPcm::set_sites: call setup() first");
+  if (nsites <= 0) {
+    dev_.sync();
+    dev_free(d_v_ext_);
+    return;
+  }
+  if (!d_v_ext_) d_v_ext_ = dev_alloc<double>(npts_);
+  ArenaScope sc(dev_.arena());
+  const auto up = [&](const double* host, i64 n) -> const double* {
+    if (!host) return nullptr;
+    double* d = dev_.arena().alloc<double>(n);
+    dev_.upload(d, host, static_cast<std::size_t>(n) * sizeof(double));
+    return d;
+  };
+  const double *x = up(coords, 3LL * nsites), *q = up(charges, nsites), *p = up(dipoles, 3LL * nsites),
+               *za = up(zetas, nsites), *c = d_coords_, *zt = d_zetas_;
+  // v_i = sum_a (q_a + p_a . grad_a) erf(z r) / r with 1 / z^2 = 1 / zeta_i^2 + 1 / zeta_a^2 (zeta_a = 0: point site)
+  reduce_rows(dev_, npts_, nsites, [=] __device__(i64 i, i64 a) {
+    const double dx = c[3 * i] - x[3 * a], dy = c[3 * i + 1] - x[3 * a + 1], dz = c[3 * i + 2] - x[3 * a + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double zi = zt[i], zs = za ? za[a] : 0.0;
+    const double z = zs > 0.0 ? zi * zs / sqrt(zi * zi + zs * zs) : zi;
+    const double zz2 = z * z * r2;
+    double f, g;  // erf(z r) / r and -(d/dr of it) / r
+    if (zz2 < 1e-4) {
+      f = 2.0 * kInvSqrtPi * z * (1.0 - zz2 / 3.0 + zz2 * zz2 / 10.0);
+      g = 4.0 * kInvSqrtPi * z * z * z * (1.0 / 3.0 - zz2 / 5.0 + zz2 * zz2 / 14.0);
+    } else {
+      const double r = sqrt(r2);
+      f = erf(z * r) / r;
+      g = (f - 2.0 * kInvSqrtPi * z * exp(-zz2)) / r2;
+    }
+    double v = q ? q[a] * f : 0.0;
+    if (p) v += (p[3 * a] * dx + p[3 * a + 1] * dy + p[3 * a + 2] * dz) * g;
+    return v;
+  }, d_v_ext_);
+  dev_.sync();
 }
 
 void GtoPcm::apply_S(const double* x, double* y) const {
@@ -1537,7 +1579,8 @@ double GtoPcm::solve(const ExtBasis& orb, const ExtPairs& pairs, const double* r
   ext1e_phi_field(dev_, orb, pairs, rys, d_dm_sph, d_coords_, d_zetas_, n, v_elec, nullptr, nullptr);
   const double* vn = d_v_nuc_;
   double* phi = d_phi_;
-  parallel_for(dev_, n, [=] __device__(i64 i) { phi[i] = vn[i] + v_elec[i]; });
+  const double* vx = d_v_ext_;
+  parallel_for(dev_, n, [=] __device__(i64 i) { phi[i] = vn[i] + v_elec[i] + (vx ? vx[i] : 0.0); });
 
   // 2. Solve K q = R phi and K^T y = phi
   apply_R(phi, rhs, false);
@@ -3252,6 +3295,132 @@ void GtoPe::grad_mm(const double* d_e_qm, const double* d_hess_qm, double* d_gra
                                                      d_mol_ids_, thole_a_, damp_perm_, d_mu_ind_, d_e_qm, d_hess_qm,
                                                      d_grad_mm_out);
   LDFT_CUDA(gpuGetLastError());
+}
+
+// ========================================================================================================
+// GtoProjector
+// ========================================================================================================
+
+void GtoProjector::release() {
+  dev_free(d_shells_);
+  dev_free(d_exps_);
+  dev_free(d_coefs_);
+  dev_free(d_c_);
+  dev_free(d_w_);
+  dev_free(d_cen_);
+  dev_free(d_s_);
+  dev_free(d_sw_);
+}
+
+void GtoProjector::setup(const ExtBasis& orb, int nmol, int nsh_mol, std::vector<Shell> shells, const double* exps,
+                         const double* coefs, int nprim, int nocc, const double* c_cart, const double* weights,
+                         const double* centers) {
+  LDFT_REQUIRE(nmol > 0 && nsh_mol > 0 && nocc > 0 && shells.size() == static_cast<std::size_t>(nmol) * nsh_mol,
+               "projector: molecules must share one shell sequence");
+  dev_.sync();
+  release();
+  nmol_ = nmol;
+  nsh_mol_ = nsh_mol;
+  nocc_ = nocc;
+  nao_ = orb.nsph;
+  int nc = 0;
+  for (std::size_t i = 0; i < shells.size(); ++i) {
+    LDFT_REQUIRE(shells[i].l <= kExtMaxL, "projector: angular momentum " << shells[i].l << " > " << kExtMaxL);
+    LDFT_REQUIRE(shells[i].l == shells[i % nsh_mol].l, "projector: molecules must share one shell sequence");
+    shells[i].cart = nc;
+    nc += (shells[i].l + 1) * (shells[i].l + 2) / 2;
+  }
+  ncart_mol_ = nc / nmol;
+  const std::size_t nk = norb();
+  d_shells_ = dev_upload_new(dev_, shells.data(), shells.size());
+  d_exps_ = dev_upload_new(dev_, exps, nprim);
+  d_coefs_ = dev_upload_new(dev_, coefs, nprim);
+  d_c_ = dev_upload_new(dev_, c_cart, nk * ncart_mol_);
+  d_w_ = dev_upload_new(dev_, weights, nk);
+  d_cen_ = dev_upload_new(dev_, centers, 3 * nk);
+  d_s_ = dev_alloc<double>(nk * nao_);
+  d_sw_ = dev_alloc<double>(nk * nao_);
+  half(orb, CrossWhat::Overlap, d_s_);
+  const double *s = d_s_, *w = d_w_;
+  double* sw = d_sw_;
+  const int n = nao_;
+  parallel_for(dev_, static_cast<i64>(nk) * n, [=] __device__(i64 i) { sw[i] = s[i] * w[i / n]; });
+  dev_.sync();  // the uploads' host buffers belong to the caller
+}
+
+void GtoProjector::half(const ExtBasis& orb, CrossWhat what, double* d_out) const {
+  const int ncomp = what == CrossWhat::Overlap ? 1 : 3, nco = orb.ncart, nk = norb();
+  const i64 per_mol = static_cast<i64>(nco) * ncart_mol_;
+  // Cartesian blocks of a few molecules at a time (<= 64 MiB)
+  const int chunk = static_cast<int>(std::clamp<i64>((i64(1) << 23) / (ncomp * per_mol), 1, nmol_));
+  ArenaScope sc(dev_.arena());
+  double* m = dev_.arena().alloc<double>(ncomp * per_mol * chunk);
+  double* t = dev_.arena().alloc<double>(static_cast<i64>(nco) * nocc_ * chunk);
+  for (int m0 = 0; m0 < nmol_; m0 += chunk) {
+    const int nm = std::min(chunk, nmol_ - m0);
+    ext1e_cross(dev_, orb, d_shells_ + static_cast<i64>(m0) * nsh_mol_, d_exps_, d_coefs_, nm * nsh_mol_,
+                nm * ncart_mol_, what, m);
+    for (int c = 0; c < ncomp; ++c) {
+      gemm_batched(dev_, 'N', 'N', nco, nocc_, ncart_mol_, 1.0, m + c * per_mol * nm, nco, per_mol,
+                   d_c_ + static_cast<i64>(m0) * nocc_ * ncart_mol_, ncart_mol_,
+                   static_cast<i64>(nocc_) * ncart_mol_, 0.0, t, nco, static_cast<i64>(nco) * nocc_, nm);
+      dgemm1(dev_, 'T', 'N', nao_, nm * nocc_, nco, 1.0, orb.c2s, nco, t, nco, 0.0,
+             d_out + (static_cast<i64>(c) * nk + static_cast<i64>(m0) * nocc_) * nao_, nao_);
+    }
+  }
+}
+
+void GtoProjector::vmat(double* d_v) const {
+  dgemm1(dev_, 'N', 'T', nao_, nao_, norb(), 1.0, d_sw_, nao_, d_s_, nao_, 0.0, d_v, nao_);
+}
+
+void GtoProjector::giao_h1(const ExtBasis& orb, const double* d_ao_centers, double* d_h1) const {
+  // d<m|k>/dB = 1/2 (R_m - R_k) x <m| r |k>, R_k the center of the molecule's phase; bra minus its transpose
+  const int n = nao_, nk = norb();
+  const i64 nn = static_cast<i64>(n) * n, ns = static_cast<i64>(n) * nk;
+  ArenaScope sc(dev_.arena());
+  double* r = dev_.arena().alloc<double>(3 * ns);
+  double* g = dev_.arena().alloc<double>(nn);
+  half(orb, CrossWhat::Moment, r);
+  const double* cen = d_cen_;
+  parallel_for(dev_, ns, [=] __device__(i64 i) {
+    const i64 a = i % n, k = i / n;
+    double d[3], x[3];
+    for (int c = 0; c < 3; ++c) {
+      d[c] = 0.5 * (d_ao_centers[3 * a + c] - cen[3 * k + c]);
+      x[c] = r[c * ns + i];
+    }
+    r[i] = d[1] * x[2] - d[2] * x[1];
+    r[ns + i] = d[2] * x[0] - d[0] * x[2];
+    r[2 * ns + i] = d[0] * x[1] - d[1] * x[0];
+  });
+  for (int c = 0; c < 3; ++c) {
+    dgemm1(dev_, 'N', 'T', n, n, nk, 1.0, d_sw_, n, r + c * ns, n, 0.0, g, n);  // g[nu + mu n]
+    double* h = d_h1 + c * nn;
+    parallel_for(dev_, nn, [=] __device__(i64 i) { h[i] = g[i] - g[(i % n) * n + i / n]; });
+  }
+}
+
+void GtoProjector::energies(const double* d_dm, double* d_e) const {
+  const int n = nao_, nk = norb();
+  ArenaScope sc(dev_.arena());
+  double* x = dev_.arena().alloc<double>(static_cast<i64>(n) * nk);
+  dgemm1(dev_, 'N', 'N', n, nk, n, 1.0, d_dm, n, d_s_, n, 0.0, x, n);
+  const double* sw = d_sw_;
+  reduce_rows(dev_, nk, n, [=] __device__(i64 k, i64 a) { return sw[k * n + a] * x[k * n + a]; }, d_e);
+}
+
+void GtoProjector::grad_ao(const ExtBasis& orb, const double* d_dm, double* d_g) const {
+  const int n = nao_, nk = norb();
+  const i64 ns = static_cast<i64>(n) * nk;
+  ArenaScope sc(dev_.arena());
+  double* x = dev_.arena().alloc<double>(ns);
+  double* ds = dev_.arena().alloc<double>(3 * ns);
+  dgemm1(dev_, 'N', 'N', n, nk, n, 2.0, d_dm, n, d_sw_, n, 0.0, x, n);
+  half(orb, CrossWhat::GradBra, ds);
+  reduce_rows_k<3>(dev_, n, nk, [=] __device__(i64 a, i64 k, double* acc) {
+    for (int c = 0; c < 3; ++c) acc[c] += x[k * n + a] * ds[c * ns + k * n + a];
+  }, d_g);
 }
 
 }  // namespace ldft::gto

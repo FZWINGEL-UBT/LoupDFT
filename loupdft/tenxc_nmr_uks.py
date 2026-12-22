@@ -51,6 +51,7 @@ from .tenxc_nmr import (
     _k_sym,
     _mp2_response_reg_cpu,
     _mp2_response_unreg,
+    _polarizer_fd,
     _reg_w0_arr,
     _reg_w1_arr,
     _reg_w2_arr,
@@ -1315,18 +1316,19 @@ def _solve_uks_correlation_and_real_zvec(
     emb_has_pe = (embedding is not None and not emb_has_polarizer
                   and getattr(embedding, "polarizabilities", None) is not None)
     has_env_resp = (solvent is not None) or emb_has_pe or emb_has_polarizer
+    coupled_pcm = solvent if emb_has_polarizer and getattr(solvent, "embedding", None) is embedding else None
     owns_env_restore = (env_state is None) and has_env_resp
 
     if env_state is not None:
         v_solv_0, v_emb_0 = env_state
     else:
         v_solv_0 = v_emb_0 = None
-        if solvent is not None:
-            _, v_s0 = solvent.energy_vmat(dm0_tot, is_final=True)
-            v_solv_0 = np.asarray(v_s0, dtype=float)
         if embedding is not None:
             _, v_e0 = embedding.energy_vmat(dm0_tot, is_final=True)
             v_emb_0 = np.asarray(v_e0, dtype=float)
+        if solvent is not None:
+            _, v_s0 = solvent.energy_vmat(dm0_tot, is_final=True)
+            v_solv_0 = np.asarray(v_s0, dtype=float)
 
     c1_a = c1_s[0] if need_mag else None
     c1_b = c1_s[1] if need_mag else None
@@ -1659,7 +1661,7 @@ def _solve_uks_correlation_and_real_zvec(
             if norm < 1e-18:
                 return np.zeros_like(mat_tot)
             out = np.zeros_like(mat_tot)
-            if solvent is not None:
+            if solvent is not None and coupled_pcm is None:
                 s = dm0_norm / norm
                 _, vp = solvent.energy_vmat(dm0_tot + s * mat_tot, is_final=False)
                 out += (np.asarray(vp, dtype=float) - v_solv_0) / s
@@ -1669,9 +1671,7 @@ def _solve_uks_correlation_and_real_zvec(
                 out += (np.asarray(vp, dtype=float) - v_emb_0) / s
             elif emb_has_polarizer:
                 h = 1.0e-6 / max(norm, 1.0)
-                _, vp = embedding.energy_vmat(dm0_tot + h * mat_tot, is_final=False)
-                _, vm = embedding.energy_vmat(dm0_tot - h * mat_tot, is_final=False)
-                out += (np.asarray(vp, dtype=float) - np.asarray(vm, dtype=float)) / (2.0 * h)
+                out += _polarizer_fd(embedding, coupled_pcm, dm0_tot, mat_tot, h)
             return 0.5 * (out + out.T)
 
         def h0_sym_uks(ma, mb):
@@ -1746,10 +1746,10 @@ def _solve_uks_correlation_and_real_zvec(
         timings["zvec_real_iterations"] = it_z0
     finally:
         if owns_env_restore:
-            if solvent is not None and getattr(solvent, "_engine", None) is not None:
-                solvent.energy_vmat(dm0_tot, is_final=True)
             if embedding is not None and (emb_has_pe or emb_has_polarizer) and getattr(embedding, "_engine", None) is not None:
                 embedding.energy_vmat(dm0_tot, is_final=True)
+            if solvent is not None and getattr(solvent, "_engine", None) is not None:
+                solvent.energy_vmat(dm0_tot, is_final=True)
 
     return dict(
         p0_oo=(p0_oo_a, p0_oo_b),
@@ -2016,6 +2016,7 @@ def giao_shielding_correlated_uks(
     emb_has_polarizer = (embedding is not None and getattr(embedding, "polarizer", None) is not None)
     emb_has_pe = (embedding is not None and not emb_has_polarizer
                   and getattr(embedding, "polarizabilities", None) is not None)
+    coupled_pcm = solvent if emb_has_polarizer and getattr(solvent, "embedding", None) is embedding else None
     c_ext_far = embedding.far_field_cfit(dm0_tot) if embedding is not None else None
     v_solv_0 = h1_solv_0 = None
     v_emb_0 = h1_emb_0 = None
@@ -2026,16 +2027,16 @@ def giao_shielding_correlated_uks(
         h1_1e = (-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3) - mol.intor("int1e_ignuc", 3))
         if mol.has_ecp():
             h1_1e = h1_1e - mol.intor_asymmetric("ECPscalar_ignuc", 3)
-        if solvent is not None:
-            _, v_s0 = solvent.energy_vmat(dm0_tot, is_final=True)
-            v_solv_0 = np.asarray(v_s0, dtype=float)
-            h1_solv_0 = np.asarray(solvent.giao_h1(dm0_tot), dtype=float)
-            h1_1e = h1_1e + h1_solv_0
         if embedding is not None:
             _, v_e0 = embedding.energy_vmat(dm0_tot, is_final=True)
             v_emb_0 = np.asarray(v_e0, dtype=float)
             h1_emb_0 = np.asarray(embedding.giao_h1(dm0_tot), dtype=float)
             h1_1e = h1_1e + h1_emb_0
+        if solvent is not None:
+            _, v_s0 = solvent.energy_vmat(dm0_tot, is_final=True)
+            v_solv_0 = np.asarray(v_s0, dtype=float)
+            h1_solv_0 = np.asarray(solvent.giao_h1(dm0_tot), dtype=float)
+            h1_1e = h1_1e + h1_solv_0
         s1 = -mol.intor("int1e_igovlp", 3)
 
         if x_scale != 0.0 or c_scale != 0.0:
@@ -2248,7 +2249,7 @@ def giao_shielding_correlated_uks(
         a1_env = np.zeros((3, nao, nao), dtype=float)
         m0_tot_norm = float(np.linalg.norm(d_corr_0_tot))
         if m0_tot_norm > 1e-18:
-            if solvent is not None:
+            if solvent is not None and coupled_pcm is None:
                 s_sc = dm0_norm / m0_tot_norm
                 h1_sp = np.asarray(solvent.giao_h1(dm0_tot + s_sc * d_corr_0_tot), dtype=float)
                 a1_env += (h1_sp - h1_solv_0) / s_sc
@@ -2259,11 +2260,7 @@ def giao_shielding_correlated_uks(
                 a1_env += (h1_ep - h1_emb_0) / s_sc
             elif emb_has_polarizer:
                 h_env = 1.0e-6 / max(m0_tot_norm, 1.0)
-                embedding.energy_vmat(dm0_tot + h_env * d_corr_0_tot, is_final=False)
-                h1_ep = np.asarray(embedding.giao_h1(dm0_tot + h_env * d_corr_0_tot), dtype=float)
-                embedding.energy_vmat(dm0_tot - h_env * d_corr_0_tot, is_final=False)
-                h1_em = np.asarray(embedding.giao_h1(dm0_tot - h_env * d_corr_0_tot), dtype=float)
-                a1_env += (h1_ep - h1_em) / (2.0 * h_env)
+                a1_env += _polarizer_fd(embedding, coupled_pcm, dm0_tot, d_corr_0_tot, h_env, giao=True)
 
         a1_known_s = [vj1_m0 + dvxc1_a + a1_env, vj1_m0 + dvxc1_b + a1_env]
         d_corr_0_pair = (d_corr_0a, d_corr_0b)
@@ -2345,10 +2342,10 @@ def giao_shielding_correlated_uks(
         timings["assemble"] = time.perf_counter() - t0
         timings["total"] = time.perf_counter() - t_all
     finally:
-        if solvent is not None and getattr(solvent, "_engine", None) is not None:
-            solvent.energy_vmat(dm0_tot, is_final=True)
         if embedding is not None and (emb_has_pe or emb_has_polarizer) and getattr(embedding, "_engine", None) is not None:
             embedding.energy_vmat(dm0_tot, is_final=True)
+        if solvent is not None and getattr(solvent, "_engine", None) is not None:
+            solvent.energy_vmat(dm0_tot, is_final=True)
 
     if return_parts:
         return sig_tot, dict(

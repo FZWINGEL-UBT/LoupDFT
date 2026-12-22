@@ -20,7 +20,7 @@ Primary references:
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -91,6 +91,32 @@ _DEFAULT_ISOTROPIC_ALPHA_BOHR3: Dict[str, float] = {
 }
 
 
+def split_cloud_sigma_bohr(element: str) -> float:
+    """Electron-cloud Gaussian width (Bohr), as in solvation.nucleus_cloud_params."""
+    from .solvation import nc_cloud_sigma_bohr
+    return nc_cloud_sigma_bohr(element)
+
+
+def _split_params(species: Sequence[str], sigma_override_ang: Optional[Dict[str, float]] = None):
+    """(z_val (N,), cloud_sigma (N,) Bohr) per atom; sigma_override_ang: {element: sigma (A)}."""
+    from .solvation import NC_ZVAL, _cloud_widths
+    missing = sorted(set(species) - NC_ZVAL.keys())
+    if missing:
+        raise ValueError(f"charge_split has no valence data for {missing}")
+    return _cloud_widths(species, sigma_ang=sigma_override_ang)
+
+
+def _pauli_wall_arrays(species: Sequence[str], wall_map: Optional[Dict[str, Any]]):
+    """Per-site (amplitudes Ha, exponents Bohr^-2) from {element: (A, beta)}; elements not in the map get none."""
+    if not wall_map:
+        return None
+    amps = np.array([float(wall_map[e][0]) if e in wall_map else 0.0 for e in species], dtype=np.float64)
+    betas = np.array([float(wall_map[e][1]) if e in wall_map else 1.0 for e in species], dtype=np.float64)
+    if not np.any(amps > 0.0):
+        return None
+    return {"amplitudes": amps, "exponents": betas}
+
+
 # =============================================================================
 # Geometry, PBC Whole-Molecule Carving, and Kabsch Alignment Utilities
 # =============================================================================
@@ -114,6 +140,7 @@ class CarvedDroplet:
     n_qm_solvent_mols: int = 0
     n_emb_mols: int = 0
     n_outer_mols: int = 0
+    cell: Optional[np.ndarray] = None   # (3, 3) Angstrom, periodic input only
 
 
 def _mic_vectors(vecs: np.ndarray, cell: np.ndarray, inv_cell: np.ndarray) -> np.ndarray:
@@ -343,6 +370,7 @@ def unwrap_and_carve_droplet(
         n_qm_solvent_mols=n_qm_solv,
         n_emb_mols=n_emb_mols,
         n_outer_mols=n_outer_mols,
+        cell=cell_arr,
     )
 
 
@@ -813,10 +841,12 @@ class PolarMacePolarizer:
         # 3. Evaluate MACE-POLAR-1 with external field
         self.ff.set_external_field(phi_in_v, grad_v_a, hess_v_a2)
         e_ev_raw, f_ev_a_raw, _ = self.ff.evaluate(self.solvent_atoms)
-        qp = np.asarray(self.ff.get_charges(), dtype=np.float64)  # (N, 4): (q, px, py, pz)
+        qp = _polar_multipoles(self.ff, n)
         dphi_raw_e, dgrad_raw_e_a = self.ff.get_external_field_adjoint()
         dphi_raw_e = np.asarray(dphi_raw_e, dtype=np.float64)
         dgrad_raw_e_a = np.asarray(dgrad_raw_e_a, dtype=np.float64)
+        if dphi_raw_e.shape != (n, 2) or dgrad_raw_e_a.shape != (n, 2, 3):
+            raise ValueError(f"expected external-field adjoints of shape {(n, 2)} and {(n, 2, 3)}")
 
         q_e = qp[:, 0].copy()
         p_e_a = qp[:, 1:4].copy()
@@ -920,6 +950,13 @@ def _classical_charges_and_alphas(
     return q, a
 
 
+def _polar_multipoles(ff, n):
+    qp = np.asarray(ff.get_charges(), dtype=np.float64)
+    if qp.shape != (n, 4):
+        raise ValueError(f"expected (q, px, py, pz) of shape {(n, 4)}, got {qp.shape}")
+    return qp
+
+
 def _oneshot_polar_mace_multipoles(
     ff: Any,
     species: Sequence[str],
@@ -932,7 +969,7 @@ def _oneshot_polar_mace_multipoles(
     if hasattr(ff, "clear_external_field"):
         ff.clear_external_field()
     ff.evaluate(atoms)
-    qp = np.asarray(ff.get_charges(), dtype=np.float64)
+    qp = _polar_multipoles(ff, len(species))
     return qp[:, 0].copy(), qp[:, 1:4].copy() * ANG_TO_BOHR
 
 
@@ -975,6 +1012,56 @@ class SnapshotNMRConfig:
     classical_alpha_map: Optional[Dict[str, float]] = None
     block_size: int = 1
     scf_options: Dict[str, Any] = field(default_factory=dict)
+    # Exchange repulsion of the embedded solvent on the QM electrons (Levels 2, 3A, 3B): a local Gaussian wall
+    # V(r) = sum_a A exp(-beta |r - R_a|^2) per solvent atom, {element: (A_Ha, beta_Bohr^-2)}; None = no wall.
+    pauli_wall_map: Optional[Dict[str, Tuple[float, float]]] = None
+    # Charge penetration (Levels 2 with MACE-POLAR, 3A): each solvent atom's MACE charge as a point nucleus
+    # +Z_val plus a Gaussian electron cloud -(Z_val - q) (widths: split_cloud_sigma_bohr, or this override in A)
+    # instead of one Gaussian of smearing_sigma_ang. The probe fields MACE-POLAR is fed are unchanged.
+    charge_split: bool = False
+    split_cloud_sigma_ang: Optional[Dict[str, float]] = None
+    # Exchange repulsion from the embedded waters' frozen occupied orbitals (projector.py) instead of the fitted wall
+    projector: bool = False
+    # Outer continuum: "qm" = cavity on the QM atoms (the continuum overlaps the embedded waters and does not see
+    # them); "droplet" = spheres of r_drop + outer_pad_ang on the solute atoms, polarized by the embedded multipoles too
+    # "auto" = "droplet" where it is available (Levels 2 and 3A with r_drop, PCM methods), else "qm" with a warning
+    outer_cavity: str = "auto"
+    outer_pad_ang: float = 2.0
+    # Whole periodic box of embedded solvent with Ewald electrostatics (periodic_images.py) and no continuum. Needs
+    # every solvent molecule embedded (r_drop=None) and outer_solvent=None.
+    periodic: bool = False
+    projector_scale: float = 1.0
+    projector_basis: Optional[str] = None   # None: the QM basis
+    # Level 3A: converge the last SCF cycles with MACE-POLAR's multipoles held (see Embedding.freeze_polarizer)
+    freeze_polarizer: bool = False
+    # Continuum tolerance that follows the density change during the SCF (ImplicitSolvent.adaptive_tol)
+    adaptive_pcm: bool = False
+    # Net charges of ionic solvent molecules by formula (solvent_box.formula), e.g. {"H3O": 1, "ClO4": -1}
+    solvent_charges: Optional[Dict[str, int]] = None
+
+    @classmethod
+    def preset(cls, name: str = "full_mace", solvent: str = "water", **overrides) -> "SnapshotNMRConfig":
+        """A tested combination of settings by name; keyword arguments replace single fields.
+
+        ``full_mace``: solute QM, all solvent within 8 A as MACE-POLAR multipoles with frozen-orbital repulsion,
+        vacuum outside. ``periodic``: the same with the whole box and its images. ``hybrid``: ``full_mace`` plus a
+        dielectric beyond the droplet. ``hbond_qm``: ``hybrid`` with the solvent molecules within 2.1 A of the solute
+        in the QM region. ``reference``: the same with 2.5 A, the level the others were compared against.
+
+        ``solvent`` names the dielectric (any entry of ``solvation.SOLVENT_DB``); the explicit molecules are whatever
+        the frames contain. Errors against ``reference`` are known for water only."""
+        base = dict(level="3a", xc="pbe0", basis="pcSseg-1", r_drop=8.0, outer_solvent=None, charge_split=True,
+                    projector=True, freeze_polarizer=True, use_kabsch_warmstart=False,
+                    scf_options={"lagged_hooks": True, "coarse_grid_level": 0, "coarse_switch": 1e-2,
+                                 "single_switch": 1e-4})
+        from .solvation import resolve_solvent
+        resolve_solvent(solvent)
+        dielectric = dict(outer_solvent=solvent, outer_method="iefpcm", outer_cavity="droplet", adaptive_pcm=True)
+        extra = {"full_mace": {}, "periodic": dict(r_drop=None, periodic=True), "hybrid": dielectric,
+                 "hbond_qm": dict(dielectric, r_qm_shell=2.1), "reference": dict(dielectric, r_qm_shell=2.5)}
+        if name not in extra:
+            raise ValueError(f"unknown preset {name!r}; available: {', '.join(extra)}")
+        return cls(**{**base, **extra[name], **overrides})
 
 
 class SnapshotNMRPipeline:
@@ -1006,10 +1093,14 @@ class SnapshotNMRPipeline:
         self.level = aliases[lvl]
         self._polar_ff = polar_ff
 
-    def _get_polar_ff(self):
+    def _get_polar_ff(self, solvent_charge):
         if self._polar_ff is None:
             import loupmd as lm  # strictly lazy import
-            self._polar_ff = lm.load(self.config.polar_model)
+            # Set the charge of the *solvent* model only for explicitly declared ions.
+            # Do not silently charge water to cancel an ionic solute. Exported models
+            # may have a baked-in charge, so check the returned multipoles as well.
+            opts = {"charge": int(solvent_charge)} if solvent_charge else {}
+            self._polar_ff = lm.load(self.config.polar_model, **opts)
         return self._polar_ff
 
     def generate_snapshots(
@@ -1029,6 +1120,7 @@ class SnapshotNMRPipeline:
         work_dir: Optional[Union[str, Path]] = None,
         npt_model: Optional[str] = None,
         nvt_model: Optional[str] = None,
+        nvt_equil_ps: float = 0.0,
     ) -> List[Any]:
         """Drive LoupMD two-stage MD: NPT equilibration (OFF24/OMOL-0) -> NVT production -> snapshots.
 
@@ -1106,6 +1198,13 @@ class SnapshotNMRPipeline:
 
         snapshots: List[Any] = []
         try:
+            # NVT-only protocols (npt_equil_ps = 0, e.g. MACE-POLAR-1, which refuses barostats): relax the packed
+            # box here instead of in the NPT stage, then equilibrate for nvt_equil_ps without keeping frames.
+            if npt_steps == 0 and relax_first and hasattr(sim_nvt, "relax"):
+                sim_nvt.relax(fmax=0.25, steps=100)
+            equil_steps = max(0, int(round((float(nvt_equil_ps) * 1000.0) / dt_fs)))
+            if equil_steps > 0:
+                sim_nvt.run(equil_steps)
             for _ in range(n_samples):
                 sim_nvt.run(steps_per_sample)
                 frame = sim_nvt.atoms.copy() if hasattr(sim_nvt, "atoms") else atoms.copy()
@@ -1128,12 +1227,31 @@ class SnapshotNMRPipeline:
                     eps=cfg.outer_eps,
                 )
 
+        net = 0
+        if cfg.solvent_charges and len(droplet.emb_indices) > 0:
+            from .solvent_box import formula
+            sp = np.asarray(droplet.emb_species)
+            net = sum(cfg.solvent_charges.get(formula(sp[droplet.emb_mol_ids == m]), 0)
+                      for m in np.unique(droplet.emb_mol_ids))
+            if net and not cfg.periodic:
+                raise ValueError(f"the embedded solvent has net charge {net:+d}: the carving separated ion pairs. "
+                                 "Use the periodic preset, which keeps the whole neutral box")
+            if cfg.periodic and self._polar_ff is None and (self.level == "3a" or
+                    (self.level == "2" and cfg.classical_charge_map is None)):
+                from .periodic_images import _require_neutral
+                _require_neutral(cfg.charge, net)
         emb_obj = None
         polarizer_obj = None
         if self.level in ("2", "3a", "3b") and len(droplet.emb_indices) > 0:
             coords_bohr = droplet.emb_positions * ANG_TO_BOHR
             r_cut_bohr = None if cfg.r_cut_ang is None else float(cfg.r_cut_ang) * ANG_TO_BOHR
             sigma_bohr = float(cfg.smearing_sigma_ang) * ANG_TO_BOHR
+            wall = _pauli_wall_arrays(droplet.emb_species, cfg.pauli_wall_map)
+            classical = self.level == "3b" or (self.level == "2" and cfg.classical_charge_map is not None)
+            if cfg.charge_split and classical:
+                raise ValueError("charge_split applies to MACE-POLAR charges (Level 2 without classical_charge_map, "
+                                 "or 3A), not to classical point charges")
+            split = _split_params(droplet.emb_species, cfg.split_cloud_sigma_ang) if cfg.charge_split else None
 
             if self.level == "2":
                 if cfg.classical_charge_map is not None:
@@ -1144,32 +1262,53 @@ class SnapshotNMRPipeline:
                         else float(cfg.classical_smearing_sigma_ang) * ANG_TO_BOHR
                     )
                 else:
-                    ff = self._get_polar_ff()
+                    ff = self._get_polar_ff(net)
                     q_e, dip_bohr = _oneshot_polar_mace_multipoles(
-                        ff, droplet.emb_species, droplet.emb_positions
+                        ff, droplet.emb_species, droplet.emb_positions, cell_ang=droplet.cell if cfg.periodic else None
                     )
                     sig_l2 = sigma_bohr
-                emb_obj = Embedding(
-                    coords=coords_bohr,
-                    charges=q_e,
-                    dipoles=dip_bohr,
-                    smearing_sigma=sig_l2,
-                    r_cut=r_cut_bohr,
-                )
+                if cfg.periodic:
+                    from .periodic_images import _require_neutral
+                    _require_neutral(cfg.charge, q_e)
+                if split is not None:
+                    from .solvation import split_sites
+                    c2, q2, p2, z2 = split_sites(coords_bohr, q_e, dip_bohr, split[0], cloud_sigma=split[1])
+                    wall2 = None if wall is None else {       # the wall sits on the nucleus sites only
+                        "amplitudes": np.concatenate([wall["amplitudes"], np.zeros(len(q_e))]),
+                        "exponents": np.concatenate([wall["exponents"], np.ones(len(q_e))]),
+                    }
+                    emb_obj = Embedding(coords=c2, charges=q2, dipoles=p2, alphas=z2, r_cut=r_cut_bohr,
+                                        pauli_wall=wall2)
+                else:
+                    emb_obj = Embedding(
+                        coords=coords_bohr,
+                        charges=q_e,
+                        dipoles=dip_bohr,
+                        smearing_sigma=sig_l2,
+                        r_cut=r_cut_bohr,
+                        pauli_wall=wall,
+                    )
             elif self.level == "3a":
-                ff = self._get_polar_ff()
+                ff = self._get_polar_ff(net)
                 polarizer_obj = PolarMacePolarizer(
                     ff,
                     solvent_species=droplet.emb_species,
                     solvent_positions_ang=droplet.emb_positions,
                     mode="physical",
+                    solvent_cell_ang=droplet.cell if cfg.periodic else None,
                 )
+                # Width of the Gaussians that carry MACE-POLAR-1's (q, p) into the Fock matrix. The default is the
+                # model's own density width (1.5 A); at a first-shell H-bond (1.9-2.0 A) that smearing leaves
+                # under ~10% of the point-charge field at the solute, so narrower widths are worth testing
+                # against a QM first shell (r_qm_shell). The probe fields fed to the model keep sigmas_bohr.
                 emb_obj = Embedding(
                     coords=coords_bohr,
-                    charges=np.zeros(len(droplet.emb_indices), dtype=np.float64),
                     polarizer=polarizer_obj,
-                    smearing_sigma=POLAR_SIGMA_D_BOHR,
+                    smearing_sigma=sigma_bohr if split is None else None,
                     r_cut=r_cut_bohr,
+                    pauli_wall=wall,
+                    split=split,
+                    freeze_polarizer=cfg.freeze_polarizer,
                 )
             elif self.level == "3b":
                 q_e, alpha_bohr3 = _classical_charges_and_alphas(
@@ -1187,7 +1326,52 @@ class SnapshotNMRPipeline:
                     mol_ids=droplet.emb_mol_ids,
                     smearing_sigma=sig_3b,
                     r_cut=r_cut_bohr,
+                    pauli_wall=wall,
                 )
+            if cfg.projector:
+                from .projector import solvent_projector, water_projector
+                if wall is not None:
+                    raise ValueError("projector and pauli_wall_map both model exchange repulsion; give one")
+                kw = dict(xc=cfg.xc, basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
+                _, first = np.unique(droplet.emb_mol_ids, return_index=True)
+                sizes = np.diff(np.append(np.sort(first), len(droplet.emb_species)))
+                if np.all(sizes == 3) and sorted(set(droplet.emb_species)) == ["H", "O"]:
+                    pair = water_projector(droplet.emb_species, coords_bohr, droplet.emb_mol_ids, **kw)
+                else:
+                    pair = solvent_projector(droplet.emb_species, coords_bohr, droplet.emb_mol_ids,
+                                             charges=cfg.solvent_charges,
+                                             near=np.asarray(droplet.qm_positions) * ANG_TO_BOHR, **kw)
+                emb_obj.projector, emb_obj._proj_index = pair
+        if cfg.periodic:
+            from .periodic_images import PeriodicImages
+            if self.level not in ("2", "3a") or emb_obj is None or droplet.cell is None:
+                raise ValueError("periodic=True needs embedded solvent (Level 2 or 3A) and a cell")
+            if solvent_obj is not None or droplet.n_outer_mols or droplet.n_qm_solvent_mols:
+                raise ValueError("periodic=True needs r_drop=None, no QM solvent shell and no outer continuum")
+            emb_obj.images = PeriodicImages(droplet.cell * ANG_TO_BOHR)
+        cavity, why = cfg.outer_cavity, "'droplet' starts it at the droplet's edge"
+        if cavity not in ("auto", "qm", "droplet"):
+            raise ValueError(f"outer_cavity must be 'auto', 'qm' or 'droplet', got {cavity!r}")
+        if cavity == "auto":
+            missing = [reason for bad, reason in (
+                (cfg.r_drop is None, "r_drop is not set"),
+                (self.level == "3b", "Level 3B does not support it"),
+                ("".join(filter(str.isalpha, cfg.outer_method.lower())) not in ImplicitSolvent._PCM_METHODS,
+                 f"{cfg.outer_method} does not support it")) if bad]
+            cavity = "qm" if missing else "droplet"
+            why = f"the 'droplet' cavity is not available here: {'; '.join(missing)}"
+        if cavity == "droplet" and solvent_obj is not None and emb_obj is not None:
+            if cfg.r_drop is None:
+                raise ValueError("outer_cavity='droplet' needs r_drop")
+            centers = np.asarray(droplet.qm_positions)[:len(droplet.solute_indices)] * ANG_TO_BOHR
+            solvent_obj = ImplicitSolvent(
+                method=cfg.outer_method, solvent=cfg.outer_solvent or "water", eps=cfg.outer_eps, embedding=emb_obj,
+                cavity=(centers, np.full(len(centers), (cfg.r_drop + cfg.outer_pad_ang) * ANG_TO_BOHR)))
+        elif solvent_obj is not None and emb_obj is not None:
+            warnings.warn(f"the outer continuum overlaps the embedded solvent (cavity on the QM atoms); {why}",
+                          stacklevel=3)
+        if solvent_obj is not None and cfg.adaptive_pcm:
+            solvent_obj.adaptive_tol = True
         return solvent_obj, emb_obj, polarizer_obj
 
     def evaluate_snapshot(
@@ -1218,23 +1402,8 @@ class SnapshotNMRPipeline:
             if len(emb_pos) > 0:
                 emb_pos = emb_pos @ rot.T + kb.translation[None, :]
 
-        aligned_droplet = CarvedDroplet(
-            qm_indices=droplet.qm_indices,
-            solute_indices=droplet.solute_indices,
-            emb_indices=droplet.emb_indices,
-            outer_indices=droplet.outer_indices,
-            qm_positions=qm_pos,
-            qm_species=droplet.qm_species,
-            qm_mol_ids=droplet.qm_mol_ids,
-            emb_positions=emb_pos,
-            emb_species=droplet.emb_species,
-            emb_mol_ids=droplet.emb_mol_ids,
-            solute_com_orig=droplet.solute_com_orig,
-            needs_outer_continuum=droplet.needs_outer_continuum,
-            n_qm_solvent_mols=droplet.n_qm_solvent_mols,
-            n_emb_mols=droplet.n_emb_mols,
-            n_outer_mols=droplet.n_outer_mols,
-        )
+        aligned_droplet = replace(droplet, qm_positions=qm_pos, emb_positions=emb_pos,
+                                  cell=None if droplet.cell is None else np.asarray(droplet.cell) @ rot.T)
 
         mol = _build_pyscf_mol(
             aligned_droplet.qm_species,
@@ -1257,6 +1426,7 @@ class SnapshotNMRPipeline:
         opts.update(cfg.scf_options)
         mf = NativeUKS(mol, **opts) if cfg.spin != 0 else NativeRKS(mol, **opts)
 
+        mf._purpose = "nmr"
         dm0 = reorthonormalize_dm0(prev_mf, mol) if cfg.use_kabsch_warmstart else None
         try:
             e_tot = float(mf.kernel(dm0=dm0))
@@ -1315,6 +1485,20 @@ class SnapshotNMRPipeline:
                 solvent_obj.close()
 
         return record, mf
+
+    def run_frame(self, positions, cell, symbols, mol_ids, qm_mol_ids: Sequence[int] = (0,)) -> Dict[str, Any]:
+        """Shieldings of the solute (molecules ``qm_mol_ids``) in one frame: positions in Angstrom, cell (3, 3) or None.
+
+        Carves the frame with the config's ``r_qm_shell`` and ``r_drop`` and runs ``evaluate_snapshot``. The record
+        (``sigma_iso``, ``sigma_tensor``, ``e_tot_ha``, ``wall_s``, ...) also has ``solute_symbols`` and
+        ``solute_indices``, the atoms in the order of the shieldings."""
+        cfg = self.config
+        droplet = unwrap_and_carve_droplet(positions=positions, cell=cell, species=symbols, mol_ids=mol_ids,
+                                           qm_mol_ids=qm_mol_ids, r_qm_shell=cfg.r_qm_shell, r_drop=cfg.r_drop)
+        record, _ = self.evaluate_snapshot(droplet)
+        n = len(droplet.solute_indices)
+        record.update(solute_symbols=list(droplet.qm_species[:n]), solute_indices=np.asarray(droplet.solute_indices))
+        return record
 
     def compute_reference_shielding(
         self,
@@ -1888,24 +2072,19 @@ class CoupledQMMLMD:
             )
             try:
                 e_qm_ha, grad_pair, _ = self._eval_qm_scf_and_grad(qm_pos, embedding=emb, return_mm=True)
-                g_qm_au, g_mm_au = grad_pair
+                g_qm_au, _ = grad_pair
                 if pmode == "variational":
-                    # Locked #19: e_qm_ha ALREADY includes E_ML(E; phi_QM); g_mm_au = -last_mm_forces_au()
+                    # The SCF already includes E_ML(E; phi_QM).
                     e_tot_ev += e_qm_ha * HA_TO_EV
-                    forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
                 else:
-                    # Physical (ablation without g_ext Fock adjoint): e_qm_ha holds E_QM_vac + E_direct;
-                    # use exact MACE energy/forces for solvent + E_QM_vac (no double-counting E_direct)
+                    # Physical ablation: replace the fixed-multipole direct energy with
+                    # the ML energy. Its solvent force is not Embedding.grad's partial derivative.
                     e_ml_ha = self._polarizer.last_energy_ha
                     e_dir_ha = self._polarizer.last_e_direct_ha
                     assert e_ml_ha is not None and e_dir_ha is not None
                     e_tot_ev += (e_qm_ha + (e_ml_ha - e_dir_ha)) * HA_TO_EV
-                    forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    if g_mm_au is not None:
-                        forces[self.env_idx] -= np.asarray(g_mm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    else:
-                        forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
+                forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
+                forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
             finally:
                 if hasattr(emb, "close"):
                     emb.close()

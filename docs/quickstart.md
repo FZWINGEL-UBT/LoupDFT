@@ -244,6 +244,15 @@ Attach `ImplicitSolvent` (SwIG `"cpcm"`, `"cosmo"`, `"iefpcm"`, `"ssvpe"`, `"smd
     ```python
     from loupdft.qmml import SnapshotNMRConfig, SnapshotNMRPipeline
 
+    # One MD frame with tested settings: positions (N, 3) in Angstrom, cell (3, 3), symbols, one molecule id per atom
+    # (solute = 0). Presets: "full_mace" (default: MACE solvent within 8 A, vacuum outside), "periodic" (whole box with
+    # images), "hybrid" (dielectric beyond the droplet), "hbond_qm" and "reference" (QM solvent within 2.1 / 2.5 A).
+    pipe = SnapshotNMRPipeline(SnapshotNMRConfig.preset("full_mace"))
+    result = pipe.run_frame(positions, cell, symbols, mol_ids)
+    print(result["solute_symbols"], result["sigma_iso"])      # ppm
+    # any field can be replaced; solvent= names the dielectric of the presets that have one
+    cfg = SnapshotNMRConfig.preset("hybrid", solvent="acetonitrile", basis="pcSseg-2")
+
     # Mode A: LoupMD explicit-solvent sampling -> carved droplet -> LoupDFT GIAO / pNMR
     # Levels: "0" implicit, "1" cluster+continuum, "2" electrostatic embedding,
     #         "3a" bidirectional MACE-POLAR-1-M/-L (lazy loupmd import), "3b" Thole PE

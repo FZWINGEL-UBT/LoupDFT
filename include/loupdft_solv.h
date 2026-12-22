@@ -107,6 +107,11 @@ int ldft_solv_pcm_setup(ldft_solv* h, int natm, const double* atom_coords, const
                         const double* atom_radii, int nleb, const double* leb_xyz, const double* leb_w, double xi_leb,
                         int method, double eps, int swig_mode, int* npts_out);
 
+/* External Gaussian charges and dipoles (each nullable; zetas NULL or 0: point sites) that polarize the continuum with
+ * the solute, e.g. embedded solvent inside the cavity. Kept until replaced or until the next setup. */
+int ldft_solv_pcm_set_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                            const double* dipoles, const double* zetas);
+
 int ldft_solv_pcm_solve(ldft_solv* h, const double* dm, double tol, int max_iter, double* e_out, double* v_out,
                         int* iters_out, double* res_out);
 
@@ -145,6 +150,20 @@ int ldft_solv_pe_solve(ldft_solv* h, const double* e_qm, double tol, int max_ite
                        double* mu_ind_out, int* iters_out, double* res_out);
 
 int ldft_solv_pe_grad(ldft_solv* h, const double* e_qm, const double* hess_qm, double* grad_mm_out);
+
+/* --- Layer 3: Frozen-orbital projector V = sum_k weights[k] |k><k| (exchange repulsion of solvent molecules) --- */
+
+/* nmol molecules with the same nsh_mol shells (layout of ldft_solv_create, nmol * nsh_mol rows) and nocc orbitals
+ * each. c_cart: (nmol, nocc, ncart_mol) orbitals in Cartesian functions; weights: (nmol * nocc); centers:
+ * (nmol * nocc, 3) origin of each molecule's London phase. */
+int ldft_solv_proj_setup(ldft_solv* h, int nmol, int nsh_mol, const int* shell_int, const double* shell_dbl,
+                         const double* exps, const double* coefs, int nocc, const double* c_cart,
+                         const double* weights, const double* centers);
+
+/* Each output may be NULL: v (nao x nao); h1 (3 x nao x nao), dV/dB; e (nmol * nocc), w_k <k|D|k>; grad_ao
+ * (nao x 3), whose sum over an atom's functions is d Tr[D V] / dR of that atom. dm is needed for e and grad_ao. */
+int ldft_solv_proj_eval(ldft_solv* h, const double* dm, double* v_out, double* h1_out, double* e_out,
+                        double* grad_ao_out);
 
 #ifdef __cplusplus
 }

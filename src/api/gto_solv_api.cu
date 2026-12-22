@@ -27,9 +27,11 @@ struct ldft_solv {
   std::unique_ptr<gto::GtoPcm> pcm;
   std::unique_ptr<gto::GtoDdCosmo> ddcosmo;
   std::unique_ptr<gto::GtoPe> pe;
+  std::unique_ptr<gto::GtoProjector> proj;
 
   ~ldft_solv() {
     if (dev) dev->sync();
+    proj.reset();
     pe.reset();
     ddcosmo.reset();
     pcm.reset();
@@ -398,6 +400,15 @@ int ldft_solv_pcm_setup(ldft_solv* h, int natm, const double* atom_coords, const
   });
 }
 
+int ldft_solv_pcm_set_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                            const double* dipoles, const double* zetas) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && h->pcm, "ldft_solv_pcm_set_sites: PCM not initialized");
+    LDFT_REQUIRE(nsites <= 0 || coords, "ldft_solv_pcm_set_sites: null coordinates");
+    h->pcm->set_sites(nsites, coords, charges, dipoles, zetas);
+  });
+}
+
 int ldft_solv_pcm_solve(ldft_solv* h, const double* dm, double tol, int max_iter, double* e_out, double* v_out,
                         int* iters_out, double* res_out) {
   return ldft::guarded([&] {
@@ -555,6 +566,53 @@ int ldft_solv_pe_grad(ldft_solv* h, const double* e_qm, const double* hess_qm, d
     double* d_g = dev.arena().alloc<double>(static_cast<i64>(n) * 3);
     h->pe->grad_mm(d_eqm, d_hqm, d_g);
     dev.download(grad_mm_out, d_g, static_cast<std::size_t>(n) * 3 * sizeof(double));
+  });
+}
+
+int ldft_solv_proj_setup(ldft_solv* h, int nmol, int nsh_mol, const int* shell_int, const double* shell_dbl,
+                         const double* exps, const double* coefs, int nocc, const double* c_cart,
+                         const double* weights, const double* centers) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && shell_int && shell_dbl && exps && coefs && c_cart && weights && centers,
+                 "ldft_solv_proj_setup: null argument");
+    std::vector<gto::Shell> shells(static_cast<std::size_t>(nmol) * nsh_mol);
+    int nprim = 0;
+    for (std::size_t s = 0; s < shells.size(); ++s) {
+      gto::Shell& x = shells[s];
+      x.l = shell_int[3 * s];
+      x.nprim = shell_int[3 * s + 1];
+      x.prim = shell_int[3 * s + 2];
+      for (int k = 0; k < 3; ++k) x.center[k] = shell_dbl[4 * s + k];
+      x.fac = shell_dbl[4 * s + 3];
+      nprim = std::max(nprim, x.prim + x.nprim);
+    }
+    if (!h->proj) h->proj = std::make_unique<gto::GtoProjector>(*h->dev);
+    h->proj->setup(h->orb.view(), nmol, nsh_mol, std::move(shells), exps, coefs, nprim, nocc, c_cart, weights,
+                   centers);
+  });
+}
+
+int ldft_solv_proj_eval(ldft_solv* h, const double* dm, double* v_out, double* h1_out, double* e_out,
+                        double* grad_ao_out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && h->proj, "ldft_solv_proj_eval: projector not set up");
+    LDFT_REQUIRE(dm || (!e_out && !grad_ao_out), "ldft_solv_proj_eval: energies and gradient need a density");
+    LDFT_REQUIRE(!h1_out || h->d_ao_centers, "ldft_solv_proj_eval: ao_centers required in ldft_solv_create");
+    Device& dev = *h->dev;
+    ArenaScope sc(dev.arena());
+    const i64 n = h->orb.nao(), nn = n * n;
+    const auto emit = [&](double* host, i64 count, auto&& f) {
+      if (!host) return;
+      ArenaScope inner(dev.arena());
+      double* d = dev.arena().alloc<double>(count);
+      f(d);
+      dev.download(host, d, static_cast<std::size_t>(count) * sizeof(double));
+    };
+    const double* d_dm = (e_out || grad_ao_out) ? arena_upload(dev, dm, nn) : nullptr;
+    emit(v_out, nn, [&](double* d) { h->proj->vmat(d); });
+    emit(h1_out, 3 * nn, [&](double* d) { h->proj->giao_h1(h->orb.view(), h->d_ao_centers, d); });
+    emit(e_out, h->proj->norb(), [&](double* d) { h->proj->energies(d_dm, d); });
+    emit(grad_ao_out, 3 * n, [&](double* d) { h->proj->grad_ao(h->orb.view(), d_dm, d); });
   });
 }
 

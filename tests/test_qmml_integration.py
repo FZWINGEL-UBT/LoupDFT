@@ -618,6 +618,149 @@ def test_mode_a_snapshot_pipeline_sharding_and_thole(tmp_path: Path):
     assert len(s0["frame_indices"]) == 2 and len(s1["frame_indices"]) == 2
 
 
+@pytest.mark.skipif(not (_HAS_PYSCF and _HAS_SOLVATION and _HAS_ASE), reason="Requires PySCF + solvation + ASE")
+@pytest.mark.parametrize("split", [False, True])
+def test_physical_mm_gradient_fixed_multipoles(split):
+    """Hold D, q and p fixed; the FF also supplies unrelated intrinsic solvent forces."""
+    from loupdft.solvation import Embedding, nc_cloud_sigma_bohr, split_sites
+
+    mol = get_molecule("water").build_pyscf_mol(basis="sto-3g")
+    mf = mol.RHF().run()
+    dm = mf.make_rdm1()
+    x = np.array([[3.4, 0.4, -0.3], [4.1, 1.9, 0.0], [4.3, -1.0, 0.2]])
+    species = ["O", "H", "H"]
+    sigma = np.array([nc_cloud_sigma_bohr(s) for s in species])
+    zv = np.array([6., 1., 1.])
+    pol = PolarMacePolarizer(_AnalyticalMockPolarFF(), solvent_species=species,
+                             solvent_positions_ang=x * BOHR_TO_ANG, mode="physical")
+    emb = Embedding(x, polarizer=pol, split=(zv, sigma) if split else None, smearing_sigma=sigma,
+                    freeze_polarizer=True)
+    try:
+        emb.bind(mf)
+        energy, _ = emb.energy_vmat(dm, is_final=True)
+        assert emb.freeze()
+        q, p = pol.last_charges_e, pol.last_dipoles_e_bohr
+        _, g_mm = emb.grad(mf, dm)
+    finally:
+        emb.close()
+        pol.close()
+
+    def fixed_energy(coords):
+        if split:
+            c, charges, dipoles, alpha = split_sites(coords, q, p, zv, cloud_sigma=sigma)
+            fixed = Embedding(c, charges=charges, dipoles=dipoles, alphas=alpha)
+        else:
+            fixed = Embedding(coords, charges=q, dipoles=p, smearing_sigma=sigma)
+        try:
+            fixed.bind(mf)
+            return fixed.energy_vmat(dm)[0]
+        finally:
+            fixed.close()
+
+    assert energy == pytest.approx(fixed_energy(x), abs=1e-10)
+    for site, axis in [(0, 0), (1, 1)]:
+        dx = np.zeros_like(x)
+        dx[site, axis] = 1e-4
+        fd = (fixed_energy(x + dx) - fixed_energy(x - dx)) / (2 * dx[site, axis])
+        assert g_mm[site, axis] == pytest.approx(fd, abs=1e-7)
+
+
+@pytest.mark.skipif(not _HAS_ASE, reason="Requires ASE")
+def test_periodic_solvent_neutrality():
+    """No optional ion metadata: both static charges and the one-shot FF must close the cell."""
+    cl = get_molecule("acetone_4h2o")
+    atoms = cl.to_ase()
+    drop = unwrap_and_carve_droplet(atoms.get_positions(), np.eye(3) * 25, atoms.get_chemical_symbols(),
+                                    cl.mol_ids, (0,), 0., None)
+    cfg = SnapshotNMRConfig.preset("periodic", level="2", charge=-1, projector=False, charge_split=False,
+                                   classical_charge_map={"O": -0.834, "H": 0.417})
+    with pytest.raises(ValueError, match="neutral"):
+        SnapshotNMRPipeline(cfg)._build_solvent_and_embedding(drop)
+    cfg = SnapshotNMRConfig.preset("periodic", level="2", charge=-1, projector=False)
+    with pytest.raises(ValueError, match="neutral"):
+        SnapshotNMRPipeline(cfg, polar_ff=_AnalyticalMockPolarFF())._build_solvent_and_embedding(drop)
+    ff = _AnalyticalMockPolarFF(net_charge=1.0 + 1e-6)
+    _, emb, _ = SnapshotNMRPipeline(cfg, polar_ff=ff)._build_solvent_and_embedding(drop)
+    assert np.sum(emb.charges) == pytest.approx(1.0 + 1e-6, abs=1e-12)
+
+
+@pytest.mark.skipif(not (_HAS_PYSCF and _HAS_SOLVATION and _HAS_ASE), reason="Requires PySCF + solvation + ASE")
+def test_periodic_checks_actual_polarizer_charge_each_update():
+    from loupdft.periodic_images import PeriodicImages
+    from loupdft.solvation import Embedding
+
+    mol = get_molecule("water").build_pyscf_mol(basis="sto-3g")
+    mf = mol.RHF().run()
+    dm = mf.make_rdm1()
+    ff = _AnalyticalMockPolarFF(net_charge=1e-6)
+    x = np.array([[5., 0., 0.], [6., 1.4, 0.], [6., -1.4, 0.]])
+    pol = PolarMacePolarizer(ff, solvent_species=["O", "H", "H"],
+                             solvent_positions_ang=x * BOHR_TO_ANG, mode="physical")
+    emb = Embedding(x, polarizer=pol, images=PeriodicImages([40., 40., 40.]))
+    try:
+        emb.bind(mf)
+        assert np.isfinite(emb.energy_vmat(dm)[0])
+        ff.net_charge = 1.0
+        with pytest.raises(ValueError, match="neutral"):
+            emb.energy_vmat(dm)
+    finally:
+        emb.close()
+        pol.close()
+
+
+def test_outer_cavity_default():
+    """The continuum starts at the droplet's edge by default; where that is unavailable the old cavity is used, loudly."""
+    cl = get_molecule("acetone_4h2o")
+    atoms = cl.to_ase()
+    x, sym = atoms.get_positions(), atoms.get_chemical_symbols()
+    far = x[-3:] + np.array([0.0, 0.0, 40.0])       # one water outside the droplet: the continuum is needed
+    x, sym, ids = np.vstack([x, far]), list(sym) + list(sym[-3:]), list(cl.mol_ids) + [max(cl.mol_ids) + 1]*3
+    kw = dict(basis="def2-svp", r_drop=8.0, classical_charge_map={"O": -0.834, "H": 0.417})
+
+    def build(**over):
+        cfg = SnapshotNMRConfig(**{**kw, "level": "2", **over})
+        drop = unwrap_and_carve_droplet(x, None, sym, ids, (0,), cfg.r_qm_shell, cfg.r_drop)
+        assert drop.needs_outer_continuum
+        return SnapshotNMRPipeline(cfg)._build_solvent_and_embedding(drop)[0]
+
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        solv = build()
+    assert np.allclose(solv.cavity[1], (8.0 + 2.0) / 0.529177210903) and solv.embedding is not None
+    for over, reason in ((dict(outer_method="ddcosmo"), "ddcosmo"), (dict(level="3b"), "Level 3B"),
+                         (dict(outer_cavity="qm"), "droplet's edge")):
+        with pytest.warns(UserWarning, match=reason):
+            assert build(**over).cavity is None
+    with pytest.raises(ValueError, match="outer_cavity"):
+        build(outer_cavity="sphere")
+
+
+def test_presets_and_run_frame():
+    """preset(): overrides, unknown names; run_frame() equals carving by hand + evaluate_snapshot."""
+    assert SnapshotNMRConfig.preset() == SnapshotNMRConfig.preset("full_mace")
+    assert SnapshotNMRConfig.preset().outer_solvent is None
+    assert SnapshotNMRConfig.preset("hybrid", basis="pcSseg-2").basis == "pcSseg-2"
+    assert SnapshotNMRConfig.preset("hybrid").outer_cavity == "droplet"
+    assert SnapshotNMRConfig.preset("periodic").r_drop is None
+    with pytest.raises(ValueError, match="full_mace"):
+        SnapshotNMRConfig.preset("nope")
+
+    cl = get_molecule("acetone_4h2o")
+    atoms = cl.to_ase()
+    cfg = SnapshotNMRConfig.preset("full_mace", level="3b", charge_split=False, basis="def2-svp", grid_level=1,
+                                   classical_charge_map={"O": -0.834, "H": 0.417},
+                                   classical_alpha_map={"O": 5.7494, "H": 2.7927})
+    pipe = SnapshotNMRPipeline(cfg)
+    x, sym = atoms.get_positions(), atoms.get_chemical_symbols()
+    res = pipe.run_frame(x, None, sym, cl.mol_ids)
+    drop = unwrap_and_carve_droplet(x, None, sym, cl.mol_ids, (0,), cfg.r_qm_shell, cfg.r_drop)
+    want, _ = pipe.evaluate_snapshot(drop)
+    assert res["solute_symbols"] == [sym[i] for i in res["solute_indices"]]
+    assert res["n_emb_atoms"] == 12
+    np.testing.assert_allclose(res["sigma_iso"], want["sigma_iso"], atol=1e-4)
+
+
 # =============================================================================
 # 3. Cross-Engine LoupMD MACE-POLAR-1-M Integration Tests (Skipped without loupmd)
 # =============================================================================

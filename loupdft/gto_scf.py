@@ -288,14 +288,29 @@ class NativeRKS:
         return (self.lagged_hooks and type(self) is NativeRKS and self.neural_xc_hook is None
                 and (self.solvent is not None or self.embedding is not None))
 
-    def _hook_energy_vmat(self, dm, is_final=False):
-        """(E, V) of the solvent and embedding hooks."""
-        e, v = 0.0, np.zeros((self.mol.nao, self.mol.nao))
-        for hook in (self.solvent, self.embedding):
+    def _add_hooks(self, dm, is_final, *potentials):
+        """The droplet PCM reads the multipoles produced by the embedding at this density."""
+        e = 0.0
+        for hook in (self.embedding, self.solvent):
             if hook is not None:
                 eh, vh = hook.energy_vmat(dm, is_final=is_final)
-                e, v = e + float(eh), v + np.asarray(vh, dtype=np.float64)
-        return e, v
+                e += float(eh)
+                for v in potentials:
+                    v += vh
+        return e
+
+    def _hook_energy_vmat(self, dm, is_final=False):
+        v = np.zeros_like(dm)
+        return self._add_hooks(dm, is_final, v), v
+
+    def _polarizer_convergence(self):
+        self.freeze_cycle = None
+        pol = getattr(self.embedding, "polarizer", None)
+        if pol is None or getattr(self.embedding, "_frozen", False):
+            return False, self.conv_tol
+        can_freeze = (getattr(self.embedding, "freeze_polarizer", False)
+                      and getattr(pol, "mode", "physical") == "physical")
+        return can_freeze, max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
 
     def _auto_profile(self):
         # No extrapolation to other engines, functionals, bases, grid/screening settings
@@ -568,14 +583,8 @@ class NativeRKS:
             e_nl, v_nl = self.neural_xc_hook(dm, self._on_grid)
             veff += v_nl
             e += e_nl
-        if self.solvent is not None:
-            e_solv, v_solv = self.solvent.energy_vmat(dm, is_final=is_final)
-            veff = veff + np.asarray(v_solv, dtype=np.float64)
-            e += float(e_solv)
-        if self.embedding is not None:
-            e_emb, v_emb = self.embedding.energy_vmat(dm, is_final=is_final)
-            veff = veff + np.asarray(v_emb, dtype=np.float64)
-            e += float(e_emb)
+        if self.embedding is not None or self.solvent is not None:
+            e += self._add_hooks(dm, is_final, veff)
         return veff, e
 
     def _k_of(self, co):
@@ -661,6 +670,9 @@ class NativeRKS:
         eps = np.empty(n)
         coeff = np.empty((n, n), order="F")
         lagged = self._lagged()
+        can_freeze, freeze_tol = self._polarizer_convergence()
+        freeze_grad = max(self.conv_tol_grad, 1e-5)
+        freeze_energy = None
         h, v_ext, seen = self.h, None, None
         if lagged:
             v_ext = self._hook_energy_vmat(initial @ initial.T)[1]
@@ -709,6 +721,21 @@ class NativeRKS:
                 if self.verbose:
                     print(f"SCF {it:3d} E {metrics[0]:.12f} |[F,D]| {metrics[1]:.2e}", flush=True)
                 decision = int(metrics[3])
+                if can_freeze:
+                    # Only near the noise floor, refresh on consecutive fine-grid densities.
+                    # Neither the lagged residual nor the native linear energy measures
+                    # convergence of the physical polarizer. Never exit on the freeze step.
+                    if not coarse and mode != single and metrics[1] < freeze_grad:
+                        energy, _ = tight_evaluation()
+                        if (freeze_energy is not None and abs(energy - freeze_energy) < freeze_tol
+                                and metrics[1] < freeze_grad):
+                            if self.embedding.freeze():
+                                self.freeze_cycle = it
+                            can_freeze = False
+                        freeze_energy = energy
+                        decision, seen, mode = 0, metrics[1], full
+                    else:
+                        freeze_energy = None
                 cap = lagged and it == self.max_cycle
                 if decision & 1 or (cap and coarse):
                     self._use_grid(self.grids, fine.result() if fine is not None else None)
@@ -854,8 +881,7 @@ class NativeRKS:
         self.converged = False
         self.coarse_cycles = 0
         self.single_cycles = 0
-        pol = getattr(self.embedding, "polarizer", None)
-        eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
+        can_freeze, eff_conv_tol = self._polarizer_convergence()
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
@@ -893,9 +919,15 @@ class NativeRKS:
                 errn = np.abs(err).max()
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
-                self.converged = True
-                break
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol
+                  and errn < (max(self.conv_tol_grad, 1e-5) if can_freeze else self.conv_tol_grad)):
+                if can_freeze and self.embedding.freeze():
+                    # the polarizer's noise floor: hold its multipoles and converge the rest to conv_tol
+                    can_freeze, eff_conv_tol = False, self.conv_tol
+                    self.freeze_cycle = it
+                else:
+                    self.converged = True
+                    break
             e_old = e_tot
             if self.damping > 0.0 and it <= self.damp_cycles and f_old is not None:
                 f = (1.0 - self.damping) * f + self.damping * f_old
@@ -1093,18 +1125,8 @@ class NativeUKS(NativeRKS):
             veff_a += vxc_a
             veff_b += vxc_b
             e += exc
-        if self.solvent is not None:
-            e_solv, v_solv = self.solvent.energy_vmat(dm_tot, is_final=is_final)
-            v_solv = np.asarray(v_solv, dtype=np.float64)
-            veff_a = veff_a + v_solv
-            veff_b = veff_b + v_solv
-            e += float(e_solv)
-        if self.embedding is not None:
-            e_emb, v_emb = self.embedding.energy_vmat(dm_tot, is_final=is_final)
-            v_emb = np.asarray(v_emb, dtype=np.float64)
-            veff_a = veff_a + v_emb
-            veff_b = veff_b + v_emb
-            e += float(e_emb)
+        if self.embedding is not None or self.solvent is not None:
+            e += self._add_hooks(dm_tot, is_final, veff_a, veff_b)
         return (veff_a, veff_b), e
 
     def kernel(self, dm0=None):
@@ -1137,8 +1159,7 @@ class NativeUKS(NativeRKS):
         self.coarse_cycles = 0
         self.single_cycles = 0
         self.fit.set_k_single(single)
-        pol = getattr(self.embedding, "polarizer", None) if self.embedding is not None else None
-        eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
+        can_freeze, eff_conv_tol = self._polarizer_convergence()
         fa_old = fb_old = None
         for it in range(1, self.max_cycle + 1):
             (va, vb), e2 = self.get_veff((ca, cb), occ)
@@ -1177,12 +1198,16 @@ class NativeUKS(NativeRKS):
                 errn = max(float(np.abs(err_a).max()), float(np.abs(err_b).max()))
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol
+                  and errn < (max(self.conv_tol_grad, 1e-5) if can_freeze else self.conv_tol_grad)):
                 # Many individually small errors can still change the spin density
                 # on canonicalization. Test the full two-spin DIIS residual before
                 # returning orbitals for gradients and hyperfine couplings.
                 norm2 = np.einsum("ij,ij->", err_a, err_a) + np.einsum("ij,ij->", err_b, err_b)
-                if norm2 < self.conv_tol_grad**2:
+                if can_freeze and self.embedding.freeze():
+                    can_freeze, eff_conv_tol = False, self.conv_tol
+                    self.freeze_cycle = it
+                elif norm2 < self.conv_tol_grad**2:
                     self.converged = True
                     break
             e_old = e_tot

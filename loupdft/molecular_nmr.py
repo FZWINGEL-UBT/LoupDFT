@@ -1299,7 +1299,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
               charge=0, spin=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None,
               solvent=None, embedding=None, temperature=None, dm0=None):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell or open-shell molecule, as ORCA's
-    "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
+    "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange), or one
+    name per atom for a locally dense basis;
     auxbasis None for exact four-centre exchange, "etb" for an even-tempered set from the orbital basis (chosen
     automatically when the overlap is near-singular); device "native" (LoupDFT's own Gaussian engine on the GPU:
     the SCF's J, K, XC and every NMR term; HF, LDA, PBE, PBE0 with a fitting set), "gpu" (GPU4PySCF) or "cpu"
@@ -1316,27 +1317,34 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
-    def load(el):
+    def load(name, el):
         try:
-            return gto.basis.load(basis, el)
+            return gto.basis.load(name, el)
         except Exception:
             import basis_set_exchange as bse
-            return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+            return gto.load(bse.get_basis(name, elements=[el], fmt="nwchem"), el)
 
-    def load_ecp(el):  # the basis's effective core potential where it has one (def2 past Kr)
+    def load_ecp(name, el):  # the basis's effective core potential where it has one (def2 past Kr)
         try:
-            return gto.basis.load_ecp(basis, el)
+            return gto.basis.load_ecp(name, el)
         except Exception:
             try:
                 import basis_set_exchange as bse
-                return gto.basis.parse_ecp(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+                return gto.basis.parse_ecp(bse.get_basis(name, elements=[el], fmt="nwchem"), el)
             except Exception:
                 return []
 
-    els = sorted(set(symbols))
-    ecp = {el: e for el in els if (e := load_ecp(el))}
-    mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
-                basis={el: load(el) for el in els}, ecp=ecp, charge=charge, spin=spin, unit="Angstrom", verbose=0)
+    # A second, third... basis gets numbered atom labels (O1, H1, O2, ...); the first keeps the plain symbols.
+    per_atom = [basis] * len(symbols) if isinstance(basis, str) else list(basis)
+    if len(per_atom) != len(symbols):
+        raise ValueError(f"shielding: {len(per_atom)} basis names for {len(symbols)} atoms")
+    names = list(dict.fromkeys(per_atom))
+    labels = [s + (str(k) if (k := names.index(b)) else "") for s, b in zip(symbols, per_atom)]
+    kinds = {lab: (b, s) for lab, b, s in zip(labels, per_atom, symbols)}
+    ecp = {lab: e for lab in sorted(kinds) if (e := load_ecp(*kinds[lab]))}
+    mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(labels, np.asarray(positions, float))],
+                basis={lab: load(*kinds[lab]) for lab in sorted(kinds)}, ecp=ecp, charge=charge, spin=spin,
+                unit="Angstrom", verbose=0)
     if dm0 is not None and device != "native":
         raise ValueError("shielding: dm0 requires device='native'")
     if callable(dm0):
