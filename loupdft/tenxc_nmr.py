@@ -38,6 +38,23 @@ from .molecular_nmr import (
 )
 
 
+def _polarizer_fd(embedding, coupled_pcm, dm, direction, h, *, giao=False):
+    """A droplet's PCM potential inherits the polarizer's nonlinearity. Differentiate
+    both at the same +/- densities, not PCM alone with an order-one affine step."""
+    def evaluate(d):
+        _, v = embedding.energy_vmat(d, is_final=coupled_pcm is not None)
+        if giao:
+            v = embedding.giao_h1(d)
+        v = np.asarray(v, dtype=float)
+        if coupled_pcm is not None:
+            vs = coupled_pcm.giao_h1(d) if giao else coupled_pcm.energy_vmat(d, is_final=True)[1]
+            v = v + vs
+        return v
+
+    delta = h * direction
+    return (evaluate(dm + delta) - evaluate(dm - delta)) / (2.0 * h)
+
+
 def _use_gpu_corr():
     return os.environ.get("LOUPDFT_NMR_GPU_CORR", "1") != "0"
 
@@ -1578,6 +1595,7 @@ def giao_shielding_correlated(
     emb_has_pe = (embedding is not None and not emb_has_polarizer
                   and getattr(embedding, "polarizabilities", None) is not None)
     has_env_resp = (solvent is not None) or emb_has_pe or emb_has_polarizer
+    coupled_pcm = solvent if emb_has_polarizer and getattr(solvent, "embedding", None) is embedding else None
     c_ext_far = embedding.far_field_cfit(dm0) if embedding is not None else None
 
     v_solv_0 = h1_solv_0 = None
@@ -1589,16 +1607,16 @@ def giao_shielding_correlated(
         h1_1e = (-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3) - mol.intor("int1e_ignuc", 3))
         if mol.has_ecp():
             h1_1e = h1_1e - mol.intor_asymmetric("ECPscalar_ignuc", 3)
-        if solvent is not None:
-            _, v_s0 = solvent.energy_vmat(dm0, is_final=True)
-            v_solv_0 = np.asarray(v_s0, dtype=float)
-            h1_solv_0 = np.asarray(solvent.giao_h1(dm0), dtype=float)
-            h1_1e = h1_1e + h1_solv_0
         if embedding is not None:
             _, v_e0 = embedding.energy_vmat(dm0, is_final=True)
             v_emb_0 = np.asarray(v_e0, dtype=float)
             h1_emb_0 = np.asarray(embedding.giao_h1(dm0), dtype=float)
             h1_1e = h1_1e + h1_emb_0
+        if solvent is not None:
+            _, v_s0 = solvent.energy_vmat(dm0, is_final=True)
+            v_solv_0 = np.asarray(v_s0, dtype=float)
+            h1_solv_0 = np.asarray(solvent.giao_h1(dm0), dtype=float)
+            h1_1e = h1_1e + h1_solv_0
         s1 = -mol.intor("int1e_igovlp", 3)
         X_rks = np.sqrt(2.0) * Co
         vxc1 = fit_j.vxc_giao(None, xc_kind, x_scale, c_scale, factors=X_rks, omega=omega)
@@ -1875,8 +1893,8 @@ def giao_shielding_correlated(
             if norm < 1e-18:
                 return np.zeros_like(mat)
             out = np.zeros_like(mat)
-            if solvent is not None:
-                # ImplicitSolvent (SwIG PCM/COSMO/IEF-PCM/SS(V)PE/SMD and ddCOSMO/ddPCM) is strictly affine in D.
+            if solvent is not None and coupled_pcm is None:
+                # With fixed external sources the continuum potential is affine in D.
                 # Scaling ||s*mat|| == ||dm0|| avoids both subtraction cancellation and iterative solver noise.
                 s = dm0_norm / norm
                 _, vp = solvent.energy_vmat(dm0 + s * mat, is_final=False)
@@ -1890,9 +1908,7 @@ def giao_shielding_correlated(
                 # Track 3A external polarizer (e.g. MACE-POLAR) may be nonlinear in D -> central FD, with a step
                 # relative to ||D0|| that stays well above the polarizer's FP32 noise (see polar_fd_rel).
                 h = polar_fd_rel * dm0_norm / norm
-                _, vp = embedding.energy_vmat(dm0 + h * mat, is_final=False)
-                _, vm = embedding.energy_vmat(dm0 - h * mat, is_final=False)
-                out += (np.asarray(vp, dtype=float) - np.asarray(vm, dtype=float)) / (2.0 * h)
+                out += _polarizer_fd(embedding, coupled_pcm, dm0, mat, h)
             return 0.5 * (out + out.T)
 
         k_chunk = max(16, min(nocc, 64))
@@ -2012,7 +2028,7 @@ def giao_shielding_correlated(
                 v1p = fit_j.vxc_giao(dm=dm0 + h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
                 v1m = fit_j.vxc_giao(dm=dm0 - h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
                 a1_known += (v1p - v1m) / (2.0 * h)
-            if solvent is not None:
+            if solvent is not None and coupled_pcm is None:
                 s = dm0_norm / m0_norm
                 h1_sp = np.asarray(solvent.giao_h1(dm0 + s * d_corr_0), dtype=float)
                 a1_known += (h1_sp - h1_solv_0) / s
@@ -2023,11 +2039,7 @@ def giao_shielding_correlated(
                 a1_known += (h1_ep - h1_emb_0) / s
             elif emb_has_polarizer:
                 hp = polar_fd_rel * dm0_norm / m0_norm   # FP32 polarizer: relative step (see polar_fd_rel)
-                embedding.energy_vmat(dm0 + hp * d_corr_0, is_final=False)
-                h1_ep = np.asarray(embedding.giao_h1(dm0 + hp * d_corr_0), dtype=float)
-                embedding.energy_vmat(dm0 - hp * d_corr_0, is_final=False)
-                h1_em = np.asarray(embedding.giao_h1(dm0 - hp * d_corr_0), dtype=float)
-                a1_known += (h1_ep - h1_em) / (2.0 * hp)
+                a1_known += _polarizer_fd(embedding, coupled_pcm, dm0, d_corr_0, hp, giao=True)
 
         # Response of K_0 to M1_known[x] (antisymmetric M1 induces zero J, XC, solvent, or embedding response)
         for x in range(3):
@@ -2076,10 +2088,10 @@ def giao_shielding_correlated(
         timings["total"] = time.perf_counter() - t_all
     finally:
         # Restore cached solvent/embedding reaction-field state to converged SCF density dm0
-        if solvent is not None and getattr(solvent, "_engine", None) is not None:
-            solvent.energy_vmat(dm0, is_final=True)
         if embedding is not None and (emb_has_pe or emb_has_polarizer) and getattr(embedding, "_engine", None) is not None:
             embedding.energy_vmat(dm0, is_final=True)
+        if solvent is not None and getattr(solvent, "_engine", None) is not None:
+            solvent.energy_vmat(dm0, is_final=True)
 
     if return_parts:
         return sig_tot, dict(

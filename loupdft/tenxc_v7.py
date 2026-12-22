@@ -35,7 +35,7 @@ import numpy as np
 
 from ._lib import lib as _raw_lib
 from .gto import DensityFit, ThcFit, _opt_ptr, _ptr
-from .tenxc import imaginary_freq_quadrature, num_core_orbitals, prune_auxmol_lr
+from .tenxc import _environment_energy_vmat, imaginary_freq_quadrature, num_core_orbitals, prune_auxmol_lr
 
 _GIB = 1 << 30
 # Locked sigma^2 value matched by the v7-diff UEG complement in src/operators/xc_sr_v7.hpp (Shee et al., JPCL 12, 12084 (2021)).
@@ -2561,18 +2561,7 @@ class TenXCV7:
             vxc = self._vref[0] + vxc
         prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
-        e_solv = 0.0
-        e_emb = 0.0
-        v_env = None
-        if self.solvent is not None:
-            es, vs = self.solvent.energy_vmat(dm, is_final=False)
-            e_solv = float(es)
-            v_env = np.asarray(vs, dtype=np.float64)
-        if self.embedding is not None:
-            ee, ve = self.embedding.energy_vmat(dm, is_final=False)
-            e_emb = float(ee)
-            ve_arr = np.asarray(ve, dtype=np.float64)
-            v_env = ve_arr if v_env is None else (v_env + ve_arr)
+        e_emb, e_solv, v_env = _environment_energy_vmat(self.embedding, self.solvent, dm, is_final=False)
         self._last_e_solv = e_solv
         self._last_e_emb = e_emb
 
@@ -2690,18 +2679,7 @@ class TenXCV7:
             vb_xc = self._vref_uks[1] + vb_xc
         prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
-        e_solv = 0.0
-        e_emb = 0.0
-        v_env = None
-        if self.solvent is not None:
-            es, vs = self.solvent.energy_vmat(dmt, is_final=False)
-            e_solv = float(es)
-            v_env = np.asarray(vs, dtype=np.float64)
-        if self.embedding is not None:
-            ee, ve = self.embedding.energy_vmat(dmt, is_final=False)
-            e_emb = float(ee)
-            ve_arr = np.asarray(ve, dtype=np.float64)
-            v_env = ve_arr if v_env is None else (v_env + ve_arr)
+        e_emb, e_solv, v_env = _environment_energy_vmat(self.embedding, self.solvent, dmt, is_final=False)
         self._last_e_solv = e_solv
         self._last_e_emb = e_emb
 
@@ -3006,14 +2984,14 @@ class TenXCV7:
         # Finalize solvent/embedding state at converged density (includes SMD non-electrostatic e_cds & polarizer final).
         if self.solvent is not None or self.embedding is not None:
             dm_fin = 2.0 * (c[:, :nocc] @ c[:, :nocc].T)
-            if self.solvent is not None:
-                es_fin, _ = self.solvent.energy_vmat(dm_fin, is_final=True)
-                e_scf += float(es_fin) - self._last_e_solv
-                self._last_e_solv = float(es_fin)
             if self.embedding is not None:
                 ee_fin, _ = self.embedding.energy_vmat(dm_fin, is_final=True)
                 e_scf += float(ee_fin) - self._last_e_emb
                 self._last_e_emb = float(ee_fin)
+            if self.solvent is not None:
+                es_fin, _ = self.solvent.energy_vmat(dm_fin, is_final=True)
+                e_scf += float(es_fin) - self._last_e_solv
+                self._last_e_solv = float(es_fin)
         f_mo = c.T @ f @ c
         eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
         if nocc < self.mol.nao:
@@ -3251,14 +3229,14 @@ class TenXCV7:
             dma_fin = ca[:, :na] @ ca[:, :na].T if na > 0 else np.zeros((nao, nao), dtype=np.float64)
             dmb_fin = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
             dmt_fin = dma_fin + dmb_fin
-            if self.solvent is not None:
-                es_fin, _ = self.solvent.energy_vmat(dmt_fin, is_final=True)
-                e_scf += float(es_fin) - self._last_e_solv
-                self._last_e_solv = float(es_fin)
             if self.embedding is not None:
                 ee_fin, _ = self.embedding.energy_vmat(dmt_fin, is_final=True)
                 e_scf += float(ee_fin) - self._last_e_emb
                 self._last_e_emb = float(ee_fin)
+            if self.solvent is not None:
+                es_fin, _ = self.solvent.energy_vmat(dmt_fin, is_final=True)
+                e_scf += float(es_fin) - self._last_e_solv
+                self._last_e_solv = float(es_fin)
         ca = ca.copy()
         cb = cb.copy()
         eps_a = eps_a.copy()

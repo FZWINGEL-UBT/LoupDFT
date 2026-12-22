@@ -24,6 +24,20 @@ import time
 import numpy as np
 
 
+def _environment_energy_vmat(embedding, solvent, dm, is_final):
+    """Update embedded multipoles before the continuum reads them at this density."""
+    e_emb = e_solv = 0.0
+    v = None
+    if embedding is not None:
+        e_emb, ve = embedding.energy_vmat(dm, is_final=is_final)
+        v = np.asarray(ve, dtype=np.float64)
+    if solvent is not None:
+        e_solv, vs = solvent.energy_vmat(dm, is_final=is_final)
+        vs = np.asarray(vs, dtype=np.float64)
+        v = vs if v is None else v + vs
+    return float(e_emb), float(e_solv), v
+
+
 def _gap_ratio(n, lo, hi):
     if not isinstance(n, (int, np.integer)) or n < 1 or not 0 < lo <= hi < np.inf:
         raise ValueError("quadrature requires a positive integer point count and finite 0 < delta_min <= delta_max")
@@ -1165,18 +1179,10 @@ class TenXC:
             veff += v_nl
             e_xc += e_nl
 
-        e_solv, v_solv = 0.0, None
-        if self.solvent is not None:
-            es, vs = self.solvent.energy_vmat(dm, is_final=return_parts)
-            v_solv = np.asarray(vs, dtype=np.float64)
+        e_emb, e_solv, v_solv = _environment_energy_vmat(self.embedding, self.solvent, dm, return_parts)
+        e_solv += e_emb
+        if v_solv is not None:
             veff += v_solv
-            e_solv += float(es)
-        if self.embedding is not None:
-            ee, ve = self.embedding.energy_vmat(dm, is_final=return_parts)
-            ve = np.asarray(ve, dtype=np.float64)
-            veff += ve
-            v_solv = ve if v_solv is None else (v_solv + ve)
-            e_solv += float(ee)
 
         e_tot_2e = e_j + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_xc + e_solv
         self.nelec_grid = nel
@@ -2191,20 +2197,11 @@ class TenXC:
             va += v_nl_a
             vb += v_nl_b
 
-        e_solv, v_solv = 0.0, None
-        if self.solvent is not None:
-            es, vs = self.solvent.energy_vmat(dm_tot, is_final=return_parts)
-            v_solv = np.asarray(vs, dtype=np.float64)
+        e_emb, e_solv, v_solv = _environment_energy_vmat(self.embedding, self.solvent, dm_tot, return_parts)
+        e_solv += e_emb
+        if v_solv is not None:
             va += v_solv
             vb += v_solv
-            e_solv += float(es)
-        if self.embedding is not None:
-            ee, ve = self.embedding.energy_vmat(dm_tot, is_final=return_parts)
-            ve = np.asarray(ve, dtype=np.float64)
-            va += ve
-            vb += ve
-            v_solv = ve if v_solv is None else (v_solv + ve)
-            e_solv += float(ee)
 
         e2 = e_j + e_xc + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_nl + e_solv
         if return_parts:
