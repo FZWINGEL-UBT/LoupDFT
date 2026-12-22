@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import loupdft.molecular_nmr as mn
+from loupdft.periodic_images import PeriodicImages
 from loupdft.solvation import Embedding, ImplicitSolvent
 
 L = 26.0
@@ -36,11 +37,13 @@ def _hooks(kind):
         return dict(embedding=Embedding(x, charges=q, dipoles=dip, alphas=np.ones(n)))
     if kind == "polarizer":
         return dict(embedding=Embedding(x, **pol))
+    if kind == "periodic":
+        return dict(embedding=Embedding(x, images=PeriodicImages(np.full(3, L)), **pol))
     pcm = ImplicitSolvent(method="iefpcm", solvent="water")
     return dict(solvent=pcm) if kind == "pcm" else dict(solvent=pcm, embedding=Embedding(x, **pol))
 
 
-@pytest.mark.parametrize("kind", ["static", "polarizer", "pcm", "both"])
+@pytest.mark.parametrize("kind", ["static", "polarizer", "periodic", "pcm", "both"])
 def test_lagged_matches_every_cycle(kind):
     out = []
     for lagged in (False, True):

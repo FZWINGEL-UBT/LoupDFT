@@ -178,6 +178,28 @@ def water_integrity(symbols, positions, cell, n_solute, r_bond=1.25):
     return int((n_h != 2).sum()), free
 
 
+def solvent_components(a):
+    """[Component] of --solvent NAME[:mole fraction],... (a name or an .xyz with density) and --salt CAT:AN:molar,...;
+    None for plain water, which keeps the original box builder."""
+    if a.solvent == "water" and not a.salt:
+        return None
+    from loupdft.solvent_box import Component, ion_pair
+    from solv_nmr_timing import read_xyz
+    parts = []
+    for item in a.solvent.split(","):
+        name, _, x = item.partition(":")
+        kw = {"fraction": float(x)} if x else {}
+        if name.endswith(".xyz"):
+            s, p, meta = read_xyz(name)
+            parts.append(Component(s, p, density=float(meta["density"]), name=Path(name).stem, **kw))
+        else:
+            parts.append(Component.named(name, **kw))
+    for item in filter(None, (a.salt or "").split(",")):
+        cat, an, c = item.split(":")
+        parts += ion_pair(cat, an, float(c))
+    return parts
+
+
 def cmd_md(a):
     import numpy as np
     proto = PROTOCOLS[a.protocol]
@@ -195,6 +217,10 @@ def cmd_md(a):
           f"~{3 * n_w_est + len(sym)} atoms); protocol {a.protocol}: NPT {a.npt_ps} ps ({a.npt_model}) + NVT "
           f"equilibration {a.nvt_equil_ps} ps + NVT {a.nvt_ps} ps ({a.nvt_model}) at {a.dt_fs} fs = {steps} "
           f"steps; a frame every {a.sample_ps} ps -> {int(round(a.nvt_ps / a.sample_ps))} frames", flush=True)
+    parts = solvent_components(a)
+    if parts:
+        print("solvent: " + ", ".join(f"{c.name} " + (f"{c.molar:g} M" if c.molar else f"x={c.fraction:g}") for c in parts)
+              + " (the water count above does not apply)", flush=True)
     if a.dry_run:
         return
     if (d / "frames.npz").exists():
@@ -213,13 +239,19 @@ def cmd_md(a):
     from loupdft.qmml import SnapshotNMRConfig, SnapshotNMRPipeline
     spec = MoleculeSpec(name=name, formula=name, symbols=tuple(sym), positions=tuple(map(tuple, pos)),
                         charge=charge)
-    atoms, mol_ids, _ = build_solvated_water_box(spec, box_length_ang=box, seed=a.seed)
-    if a.density and a.npt_ps == 0:
+    charges = {}
+    if parts:
+        from loupdft.solvent_box import build_solvent_box, formula, solvent_charges
+        atoms, mol_ids = build_solvent_box(sym, pos, parts, box, charge=charge, seed=a.seed)
+        box, charges = float(atoms.cell.lengths()[0]), solvent_charges(parts)
+    else:
+        atoms, mol_ids, _ = build_solvated_water_box(spec, box_length_ang=box, seed=a.seed)
+    if not parts and a.density and a.npt_ps == 0:
         old, box = rescale_to_density(atoms, mol_ids, len(sym), a.density)
         print(f"no barostat: box {old:.2f} -> {box:.2f} A for water at {a.density} g/cm^3", flush=True)
     cfg = SnapshotNMRConfig(temperature_K=a.temperature, md_npt_model=a.npt_model, md_nvt_model=a.nvt_model)
     pipe = SnapshotNMRPipeline(cfg)
-    print(f"built {len(atoms)} atoms ({int(mol_ids.max())} waters); MD with {a.npt_model} / {a.nvt_model}",
+    print(f"built {len(atoms)} atoms ({int(mol_ids.max())} solvent molecules); MD with {a.npt_model} / {a.nvt_model}",
           flush=True)
     t0 = time.perf_counter()
     frames = pipe.generate_snapshots(atoms, npt_equil_ps=a.npt_ps, nvt_prod_ps=a.nvt_ps, dt_fs=a.dt_fs,
@@ -230,12 +262,24 @@ def cmd_md(a):
     C = np.stack([f.cell.array for f in frames])
     np.savez_compressed(d / "frames.npz", positions=P, cells=C)
     syms = atoms.get_chemical_symbols()
-    integ = [water_integrity(syms, P[k], C[k], len(sym)) for k in range(len(P))]
+    frame_ids = None
+    if parts:
+        from loupdft.solvent_box import broken_molecules, reassign_protons
+        ids = [mol_ids] * len(P)
+        if charges and any("H" in f for f in charges):   # acids: protons change molecules
+            ids = [reassign_protons(syms, P[k], C[k], mol_ids, len(sym)) for k in range(len(P))]
+            frame_ids = np.stack(ids)
+            np.savez_compressed(d / "frames.npz", positions=P, cells=C, mol_ids=frame_ids)
+        kinds = {formula(c.symbols) for c in parts}
+        integ = [(broken_molecules(syms, P[k], C[k], ids[k], kinds), 0) for k in range(len(P))]
+    else:
+        integ = [water_integrity(syms, P[k], C[k], len(sym)) for k in range(len(P))]
     worst = max(integ, key=lambda t: t[0] + t[1])
     meta = dict(solute=name, n_solute=len(sym), charge=charge, symbols=atoms.get_chemical_symbols(),
                 mol_ids=[int(x) for x in mol_ids], n_waters=int(mol_ids.max()), n_atoms=len(atoms), box_A=box,
                 r_drop=a.r_drop, temperature_K=a.temperature, npt_ps=a.npt_ps, nvt_ps=a.nvt_ps, dt_fs=a.dt_fs,
                 sample_ps=a.sample_ps, npt_model=a.npt_model, nvt_model=a.nvt_model, md_wall_s=wall,
+                solvent=a.solvent, salt=a.salt, solvent_charges=charges,
                 protocol=a.protocol, nvt_equil_ps=a.nvt_equil_ps, density=a.density,
                 broken_waters_max=max(t[0] for t in integ), free_h_max=max(t[1] for t in integ),
                 md_ns_per_day=(a.npt_ps + a.nvt_equil_ps + a.nvt_ps) / 1000 / (wall / 86400), n_frames=len(frames),
@@ -244,10 +288,10 @@ def cmd_md(a):
     print(f"MD done: {wall:.0f} s ({meta['md_ns_per_day']:.2f} ns/day incl. model load and relaxation), "
           f"{len(frames)} frames, final cell {meta['final_cell_A']}", flush=True)
     if worst[0] or worst[1]:
-        print(f"!! water not intact: up to {meta['broken_waters_max']} waters with != 2 H and {meta['free_h_max']} "
+        print(f"!! solvent not intact: up to {meta['broken_waters_max']} broken molecules and {meta['free_h_max']} "
               "free H per frame; do not use these frames", flush=True)
     else:
-        print("water intact in every frame (each O has 2 H, no free H)", flush=True)
+        print("solvent intact in every frame", flush=True)
 
 
 # ------------------------------------------------------------------------------------------------------ nmr
@@ -304,7 +348,10 @@ def cmd_nmr(a):
     meta = json.loads((d / "meta.json").read_text())
     fr = np.load(d / "frames.npz")
     P, C = fr["positions"], fr["cells"]
+    ids = fr["mol_ids"] if "mol_ids" in fr.files else None   # per frame, when protons move
     r_drop = a.r_drop if a.r_drop is not None else meta["r_drop"]
+    if a.periodic:
+        r_drop = None
     out = d / (a.tag or a.xc)
     out.mkdir(exist_ok=True)
     phys = physical_index(a.gpu)
@@ -323,16 +370,26 @@ def cmd_nmr(a):
     pauli = load_pauli(a.pauli)
     settings = dict(tag=a.tag or a.xc, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid=a.grid, level=a.level, r_drop=r_drop,
                     r_qm_shell=a.r_qm_shell, outer=a.outer, polar_model=a.polar_model, sigma=a.sigma,
-                    split=bool(a.split), pauli=pauli, lagged_hooks=bool(a.lagged_hooks), gpu=phys, warm_start=bool(a.warm_start),
+                    split=bool(a.split), pauli=pauli, projector=a.projector, shell_basis=a.shell_basis,
+                    outer_cavity=a.outer_cavity, outer_pad=a.outer_pad, periodic=bool(a.periodic),
+                    outer_solvent=a.outer_solvent,
+                    freeze_polarizer=bool(a.freeze_polarizer), lagged_hooks=bool(a.lagged_hooks), gpu=phys, warm_start=bool(a.warm_start),
                     adaptive_pcm=bool(a.adaptive_pcm), frames=a.frames,
                     host=os.uname().nodename, lib=os.environ["LOUPDFT_LIB"],
                     slurm_job=os.environ.get("SLURM_JOB_ID"))
     old = json.loads((out / "settings.json").read_text()) if (out / "settings.json").exists() else None
-    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli")
+    keys = ("xc", "basis", "auxbasis", "grid", "level", "r_drop", "r_qm_shell", "outer", "sigma", "split", "pauli", "projector", "shell_basis",
+            "outer_cavity", "outer_pad", "periodic", "outer_solvent")
     if old:                           # runs from before these options: MACE-POLAR-1 width, no split, no wall
         old.setdefault("sigma", 1.5)
         old.setdefault("split", False)
         old.setdefault("pauli", None)
+        old.setdefault("projector", None)
+        old.setdefault("shell_basis", None)
+        old.setdefault("periodic", False)
+        old.setdefault("outer_solvent", "water")
+        old.setdefault("outer_cavity", "qm")
+        old.setdefault("outer_pad", a.outer_pad)
     if old and any(old.get(k) != settings[k] for k in keys):
         sys.exit(f"{out} holds frames from other settings ({ {k: old.get(k) for k in keys} }); use another --dir "
                  "or delete it")
@@ -349,10 +406,14 @@ def cmd_nmr(a):
     classical = a.level in ("2c", "3b")
     cfg = SnapshotNMRConfig(level=lvl, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid_level=a.grid,
                             charge=meta["charge"], r_qm_shell=a.r_qm_shell, r_drop=r_drop,
-                            outer_solvent=None if a.outer == "none" else "water",
+                            outer_solvent=None if a.outer == "none" else a.outer_solvent,
                             outer_method="iefpcm" if a.outer == "none" else a.outer, polar_model=a.polar_model, smearing_sigma_ang=a.sigma,
                             **({"charge_split": True} if a.split else {}),
                             **({"pauli_wall_map": pauli} if pauli else {}),
+                            **({"freeze_polarizer": True} if a.freeze_polarizer else {}),
+                            periodic=a.periodic, outer_cavity=a.outer_cavity, outer_pad_ang=a.outer_pad,
+                            **({"projector": True, "projector_scale": a.projector} if a.projector else {}),
+                            solvent_charges=meta.get("solvent_charges") or None,
                             classical_charge_map=WATER_Q if classical else None,
                             classical_alpha_map=WATER_ALPHA if classical else None)
     pipe = SnapshotNMRPipeline(cfg)
@@ -363,7 +424,7 @@ def cmd_nmr(a):
             refs = {}
             for p in a.refs.split(","):
                 sm.phase = f"ref:{Path(p).stem}"
-                r = reference(a, a.xc, p, lambda: None if a.outer == "none" else ImplicitSolvent(method=a.outer, solvent="water"))
+                r = reference(a, a.xc, p, lambda: None if a.outer == "none" else ImplicitSolvent(method=a.outer, solvent=a.outer_solvent))
                 refs[Path(p).stem] = r
                 print(f"  reference {Path(p).stem}: {r['by_element']} ({r['wall_s']:.1f} s)", flush=True)
             write_json(out / "refs.json", refs)
@@ -399,8 +460,8 @@ def cmd_nmr(a):
             t0 = time.perf_counter()
             try:
                 sm.phase = f"{tag}:setup"
-                drop = unwrap_and_carve_droplet(positions=P[k], cell=C[k], species=syms, mol_ids=mids,
-                                                qm_mol_ids=(0,), r_qm_shell=a.r_qm_shell, r_drop=r_drop)
+                drop = unwrap_and_carve_droplet(positions=P[k], cell=C[k], species=syms,
+                                                mol_ids=mids if ids is None else ids[k], qm_mol_ids=(0,), r_qm_shell=a.r_qm_shell, r_drop=r_drop)
                 rot, warm = None, {"used": False}
                 if a.warm_start and prev is not None and list(drop.qm_species) == prev.species:
                     kb = kabsch_align(np.asarray(drop.qm_positions)[:n_sol], ref)
@@ -418,6 +479,8 @@ def cmd_nmr(a):
                     emb.polarizer = pol
                 objs = [o for o in (pol, emb, solv) if o is not None]
                 conv = max(1e-10, float(getattr(pol, "recommended_conv_tol_ha", 0.0))) if pol else 1e-10
+                if a.freeze_polarizer:
+                    conv = 1e-10
                 rec.update(n_qm_atoms=len(drop.qm_species), n_qm_waters=int(drop.n_qm_solvent_mols),
                            n_emb_atoms=len(drop.emb_species), n_emb_waters=int(drop.n_emb_mols),
                            n_outer_waters=int(drop.n_outer_mols), outer_continuum=bool(solv is not None),
@@ -437,7 +500,10 @@ def cmd_nmr(a):
                     warm["used"] = dm is not None
                     return dm
 
-                sigma, iso, mf = mn.shielding(drop.qm_species, drop.qm_positions, xc=a.xc, basis=a.basis,
+                basis = a.basis
+                if a.shell_basis:   # locally dense: the full basis on the solute only
+                    basis = [a.basis] * n_sol + [a.shell_basis] * (len(drop.qm_species) - n_sol)
+                sigma, iso, mf = mn.shielding(drop.qm_species, drop.qm_positions, xc=a.xc, basis=basis,
                                               auxbasis=a.auxbasis, grid_level=a.grid, charge=meta["charge"],
                                               device="native", conv_tol=conv, return_mf=True,
                                               scf_options=scf_opts, solvent=solv, embedding=emb,
@@ -661,6 +727,9 @@ def main():
     g = q.add_mutually_exclusive_group()
     g.add_argument("--solute", default="ala4", help="catalog molecule (benchmarks/solvation_nmr)")
     g.add_argument("--xyz", help="solute .xyz (line 2 JSON may give the charge)")
+    q.add_argument("--solvent", default="water", help="name[:mole fraction],... of loupdft.solvent_box.LIQUIDS, or an "
+                   ".xyz whose line 2 is JSON with the liquid's density in g/cm^3; e.g. cdcl3 or water:0.8,methanol:0.2")
+    q.add_argument("--salt", default="", help="cation:anion:mol/l,... e.g. H3O:ClO4:0.1 (loupdft.solvent_box.IONS)")
     q.add_argument("--r-drop", type=float, default=8.0, help="embedded shell radius the box is sized for (A)")
     q.add_argument("--box", type=float, default=0.0, help="cubic box edge (A); 0: 2 (radius + r_drop + 1)")
     q.add_argument("--protocol", default="npt-nvt", choices=sorted(PROTOCOLS),
@@ -694,8 +763,21 @@ def main():
     q.add_argument("--split", action="store_true",
                    help="2m/3a: each water atom's MACE-POLAR charge as point nucleus + Gaussian electron cloud "
                    "(charge penetration) instead of one Gaussian of --sigma")
+    q.add_argument("--periodic", action="store_true",
+                   help="embed the whole periodic box with Ewald electrostatics (needs --outer none; sets r_drop to all)")
+    q.add_argument("--outer-solvent", default="water", help="dielectric of the outer continuum")
     q.add_argument("--lagged-hooks", action="store_true",
                    help="SCF on the GPU; solvent and embedding potentials refreshed only when the density has moved")
+    q.add_argument("--outer-cavity", choices=("qm", "droplet"), default="qm",
+                   help="continuum cavity: around the QM atoms (overlaps the embedded waters) or around the droplet")
+    q.add_argument("--outer-pad", type=float, default=2.0,
+                   help="droplet cavity: sphere radius on the solute atoms = r_drop + this (Angstrom)")
+    q.add_argument("--shell-basis", default=None,
+                   help="basis of the QM-shell waters (default: --basis), for a locally dense basis on the solute")
+    q.add_argument("--freeze-polarizer", action="store_true",
+                   help="hold MACE's multipoles once the SCF reaches their noise floor and converge to 1e-10 Ha")
+    q.add_argument("--projector", type=float, nargs="?", const=1.0, default=None, metavar="SCALE",
+                   help="exchange repulsion from the embedded waters' frozen occupied orbitals (projector.py)")
     q.add_argument("--pauli", default=None,
                    help="JSON file {element: [A_Ha, beta_Bohr^-2]} (e.g. from tools/fit_pauli_wall.py): a local "
                    "Gaussian exchange-repulsion wall on each embedded atom (2m, 3a, 3b, 2c)")

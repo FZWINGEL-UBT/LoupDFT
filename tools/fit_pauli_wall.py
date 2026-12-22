@@ -13,7 +13,7 @@ over an O...O scan (2.7-3.5 A) with the QM water as H-bond donor (its H on the e
 acceptor (an embedded H on the QM O: fixes the H wall); all three QM atoms, residuals scaled by 0.5 ppm (H) and
 5 ppm (O). Fit in log(A), log(beta) with scipy least_squares. The charge model is the one the wall will be used with
 (--split, or --sigma): fit once per model. Same functional / basis / grid as the production runs. Nothing from the
-ala4 frames enters the fit, so the md_nmr_951389 comparison stays an independent test.
+ala4 frames enters the fit, so a comparison on them stays an independent test.
 
     python tools/fit_pauli_wall.py --split --out pauli_split.json --gpu 0
     python tools/fit_pauli_wall.py --sigma 0.7 --out pauli_s07.json --gpu 1
