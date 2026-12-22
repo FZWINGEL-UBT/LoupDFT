@@ -191,3 +191,75 @@ def test_frozen_polarizer_reaches_tight_convergence(split):
         emb.close()
     assert abs(out[True][0] - out[False][0]) < 1e-5
     assert np.max(np.abs(out[True][1] - out[False][1])) < 1e-4
+
+
+def _born_solve(cavity=None, embedding=None, mol=None, dm=None):
+    from types import SimpleNamespace
+
+    from loupdft.solvation import ImplicitSolvent
+
+    sol = ImplicitSolvent(method="iefpcm", solvent="water", cavity=cavity, embedding=embedding)
+    sol.bind(SimpleNamespace(mol=mol))
+    out = sol.energy_vmat(dm)
+    q = sol._engine.pcm_get_state(sol._npts)[0]
+    sol.close()
+    return out[0], np.array(out[1]), np.array(q)
+
+
+def test_droplet_cavity_atoms_as_centers_is_the_solute_cavity():
+    from loupdft.solvation import ImplicitSolvent
+
+    mol = _water_mol(basis=BASIS)
+    dm = mol.RHF().run().make_rdm1()
+    radii = ImplicitSolvent(method="iefpcm")._resolve_radii_bohr(mol)
+    e0, v0, _ = _born_solve(mol=mol, dm=dm)
+    e1, v1, _ = _born_solve(cavity=(mol.atom_coords(), radii), mol=mol, dm=dm)
+    assert abs(e0 - e1) < 1e-10 and np.max(np.abs(v0 - v1)) < 1e-10
+
+
+def test_droplet_cavity_sees_embedded_multipoles():
+    """One sphere: an embedded point charge of -1 at its center cancels the reaction field of a +1 ion there, a
+    charge of +1 doubles it (Born), and a dipole adds the Onsager reaction field -2 (eps-1)/(2 eps+1) p / R^3."""
+    mol = gto.M(atom="He 0 0 0", charge=1, spin=1, basis="sto-3g", unit="Bohr", verbose=0)
+    s = mol.intor("int1e_ovlp")
+    dm = 1.0 / s                                    # one electron, total charge +1
+    r, eps = 12.0, 78.3553
+    cav = (np.zeros((1, 3)), np.array([r]))
+    born = -0.5 * (1.0 - 1.0 / eps) / r
+    e0, v0, _ = _born_solve(cavity=cav, mol=mol, dm=dm)
+    assert abs(e0 - born) < 3e-3 * abs(born)
+    for q, fac in ((-1.0, 0.0), (1.0, 2.0)):
+        emb = Embedding(np.zeros((1, 3)), charges=np.array([q]), alphas=np.array([1.0]))
+        e, v, _ = _born_solve(cavity=cav, embedding=emb, mol=mol, dm=dm)
+        assert abs(e - fac ** 2 * e0) < 1e-6
+        assert np.max(np.abs(v - fac * v0)) < 1e-6
+    # field of the reaction to an embedded dipole, read off as the change of <r> coupling of an s-p basis
+    mol2 = gto.M(atom="He 0 0 0", basis={"He": [[0, [0.8, 1.0]], [1, [0.8, 1.0]]]}, unit="Bohr", verbose=0)
+    dm2 = np.zeros((4, 4))
+    dm2[0, 0] = 2.0
+    p = np.array([[0.0, 0.0, 0.7]])
+    emb = Embedding(np.zeros((1, 3)), charges=np.zeros(1), dipoles=p, alphas=np.array([1.0]))
+    v = _born_solve(cavity=cav, embedding=emb, mol=mol2, dm=dm2)[1]
+    field = 2.0 * (eps - 1.0) / (2.0 * eps + 1.0) * p[0, 2] / r ** 3
+    want = field * mol2.intor("int1e_r")[2]         # electron (-1) in the potential -field . r
+    assert np.max(np.abs(v[0, 1:] - want[0, 1:])) < 1e-2 * np.max(np.abs(want))
+
+
+def test_shielding_per_atom_basis():
+    """One basis name per atom: all equal gives the plain result; mixed names give PySCF's energy of that basis."""
+    import loupdft.molecular_nmr as mn
+
+    x = np.vstack([_water_mol(basis=BASIS).atom_coords(), WATERS[0]]) * 0.52917721092
+    kw = dict(xc="pbe0", device="native", conv_tol=1e-10, scf_options={"verbose": False}, return_mf=True)
+    out = []
+    for basis in ("pcSseg-1", ["pcSseg-1"] * 6, ["pcSseg-1"] * 3 + ["6-31g"] * 3):
+        _, iso, mf = mn.shielding(list("OHHOHH"), x, basis=basis, **kw)
+        out.append((np.asarray(iso), mf.e_tot))
+        mf.close()
+    assert np.max(np.abs(out[0][0] - out[1][0])) < 1e-6
+    mol = gto.M(atom=list(zip(["O", "H", "H", "O1", "H1", "H1"], x)), verbose=0,
+                basis={"O": "pcSseg-1", "H": "pcSseg-1", "O1": "6-31g", "H1": "6-31g"})
+    ref = mol.RKS(xc="pbe0").density_fit(auxbasis="def2-universal-jkfit").run(conv_tol=1e-10)
+    assert abs(out[2][1] - ref.e_tot) < 2e-5
+    with pytest.raises(ValueError):
+        mn.shielding(list("OHHOHH"), x, basis=["pcSseg-1"] * 5, **kw)

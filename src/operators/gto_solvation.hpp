@@ -84,6 +84,9 @@ class GtoPcm {
 
   // Solves PCM equations for symmetric density d_dm_sph (device nao x nao), computes solvation energy E_PCM,
   // and writes the symmetric Fock reaction-field matrix to d_v_out (device nao x nao).
+  // Fixed external Gaussian charges and dipoles (host arrays; dipoles, zetas nullable) that polarize the continuum
+  // together with the solute's density. Replaces the previous set; nsites = 0 removes it.
+  void set_sites(int nsites, const double* coords, const double* charges, const double* dipoles, const double* zetas);
   double solve(const ExtBasis& orb, const ExtPairs& pairs, const double* rys, const double* d_dm_sph, double* d_v_out,
                double tol = 1e-12, int max_iter = 200);
 
@@ -146,6 +149,7 @@ class GtoPcm {
   int* d_owner_ = nullptr;       // npts (QM atom index)
 
   // Persistent state across SCF iterations (for warm starts, GIAO, and gradients)
+  double* d_v_ext_ = nullptr;   // potential of the external sites on the surface (set_sites), or null
   double* d_v_nuc_ = nullptr;  // npts
   double* d_phi_ = nullptr;    // npts
   double* d_q_ = nullptr;      // npts

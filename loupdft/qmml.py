@@ -1025,6 +1025,10 @@ class SnapshotNMRConfig:
     split_cloud_sigma_ang: Optional[Dict[str, float]] = None
     # Exchange repulsion from the embedded waters' frozen occupied orbitals (projector.py) instead of the fitted wall
     projector: bool = False
+    # Outer continuum: "qm" = cavity on the QM atoms (the continuum overlaps the embedded waters and does not see
+    # them); "droplet" = spheres of r_drop + outer_pad_ang on the solute atoms, polarized by the embedded multipoles too
+    outer_cavity: str = "qm"
+    outer_pad_ang: float = 2.0
     projector_scale: float = 1.0
     projector_basis: Optional[str] = None   # None: the QM basis
     # Level 3A: converge the last SCF cycles with MACE-POLAR's multipoles held (see Embedding.freeze_polarizer)
@@ -1282,6 +1286,15 @@ class SnapshotNMRPipeline:
                 emb_obj.projector, emb_obj._proj_index = water_projector(
                     droplet.emb_species, coords_bohr, droplet.emb_mol_ids, xc=cfg.xc,
                     basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
+        if cfg.outer_cavity == "droplet" and solvent_obj is not None and emb_obj is not None:
+            if cfg.r_drop is None:
+                raise ValueError("outer_cavity='droplet' needs r_drop")
+            centers = np.asarray(droplet.qm_positions)[:len(droplet.solute_indices)] * ANG_TO_BOHR
+            solvent_obj = ImplicitSolvent(
+                method=cfg.outer_method, solvent=cfg.outer_solvent or "water", eps=cfg.outer_eps, embedding=emb_obj,
+                cavity=(centers, np.full(len(centers), (cfg.r_drop + cfg.outer_pad_ang) * ANG_TO_BOHR)))
+        elif cfg.outer_cavity not in ("qm", "droplet"):
+            raise ValueError(f"outer_cavity must be 'qm' or 'droplet', got {cfg.outer_cavity!r}")
         return solvent_obj, emb_obj, polarizer_obj
 
     def evaluate_snapshot(

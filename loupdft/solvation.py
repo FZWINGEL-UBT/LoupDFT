@@ -234,6 +234,8 @@ def _solv_lib():
 
     L.ldft_solv_pcm_setup.argtypes = [vp, ci, dp, dp, dp, ci, dp, dp, cd, ci, cd, ci, ip]
     L.ldft_solv_pcm_setup.restype = ci
+    L.ldft_solv_pcm_set_sites.argtypes = [vp, ci, dp, dp, dp, dp]
+    L.ldft_solv_pcm_set_sites.restype = ci
     L.ldft_solv_pcm_solve.argtypes = [vp, dp, cd, ci, dp, dp, ip, dp]
     L.ldft_solv_pcm_solve.restype = ci
     L.ldft_solv_pcm_giao_h1.argtypes = [vp, dp]
@@ -654,6 +656,12 @@ class SolvEngine:
             ctypes.c_double(xi_leb), method_id, ctypes.c_double(eps), swig_mode, ctypes.byref(npts),
         ))
         return int(npts.value)
+
+    def pcm_set_sites(self, coords, charges=None, dipoles=None, zetas=None) -> None:
+        """External multipoles that polarize the continuum together with the solute (loupdft_solv.h)."""
+        coords = np.asarray(coords, dtype=np.float64).reshape(-1, 3)
+        keep = [_dp(a) if a is not None else (None, None) for a in (coords, charges, dipoles, zetas)]
+        check(_solv_lib().ldft_solv_pcm_set_sites(self._h, len(coords), *(k[1] for k in keep)))
 
     def pcm_solve(self, dm: np.ndarray, tol: float = 1e-12, max_iter: int = 200):
         kd, pd = _dp(dm)
@@ -1308,11 +1316,22 @@ class ImplicitSolvent:
                  lebedev_order: Optional[int] = None, lmax: int = 6, eta: float = 0.1,
                  swig_mode: str = "swig", tol: float = 1e-12, max_iter: int = 200,
                  solvent_descriptors: Optional[Sequence[float]] = None, grid_level: Optional[int] = None,
-                 adaptive_tol: bool = False, tol_loose: float = 1e-6, tol_ratio: float = 1e-3):
+                 adaptive_tol: bool = False, tol_loose: float = 1e-6, tol_ratio: float = 1e-3,
+                 cavity=None, embedding=None):
+        """cavity: (centers (n, 3), radii (n,)) in Bohr instead of the solute's own atomic spheres, for a solute
+        inside a droplet of embedded solvent: the continuum then starts at the droplet's edge rather than on top of
+        the embedded molecules. embedding: the Embedding of that droplet; its current multipoles polarize the
+        continuum too. Both for the SwIG PCM methods (not SMD, ddCOSMO, ddPCM), without nuclear gradients. The
+        continuum's field does not act back on a polarizer (its molecules see the solute and each other only)."""
         mkey = re.sub(r"[^a-z]", "", method.strip().lower())
         if mkey not in ("cpcm", "cosmo", "iefpcm", "ssvpe", "smd", "ddcosmo", "ddpcm"):
             raise ValueError(f"Unknown implicit solvent method {method!r}")
         self.method = mkey
+        if (cavity is not None or embedding is not None) and mkey not in self._PCM_METHODS:
+            raise NotImplementedError(f"cavity / embedding are not available for {mkey}")
+        self.cavity = None if cavity is None else (np.array(cavity[0], dtype=np.float64).reshape(-1, 3),
+                                                   np.array(cavity[1], dtype=np.float64).ravel())
+        self.embedding = embedding
         self.solvent_name, desc = resolve_solvent(solvent) if solvent else ("water", SOLVENT_DB["water"])
         if solvent_descriptors is not None:
             if len(solvent_descriptors) == 8:
@@ -1428,7 +1447,7 @@ class ImplicitSolvent:
 
         atom_coords = mol.atom_coords()
         atom_charges = np.asarray(mol.atom_charges(), dtype=np.float64)
-        atom_radii = self._resolve_radii_bohr(mol)
+        atom_radii = self._resolve_radii_bohr(mol) if self.cavity is None else None
 
         if self.method in ("ddcosmo", "ddpcm"):
             order = 17 if self.lebedev_order is None else int(self.lebedev_order)
@@ -1467,6 +1486,9 @@ class ImplicitSolvent:
             leb_w = np.ascontiguousarray(leb[:, 3] * (4.0 * np.pi), dtype=np.float64)
             xi_leb = _SWIG_XI[nleb]
             pcm_id = 2 if self.method == "smd" else self._PCM_METHODS[self.method]
+            if self.cavity is not None:   # the nuclei come in through _update_sites
+                atom_coords, atom_radii = self.cavity
+                atom_charges = np.zeros(len(atom_radii))
             self._npts = self._engine.pcm_setup(
                 atom_coords, atom_charges, atom_radii, leb_xyz, leb_w, xi_leb,
                 pcm_id, self.eps, self.swig_mode,
@@ -1517,6 +1539,7 @@ class ImplicitSolvent:
         dm = np.ascontiguousarray(dm_tot, dtype=np.float64)
         tol = self._solve_tol(dm, is_final)
         self.last_tol = tol
+        self._update_sites()
         if self.method in ("ddcosmo", "ddpcm"):
             e_el, v, it, res = self._engine.ddcosmo_solve(dm, tol=tol, max_iter=self.max_iter)
         else:
@@ -1528,6 +1551,22 @@ class ImplicitSolvent:
         self.last_res = res
         self.total_iters += int(it)
         return self.e_tot, v
+
+    def _update_sites(self) -> None:
+        """Hand the potential sources that are not in the density to the engine: the nuclei when the cavity is not
+        made of them, and the embedded solvent's current multipoles."""
+        parts = []
+        if self.cavity is not None:
+            mol = self._engine.mol
+            parts.append((mol.atom_coords(), np.asarray(mol.atom_charges(), dtype=np.float64), None, None))
+        if self.embedding is not None:
+            parts += self.embedding.current_sites()
+        if not parts:
+            return
+        n = [len(p[0]) for p in parts]
+        cols = [np.concatenate([np.zeros(shape(k)) if p[j] is None else p[j] for k, p in zip(n, parts)])
+                for j, shape in ((1, lambda k: k), (2, lambda k: (k, 3)), (3, lambda k: k))]
+        self._engine.pcm_set_sites(np.concatenate([p[0] for p in parts]), *cols)
 
     def giao_h1(self, dm_tot: np.ndarray) -> np.ndarray:
         if self._engine is None:
@@ -1542,6 +1581,8 @@ class ImplicitSolvent:
         return None
 
     def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, None]:
+        if self.cavity is not None or self.embedding is not None:
+            raise NotImplementedError("nuclear gradients with a droplet cavity")
         if self._engine is None:
             self.bind(mf)
         dm = _dm_total(mf) if dm is None else np.ascontiguousarray(dm, dtype=np.float64)
@@ -1928,6 +1969,21 @@ class Embedding:
                 self._v_pauli = None
                 self._pauli_in_static = True
         return self
+
+    def current_sites(self) -> list:
+        """[(coords, charges, dipoles, zetas)] of the multipoles as last used in V_ext; empty before the first use."""
+        if self.polarizer is not None:
+            if self._last_charges is None:
+                return []
+            if self._last_fock_dphi is not None or self._last_fock_dgrad is not None:
+                raise NotImplementedError("a droplet cavity with a variational polarizer")
+            z = self.zetas
+            if z is None and len(self._last_sigmas) > 0 and self._last_sigmas[0] > 0.0:
+                z = np.full(len(self.coords), 1.0 / (math.sqrt(2.0) * self._last_sigmas[0]))
+            return [self._phys_sites(z)]
+        if self.polarizabilities is not None:
+            raise NotImplementedError("a droplet cavity with induced-dipole embedding")
+        return [(self.coords, q, p, z) for q, p, z in self._site_parts() if q is not None or p is not None]
 
     def _phys_sites(self, z_phys):
         """(coords, charges, dipoles, zetas) carrying the physical-mode polarizer multipoles into V_ext."""

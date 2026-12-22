@@ -1141,6 +1141,7 @@ void GtoPcm::free_buffers() {
   dev_free(d_k_inv_);
   dev_free(d_owner_);
   dev_free(d_v_nuc_);
+  dev_free(d_v_ext_);
   dev_free(d_phi_);
   dev_free(d_q_);
   dev_free(d_y_adj_);
@@ -1292,6 +1293,47 @@ void GtoPcm::setup(int natm, const double* atom_coords, const double* atom_charg
     }
     vn[i] = s;
   });
+}
+
+void GtoPcm::set_sites(int nsites, const double* coords, const double* charges, const double* dipoles,
+                       const double* zetas) {
+  LDFT_REQUIRE(npts_ > 0, "GtoPcm::set_sites: call setup() first");
+  if (nsites <= 0) {
+    dev_.sync();
+    dev_free(d_v_ext_);
+    return;
+  }
+  if (!d_v_ext_) d_v_ext_ = dev_alloc<double>(npts_);
+  ArenaScope sc(dev_.arena());
+  const auto up = [&](const double* host, i64 n) -> const double* {
+    if (!host) return nullptr;
+    double* d = dev_.arena().alloc<double>(n);
+    dev_.upload(d, host, static_cast<std::size_t>(n) * sizeof(double));
+    return d;
+  };
+  const double *x = up(coords, 3LL * nsites), *q = up(charges, nsites), *p = up(dipoles, 3LL * nsites),
+               *za = up(zetas, nsites), *c = d_coords_, *zt = d_zetas_;
+  // v_i = sum_a (q_a + p_a . grad_a) erf(z r) / r with 1 / z^2 = 1 / zeta_i^2 + 1 / zeta_a^2 (zeta_a = 0: point site)
+  reduce_rows(dev_, npts_, nsites, [=] __device__(i64 i, i64 a) {
+    const double dx = c[3 * i] - x[3 * a], dy = c[3 * i + 1] - x[3 * a + 1], dz = c[3 * i + 2] - x[3 * a + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double zi = zt[i], zs = za ? za[a] : 0.0;
+    const double z = zs > 0.0 ? zi * zs / sqrt(zi * zi + zs * zs) : zi;
+    const double zz2 = z * z * r2;
+    double f, g;  // erf(z r) / r and -(d/dr of it) / r
+    if (zz2 < 1e-4) {
+      f = 2.0 * kInvSqrtPi * z * (1.0 - zz2 / 3.0 + zz2 * zz2 / 10.0);
+      g = 4.0 * kInvSqrtPi * z * z * z * (1.0 / 3.0 - zz2 / 5.0 + zz2 * zz2 / 14.0);
+    } else {
+      const double r = sqrt(r2);
+      f = erf(z * r) / r;
+      g = (f - 2.0 * kInvSqrtPi * z * exp(-zz2)) / r2;
+    }
+    double v = q ? q[a] * f : 0.0;
+    if (p) v += (p[3 * a] * dx + p[3 * a + 1] * dy + p[3 * a + 2] * dz) * g;
+    return v;
+  }, d_v_ext_);
+  dev_.sync();
 }
 
 void GtoPcm::apply_S(const double* x, double* y) const {
@@ -1537,7 +1579,8 @@ double GtoPcm::solve(const ExtBasis& orb, const ExtPairs& pairs, const double* r
   ext1e_phi_field(dev_, orb, pairs, rys, d_dm_sph, d_coords_, d_zetas_, n, v_elec, nullptr, nullptr);
   const double* vn = d_v_nuc_;
   double* phi = d_phi_;
-  parallel_for(dev_, n, [=] __device__(i64 i) { phi[i] = vn[i] + v_elec[i]; });
+  const double* vx = d_v_ext_;
+  parallel_for(dev_, n, [=] __device__(i64 i) { phi[i] = vn[i] + v_elec[i] + (vx ? vx[i] : 0.0); });
 
   // 2. Solve K q = R phi and K^T y = phi
   apply_R(phi, rhs, false);

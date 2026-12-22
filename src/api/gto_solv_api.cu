@@ -400,6 +400,15 @@ int ldft_solv_pcm_setup(ldft_solv* h, int natm, const double* atom_coords, const
   });
 }
 
+int ldft_solv_pcm_set_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                            const double* dipoles, const double* zetas) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(h && h->pcm, "ldft_solv_pcm_set_sites: PCM not initialized");
+    LDFT_REQUIRE(nsites <= 0 || coords, "ldft_solv_pcm_set_sites: null coordinates");
+    h->pcm->set_sites(nsites, coords, charges, dipoles, zetas);
+  });
+}
+
 int ldft_solv_pcm_solve(ldft_solv* h, const double* dm, double tol, int max_iter, double* e_out, double* v_out,
                         int* iters_out, double* res_out) {
   return ldft::guarded([&] {

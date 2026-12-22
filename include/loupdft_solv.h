@@ -107,6 +107,11 @@ int ldft_solv_pcm_setup(ldft_solv* h, int natm, const double* atom_coords, const
                         const double* atom_radii, int nleb, const double* leb_xyz, const double* leb_w, double xi_leb,
                         int method, double eps, int swig_mode, int* npts_out);
 
+/* External Gaussian charges and dipoles (each nullable; zetas NULL or 0: point sites) that polarize the continuum with
+ * the solute, e.g. embedded solvent inside the cavity. Kept until replaced or until the next setup. */
+int ldft_solv_pcm_set_sites(ldft_solv* h, int nsites, const double* coords, const double* charges,
+                            const double* dipoles, const double* zetas);
+
 int ldft_solv_pcm_solve(ldft_solv* h, const double* dm, double tol, int max_iter, double* e_out, double* v_out,
                         int* iters_out, double* res_out);
 
