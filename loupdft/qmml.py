@@ -90,34 +90,20 @@ _DEFAULT_ISOTROPIC_ALPHA_BOHR3: Dict[str, float] = {
     "F": 3.760, "Si": 24.0, "P": 18.0, "S": 19.60, "Cl": 14.70,
 }
 
-# Nucleus + electron-cloud split of MACE-POLAR charges (SnapshotNMRConfig.charge_split): valence nuclear charge
-# and the width of a Gaussian with the second moment of the valence Slater orbital,
-#   <r^2> = n (n + 1/2) (n + 1) / zeta^2,  sigma = sqrt(<r^2> / 3)   (Bohr),
-# with valence exponents of Clementi & Raimondi, J. Chem. Phys. 38, 2686 (1963) (np shell), and zeta_H = 1.24 (the
-# molecular H 1s exponent of STO-3G, Hehre, Stewart & Pople, J. Chem. Phys. 51, 2657 (1969)).
-# Gives sigma(H) 0.43 A, C 0.75 A, N 0.62 A, O 0.53 A.
-_VALENCE_Z: Dict[str, float] = {"H": 1.0, "C": 4.0, "N": 5.0, "O": 6.0, "F": 7.0, "P": 5.0, "S": 6.0, "Cl": 7.0}
-_VALENCE_SLATER: Dict[str, Tuple[int, float]] = {
-    "H": (1, 1.24), "C": (2, 1.5679), "N": (2, 1.9170), "O": (2, 2.2266), "F": (2, 2.5500),
-    "P": (3, 1.6288), "S": (3, 1.8273), "Cl": (3, 2.0387),
-}
-
 
 def split_cloud_sigma_bohr(element: str) -> float:
-    """Electron-cloud Gaussian width (Bohr) for the nucleus + cloud split of an atom's charge."""
-    n, z = _VALENCE_SLATER[element]
-    return math.sqrt(n * (n + 0.5) * (n + 1.0) / (z * z) / 3.0)
+    """Electron-cloud Gaussian width (Bohr), as in solvation.nucleus_cloud_params."""
+    from .solvation import nc_cloud_sigma_bohr
+    return nc_cloud_sigma_bohr(element)
 
 
 def _split_params(species: Sequence[str], sigma_override_ang: Optional[Dict[str, float]] = None):
     """(z_val (N,), cloud_sigma (N,) Bohr) per atom; sigma_override_ang: {element: sigma (A)}."""
-    ov = sigma_override_ang or {}
-    missing = sorted({e for e in species if e not in _VALENCE_Z or (e not in _VALENCE_SLATER and e not in ov)})
+    from .solvation import NC_ZVAL, _cloud_widths
+    missing = sorted(set(species) - NC_ZVAL.keys())
     if missing:
-        raise ValueError(f"charge_split has no valence data for {missing}; give split_cloud_sigma_ang")
-    zv = np.array([_VALENCE_Z[e] for e in species], dtype=np.float64)
-    cs = np.array([float(ov[e]) * ANG_TO_BOHR if e in ov else split_cloud_sigma_bohr(e) for e in species])
-    return zv, cs
+        raise ValueError(f"charge_split has no valence data for {missing}")
+    return _cloud_widths(species, sigma_ang=sigma_override_ang)
 
 
 def _pauli_wall_arrays(species: Sequence[str], wall_map: Optional[Dict[str, Any]]):
@@ -855,10 +841,12 @@ class PolarMacePolarizer:
         # 3. Evaluate MACE-POLAR-1 with external field
         self.ff.set_external_field(phi_in_v, grad_v_a, hess_v_a2)
         e_ev_raw, f_ev_a_raw, _ = self.ff.evaluate(self.solvent_atoms)
-        qp = np.asarray(self.ff.get_charges(), dtype=np.float64)  # (N, 4): (q, px, py, pz)
+        qp = _polar_multipoles(self.ff, n)
         dphi_raw_e, dgrad_raw_e_a = self.ff.get_external_field_adjoint()
         dphi_raw_e = np.asarray(dphi_raw_e, dtype=np.float64)
         dgrad_raw_e_a = np.asarray(dgrad_raw_e_a, dtype=np.float64)
+        if dphi_raw_e.shape != (n, 2) or dgrad_raw_e_a.shape != (n, 2, 3):
+            raise ValueError(f"expected external-field adjoints of shape {(n, 2)} and {(n, 2, 3)}")
 
         q_e = qp[:, 0].copy()
         p_e_a = qp[:, 1:4].copy()
@@ -962,6 +950,13 @@ def _classical_charges_and_alphas(
     return q, a
 
 
+def _polar_multipoles(ff, n):
+    qp = np.asarray(ff.get_charges(), dtype=np.float64)
+    if qp.shape != (n, 4):
+        raise ValueError(f"expected (q, px, py, pz) of shape {(n, 4)}, got {qp.shape}")
+    return qp
+
+
 def _oneshot_polar_mace_multipoles(
     ff: Any,
     species: Sequence[str],
@@ -974,7 +969,7 @@ def _oneshot_polar_mace_multipoles(
     if hasattr(ff, "clear_external_field"):
         ff.clear_external_field()
     ff.evaluate(atoms)
-    qp = np.asarray(ff.get_charges(), dtype=np.float64)
+    qp = _polar_multipoles(ff, len(species))
     return qp[:, 0].copy(), qp[:, 1:4].copy() * ANG_TO_BOHR
 
 
@@ -1098,10 +1093,14 @@ class SnapshotNMRPipeline:
         self.level = aliases[lvl]
         self._polar_ff = polar_ff
 
-    def _get_polar_ff(self):
+    def _get_polar_ff(self, solvent_charge):
         if self._polar_ff is None:
             import loupmd as lm  # strictly lazy import
-            self._polar_ff = lm.load(self.config.polar_model)
+            # Set the charge of the *solvent* model only for explicitly declared ions.
+            # Do not silently charge water to cancel an ionic solute. Exported models
+            # may have a baked-in charge, so check the returned multipoles as well.
+            opts = {"charge": int(solvent_charge)} if solvent_charge else {}
+            self._polar_ff = lm.load(self.config.polar_model, **opts)
         return self._polar_ff
 
     def generate_snapshots(
@@ -1228,14 +1227,19 @@ class SnapshotNMRPipeline:
                     eps=cfg.outer_eps,
                 )
 
+        net = 0
         if cfg.solvent_charges and len(droplet.emb_indices) > 0:
             from .solvent_box import formula
             sp = np.asarray(droplet.emb_species)
             net = sum(cfg.solvent_charges.get(formula(sp[droplet.emb_mol_ids == m]), 0)
                       for m in np.unique(droplet.emb_mol_ids))
-            if net + (cfg.charge if cfg.periodic else 0):
+            if net and not cfg.periodic:
                 raise ValueError(f"the embedded solvent has net charge {net:+d}: the carving separated ion pairs. "
                                  "Use the periodic preset, which keeps the whole neutral box")
+            if cfg.periodic and self._polar_ff is None and (self.level == "3a" or
+                    (self.level == "2" and cfg.classical_charge_map is None)):
+                from .periodic_images import _require_neutral
+                _require_neutral(cfg.charge, net)
         emb_obj = None
         polarizer_obj = None
         if self.level in ("2", "3a", "3b") and len(droplet.emb_indices) > 0:
@@ -1258,11 +1262,14 @@ class SnapshotNMRPipeline:
                         else float(cfg.classical_smearing_sigma_ang) * ANG_TO_BOHR
                     )
                 else:
-                    ff = self._get_polar_ff()
+                    ff = self._get_polar_ff(net)
                     q_e, dip_bohr = _oneshot_polar_mace_multipoles(
-                        ff, droplet.emb_species, droplet.emb_positions
+                        ff, droplet.emb_species, droplet.emb_positions, cell_ang=droplet.cell if cfg.periodic else None
                     )
                     sig_l2 = sigma_bohr
+                if cfg.periodic:
+                    from .periodic_images import _require_neutral
+                    _require_neutral(cfg.charge, q_e)
                 if split is not None:
                     from .solvation import split_sites
                     c2, q2, p2, z2 = split_sites(coords_bohr, q_e, dip_bohr, split[0], cloud_sigma=split[1])
@@ -1282,7 +1289,7 @@ class SnapshotNMRPipeline:
                         pauli_wall=wall,
                     )
             elif self.level == "3a":
-                ff = self._get_polar_ff()
+                ff = self._get_polar_ff(net)
                 polarizer_obj = PolarMacePolarizer(
                     ff,
                     solvent_species=droplet.emb_species,
@@ -1296,9 +1303,8 @@ class SnapshotNMRPipeline:
                 # against a QM first shell (r_qm_shell). The probe fields fed to the model keep sigmas_bohr.
                 emb_obj = Embedding(
                     coords=coords_bohr,
-                    charges=np.zeros(len(droplet.emb_indices), dtype=np.float64),
                     polarizer=polarizer_obj,
-                    smearing_sigma=sigma_bohr,
+                    smearing_sigma=sigma_bohr if split is None else None,
                     r_cut=r_cut_bohr,
                     pauli_wall=wall,
                     split=split,
@@ -2066,24 +2072,19 @@ class CoupledQMMLMD:
             )
             try:
                 e_qm_ha, grad_pair, _ = self._eval_qm_scf_and_grad(qm_pos, embedding=emb, return_mm=True)
-                g_qm_au, g_mm_au = grad_pair
+                g_qm_au, _ = grad_pair
                 if pmode == "variational":
-                    # Locked #19: e_qm_ha ALREADY includes E_ML(E; phi_QM); g_mm_au = -last_mm_forces_au()
+                    # The SCF already includes E_ML(E; phi_QM).
                     e_tot_ev += e_qm_ha * HA_TO_EV
-                    forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
                 else:
-                    # Physical (ablation without g_ext Fock adjoint): e_qm_ha holds E_QM_vac + E_direct;
-                    # use exact MACE energy/forces for solvent + E_QM_vac (no double-counting E_direct)
+                    # Physical ablation: replace the fixed-multipole direct energy with
+                    # the ML energy. Its solvent force is not Embedding.grad's partial derivative.
                     e_ml_ha = self._polarizer.last_energy_ha
                     e_dir_ha = self._polarizer.last_e_direct_ha
                     assert e_ml_ha is not None and e_dir_ha is not None
                     e_tot_ev += (e_qm_ha + (e_ml_ha - e_dir_ha)) * HA_TO_EV
-                    forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    if g_mm_au is not None:
-                        forces[self.env_idx] -= np.asarray(g_mm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
-                    else:
-                        forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
+                forces[self.qm_idx] -= np.asarray(g_qm_au, dtype=np.float64) * HA_BOHR_TO_EV_ANG
+                forces[self.env_idx] += self._polarizer.last_mm_forces_au() * HA_BOHR_TO_EV_ANG
             finally:
                 if hasattr(emb, "close"):
                     emb.close()

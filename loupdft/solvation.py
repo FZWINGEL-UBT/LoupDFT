@@ -272,6 +272,23 @@ def _solv_lib():
     return L
 
 
+def _check_shape(name, a, shape):
+    if a is not None and np.shape(a) != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {np.shape(a)}")
+
+
+def _check_sites(n, charges, dipoles, zetas, pauli_amps=None, pauli_betas=None, zval=None):
+    """The native interface gets just one site count for every buffer."""
+    _check_shape("charges", charges, (n,))
+    _check_shape("dipoles", dipoles, (n, 3))
+    _check_shape("zetas", zetas, (n,))
+    _check_shape("zval", zval, (n,))
+    if (pauli_amps is None) != (pauli_betas is None):
+        raise ValueError("pauli_amps and pauli_betas must be supplied together")
+    _check_shape("pauli_amps", pauli_amps, (n,))
+    _check_shape("pauli_betas", pauli_betas, (n,))
+
+
 def _dp(arr: Optional[np.ndarray]):
     if arr is None:
         return None
@@ -424,6 +441,7 @@ class SolvEngine:
         Gaussian cloud (charges - zval, exponent zetas) carrying the dipole and the wall; charges = total charge."""
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
+        _check_sites(n, charges, dipoles, zetas, pauli_amps, pauli_betas, zval)
         v = np.zeros((self.nao, self.nao), dtype=np.float64)
         if n == 0:
             return v
@@ -449,6 +467,8 @@ class SolvEngine:
                       need_phi: bool = True, need_field: bool = False, need_hess: bool = False):
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
+        _check_shape("dm", dm, (self.nao, self.nao))
+        _check_shape("zetas", zetas, (n,))
         phi = np.zeros(n, dtype=np.float64) if need_phi else None
         ef = np.zeros((n, 3), dtype=np.float64) if need_field else None
         hs = np.zeros((n, 6), dtype=np.float64) if need_hess else None
@@ -469,6 +489,8 @@ class SolvEngine:
         (<= 0: bare 1/r) in one GPU pass. Shapes (S, N), (S, N, 3), (S, N, 6); unrequested outputs are None."""
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n, ns = len(coords), len(zetas)
+        _check_shape("dm", dm, (self.nao, self.nao))
+        _check_shape("zetas", zetas, (ns,))
         phi = np.zeros((ns, n), dtype=np.float64) if need_phi else None
         ef = np.zeros((ns, n, 3), dtype=np.float64) if need_field else None
         hs = np.zeros((ns, n, 6), dtype=np.float64) if need_hess else None
@@ -489,6 +511,7 @@ class SolvEngine:
                  zval: Optional[np.ndarray] = None) -> np.ndarray:
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
+        _check_sites(n, charges, dipoles, zetas, pauli_amps, pauli_betas, zval)
         h1 = np.zeros((3, self.nao, self.nao), dtype=np.float64)
         if n == 0:
             return h1
@@ -516,6 +539,8 @@ class SolvEngine:
                     zval: Optional[np.ndarray] = None) -> np.ndarray:
         coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(coords)
+        _check_sites(n, charges, dipoles, zetas, pauli_amps, pauli_betas, zval)
+        _check_shape("dm", dm, (self.nao, self.nao))
         g = np.zeros((self.natm, 3), dtype=np.float64)
         if n == 0:
             return g
@@ -606,19 +631,29 @@ class SolvEngine:
     def proj_setup(self, tmol, coords: np.ndarray, c_cart: np.ndarray, weights: np.ndarray,
                    centers: np.ndarray) -> None:
         """Frozen orbitals of the molecules at coords (M, natm, 3) Bohr, all with tmol's shells; loupdft_solv.h."""
+        nmol = len(coords)
+        _check_shape("projector coords", coords, (nmol, tmol.natm, 3))
+        if np.ndim(c_cart) != 3:
+            raise ValueError("projector c_cart must have shape (nmol, nocc, nao_cart)")
+        nocc = c_cart.shape[1]
+        _check_shape("projector c_cart", c_cart, (nmol, nocc, tmol.nao_cart()))
+        _check_shape("projector weights", weights, (nmol * nocc,))
+        _check_shape("projector centers", centers, (nmol * nocc, 3))
         si, sd, exps, coefs = shells_from_mol(tmol)
-        nmol, nocc = len(coords), c_cart.shape[1]
-        self._proj_norb = nmol * nocc
         sd = np.tile(np.asarray(sd, dtype=np.float64), (nmol, 1, 1))
         sd[:, :, :3] = coords[:, _shell_atoms_from_mol(tmol)]
         args = [_ip(np.tile(si, (nmol, 1))), _dp(sd), _dp(exps), _dp(coefs)]
         orbs = [_dp(c_cart), _dp(weights), _dp(centers)]
         check(_solv_lib().ldft_solv_proj_setup(self._h, nmol, len(si), *(a[1] for a in args), nocc,
                                                *(a[1] for a in orbs)))
+        self._proj_norb = nmol * nocc
 
     def proj_eval(self, dm: Optional[np.ndarray] = None, v=False, h1=False, e=False, grad_ao=False):
         """(v, h1, e, grad_ao) of the frozen-orbital projector, None where not requested."""
         n = self.nao
+        _check_shape("projector dm", dm, (n, n))
+        if (e or grad_ao) and dm is None:
+            raise ValueError("projector energy and gradients require dm")
         out = [np.zeros(s) if want else None for want, s in
                ((v, (n, n)), (h1, (3, n, n)), (e, (self._proj_norb,)), (grad_ao, (n, 3)))]
         keep = [_dp(a) if a is not None else (None, None) for a in [dm] + out]
@@ -645,6 +680,9 @@ class SolvEngine:
     def pcm_setup(self, atom_coords: np.ndarray, atom_charges: np.ndarray, atom_radii: np.ndarray,
                   leb_xyz: np.ndarray, leb_w: np.ndarray, xi_leb: float, method_id: int, eps: float,
                   swig_mode: int = 0) -> int:
+        _check_shape("PCM coordinates", atom_coords, (len(atom_radii), 3))
+        _check_shape("PCM charges", atom_charges, (len(atom_radii),))
+        _check_shape("PCM Lebedev points", leb_xyz, (len(leb_w), 3))
         kac, pac = _dp(atom_coords)
         kaz, paz = _dp(atom_charges)
         kar, par = _dp(atom_radii)
@@ -660,6 +698,7 @@ class SolvEngine:
     def pcm_set_sites(self, coords, charges=None, dipoles=None, zetas=None) -> None:
         """External multipoles that polarize the continuum together with the solute (loupdft_solv.h)."""
         coords = np.asarray(coords, dtype=np.float64).reshape(-1, 3)
+        _check_sites(len(coords), charges, dipoles, zetas)
         keep = [_dp(a) if a is not None else (None, None) for a in (coords, charges, dipoles, zetas)]
         check(_solv_lib().ldft_solv_pcm_set_sites(self._h, len(coords), *(k[1] for k in keep)))
 
@@ -793,18 +832,21 @@ class SolvEngine:
 # ------------------------------------------------------------------------------------------------------------------
 
 # Valence charge Z_val of the point nucleus.
-NC_ZVAL = {"H": 1.0, "C": 4.0, "N": 5.0, "O": 6.0, "F": 7.0, "P": 5.0, "S": 6.0, "Cl": 7.0}
-# Valence Slater orbital (principal quantum number n, exponent zeta in bohr^-1): Clementi & Raimondi 1963,
-# hydrogen 1.24 (STO-3G scaling).
+NC_ZVAL = {"H": 1.0, "C": 4.0, "N": 5.0, "O": 6.0, "F": 7.0, "Na": 1.0, "P": 5.0, "S": 6.0, "Cl": 7.0}
+# (n, orbital exponent in bohr^-1): np (Na: 3s), Clementi & Raimondi, JCP 38, 2686 (1963),
+# https://doi.org/10.1063/1.1733573. H: STO-3G molecular 1s, Hehre, Stewart & Pople, JCP 51, 2657 (1969).
 NC_SLATER = {"H": (1, 1.24), "C": (2, 1.5679), "N": (2, 1.9170), "O": (2, 2.2266), "F": (2, 2.5500),
-             "P": (3, 1.6288), "S": (3, 1.8273), "Cl": (3, 2.0387)}
+             "Na": (3, 0.8358), "P": (3, 1.6288), "S": (3, 1.8273), "Cl": (3, 2.0387)}
 
 
 def nc_cloud_sigma_bohr(symbol: str) -> float:
-    """Gaussian width of the valence cloud: sigma = sqrt(<r^2>/3) of the valence Slater orbital,
-    <r^2> = n (n + 1/2) (n + 1) / zeta^2 (H 0.43, C 0.75, N 0.62, O 0.53 Angstrom)."""
+    """Match 3 sigma^2 to <r^2> of R(r) proportional to r^(n-1) exp(-zeta r).
+
+    The radial probability r^2 |R|^2 is proportional to r^(2n) exp(-2 zeta r),
+    so <r^2> = (2n+2)! / ((2n)! (2 zeta)^2).
+    """
     n, zeta = NC_SLATER[symbol]
-    return math.sqrt(n * (n + 0.5) * (n + 1.0) / zeta**2 / 3.0)
+    return math.sqrt((n + 0.5) * (n + 1.0) / 3.0) / zeta
 
 
 def nucleus_cloud_params(symbols: Sequence[str], zval: Optional[dict] = None,
@@ -814,8 +856,13 @@ def nucleus_cloud_params(symbols: Sequence[str], zval: Optional[dict] = None,
     Each site becomes a bare point nucleus +Z_val plus a normalized Gaussian cloud of charge q - Z_val and width
     sigma (exponent zeta = 1 / (sqrt(2) sigma), the ``smearing_sigma`` convention) that carries the site dipole.
     ``zval`` / ``sigma_ang`` override the defaults per element (sigma in Angstrom)."""
+    zv, sigma = _cloud_widths(symbols, zval, sigma_ang)
+    return zv, 1.0 / (math.sqrt(2.0) * sigma)
+
+
+def _cloud_widths(symbols, zval=None, sigma_ang=None):
     zv = np.empty(len(symbols), dtype=np.float64)
-    zt = np.empty(len(symbols), dtype=np.float64)
+    sigma = np.empty(len(symbols), dtype=np.float64)
     for i, sym in enumerate(symbols):
         if zval is not None and sym in zval:
             zv[i] = float(zval[sym])
@@ -829,8 +876,10 @@ def nucleus_cloud_params(symbols: Sequence[str], zval: Optional[dict] = None,
             sig = nc_cloud_sigma_bohr(sym)
         else:
             raise KeyError(f"nucleus_cloud_params: no cloud width for element {sym!r}; pass sigma_ang={{{sym!r}: ...}}")
-        zt[i] = 1.0 / (math.sqrt(2.0) * sig)
-    return zv, zt
+        if not math.isfinite(sig) or sig <= 0.0:
+            raise ValueError(f"cloud width for {sym!r} must be finite and positive")
+        sigma[i] = sig
+    return zv, sigma
 
 
 def _erf_kernel_derivs(r: np.ndarray, zeta: np.ndarray):
@@ -1331,7 +1380,14 @@ class ImplicitSolvent:
             raise NotImplementedError(f"cavity / embedding are not available for {mkey}")
         self.cavity = None if cavity is None else (np.array(cavity[0], dtype=np.float64).reshape(-1, 3),
                                                    np.array(cavity[1], dtype=np.float64).ravel())
+        if self.cavity is not None:
+            centers, radii = self.cavity
+            _check_shape("cavity radii", radii, (len(centers),))
+            if not len(radii) or not np.isfinite(radii).all() or np.any(radii <= 0):
+                raise ValueError("cavity radii must be nonempty, finite and positive")
         self.embedding = embedding
+        if embedding is not None and embedding.polarizer is not None:
+            embedding._coupled_pcm = True
         self.solvent_name, desc = resolve_solvent(solvent) if solvent else ("water", SOLVENT_DB["water"])
         if solvent_descriptors is not None:
             if len(solvent_descriptors) == 8:
@@ -1539,6 +1595,8 @@ class ImplicitSolvent:
         dm = np.ascontiguousarray(dm_tot, dtype=np.float64)
         tol = self._solve_tol(dm, is_final)
         self.last_tol = tol
+        if self.embedding is not None and self.embedding.polarizer is not None:
+            self.embedding._ensure_polarizer(dm, is_final)
         self._update_sites()
         if self.method in ("ddcosmo", "ddpcm"):
             e_el, v, it, res = self._engine.ddcosmo_solve(dm, tol=tol, max_iter=self.max_iter)
@@ -1706,6 +1764,8 @@ class Embedding:
         if images is not None and polarizabilities is not None:
             raise NotImplementedError("periodic images with induced-dipole embedding")
         self.freeze_polarizer = bool(freeze_polarizer)
+        self._coupled_pcm = False
+        self._last_final = False
         self._last_v_sites: Optional[np.ndarray] = None    # last polarizer V_ext, density and energy
         self._last_dm: Optional[np.ndarray] = None
         self._last_e_sites = 0.0
@@ -1749,8 +1809,8 @@ class Embedding:
             zv, cs = (split["z_val"], split["cloud_sigma"]) if isinstance(split, dict) else split
             self.split_zval = np.ascontiguousarray(np.broadcast_to(np.asarray(zv, float), (n,)), dtype=np.float64)
             cs = np.broadcast_to(np.asarray(cs, float), (n,))
-            if np.any(cs <= 0.0):
-                raise ValueError("split cloud_sigma must be > 0 (Bohr)")
+            if not np.isfinite(cs).all() or np.any(cs <= 0.0):
+                raise ValueError("split cloud_sigma must be finite and > 0 (Bohr)")
             if getattr(polarizer, "mode", "physical") != "physical":
                 raise ValueError("split needs a physical-mode polarizer; a variational one feeds Fock adjoints, "
                                  "not multipoles")
@@ -1813,12 +1873,18 @@ class Embedding:
     def _mf(self):
         return None if self._mf_ref is None else self._mf_ref()
 
+    def _multipoles(self):
+        """Site data for the fused operator, independent of how the multipoles were obtained."""
+        if self.polarizer is not None:
+            return self._last_charges, self._last_dipoles, self._phys_zeta, self.split_zval
+        return self.charges, self.dipoles, self.zetas, self.site_zval
+
     def _site_parts(self):
-        """(charges, dipoles, zetas) of each point-multipole family the sites are made of: the sites themselves, or
-        cloud and bare nucleus for nucleus + cloud sites."""
-        if self.site_zval is None:
-            return [(self.charges, self.dipoles, self.zetas)]
-        return [(self.charges - self.site_zval, self.dipoles, self.zetas), (self.site_zval, None, None)]
+        """Cloud and bare nucleus move together. Only the cloud carries the dipole."""
+        q, p, zeta, zv = self._multipoles()
+        if zv is None:
+            return [(q, p, zeta)]
+        return [(q - zv, p, zeta), (zv, None, None)]
 
     def _pauli_kw(self) -> dict:
         """Keyword arguments that make one all-sites ext_* call also carry the Pauli wall (empty if unfused)."""
@@ -1828,6 +1894,11 @@ class Embedding:
 
     def bind(self, mf) -> "Embedding":
         self._frozen, self._last_v_sites, self._last_dm = False, None, None
+        self._last_charges = self._last_dipoles = None
+        self._last_e_pol = self._last_fock_dphi = self._last_fock_dgrad = None
+        if self.images is not None and self.polarizer is None:
+            from .periodic_images import _require_neutral
+            _require_neutral(mf.mol.charge, self.charges)
         self._bind_sites(mf)
         if self.images is not None:
             self.images.bind(mf.mol.atom_coords(), self.coords)
@@ -1882,6 +1953,12 @@ class Embedding:
             self._last_sigmas = tuple(
                 float(s) for s in getattr(self.polarizer, "sigmas_bohr", (1.5 * ANG_TO_BOHR, 3.0 * ANG_TO_BOHR))
             )
+            if not self._last_sigmas:
+                raise ValueError("polarizer sigmas_bohr must contain at least one probe width")
+            self._phys_zeta = self.split_zeta if self.split_zval is not None else self.zetas
+            if self._phys_zeta is None and self._last_sigmas[0] > 0:
+                self._phys_zeta = np.full(n, 1.0 / (math.sqrt(2.0) * self._last_sigmas[0]))
+            self._phi_nuc = None
             return self
 
         if self.polarizabilities is not None:
@@ -1980,32 +2057,26 @@ class Embedding:
     def current_sites(self) -> list:
         """[(coords, charges, dipoles, zetas)] of the multipoles as last used in V_ext; empty before the first use."""
         if self.polarizer is not None:
-            if self._last_charges is None:
-                return []
-            if self._last_fock_dphi is not None or self._last_fock_dgrad is not None:
+            if not self._physical_mode():
                 raise NotImplementedError("a droplet cavity with a variational polarizer")
-            z = self.zetas
-            if z is None and len(self._last_sigmas) > 0 and self._last_sigmas[0] > 0.0:
-                z = np.full(len(self.coords), 1.0 / (math.sqrt(2.0) * self._last_sigmas[0]))
-            return [self._phys_sites(z)]
+            if self._last_charges is None and self._last_dipoles is None:
+                return []
+            if self.split_zval is not None:
+                # The public expanded representation is nuclei first, then clouds.
+                return [split_sites(self.coords, self._last_charges, self._last_dipoles,
+                                    self.split_zval, zetas=self.split_zeta)]
         if self.polarizabilities is not None:
             raise NotImplementedError("a droplet cavity with induced-dipole embedding")
         return [(self.coords, q, p, z) for q, p, z in self._site_parts() if q is not None or p is not None]
 
-    def _phys_sites(self, z_phys):
-        """(coords, charges, dipoles, zetas) carrying the physical-mode polarizer multipoles into V_ext."""
-        if self.split_zval is None:
-            return self.coords, self._last_charges, self._last_dipoles, z_phys
-        q = np.zeros(len(self.coords)) if self._last_charges is None else self._last_charges
-        return split_sites(self.coords, q, self._last_dipoles, self.split_zval, zetas=self.split_zeta)
+    def _physical_mode(self):
+        return self._last_e_pol is None and self._last_fock_dphi is None and self._last_fock_dgrad is None
 
-    def _phys_pauli_kw(self, pk: dict) -> dict:
-        """Fused-wall kwargs matching _phys_sites: with the split, the wall rides on the nucleus copies (first N)."""
-        if not pk or self.split_zval is None:
-            return pk
-        n = len(self.coords)
-        return {"pauli_amps": np.concatenate([pk["pauli_amps"], np.zeros(n)]),
-                "pauli_betas": np.concatenate([pk["pauli_betas"], np.ones(n)])}
+    def _ensure_polarizer(self, dm, is_final):
+        """Refresh coupled PCM even if called first, but reuse the same SCF or frozen snapshot."""
+        if not self._frozen and (self._last_dm is None or (is_final and not self._last_final)
+                                 or not np.array_equal(self._last_dm, dm)):
+            self.energy_vmat(dm, is_final=is_final)
 
     def eval_qm_fields(self, dm_tot: np.ndarray, sites_bohr: np.ndarray,
                        sigmas_bohr: Sequence[float] = (1.5 * ANG_TO_BOHR, 3.0 * ANG_TO_BOHR),
@@ -2024,8 +2095,14 @@ class Embedding:
             e = self.e_tot = self._last_e_sites + float(np.einsum("ij,ij->", dm_tot - self._last_dm, v))
         else:
             e, v = self._energy_vmat_sites(dm_tot, is_final)
-            if self.freeze_polarizer and self.polarizer is not None:
-                self._last_e_sites, self._last_v_sites, self._last_dm = e, v, np.array(dm_tot)
+            if self.polarizer is not None and (self.freeze_polarizer or self._coupled_pcm):
+                if self._last_dm is None:
+                    self._last_dm = np.array(dm_tot, dtype=np.float64)
+                else:
+                    np.copyto(self._last_dm, dm_tot)
+                self._last_final = is_final
+                if self.freeze_polarizer:
+                    self._last_e_sites, self._last_v_sites = e, v
         if self.images is not None:   # the solute's own images (quadratic in the density, never frozen)
             phi = self._phi_src(dm_tot)
             c = self.images.w @ phi
@@ -2052,8 +2129,7 @@ class Embedding:
 
     def freeze(self) -> bool:
         """Hold the polarizer's last (q, p) from now on (until the next bind). True if this changed anything."""
-        if (not self.freeze_polarizer or self._frozen or self._last_v_sites is None
-                or self._last_fock_dphi is not None or self._last_fock_dgrad is not None):
+        if not self.freeze_polarizer or self._frozen or self._last_v_sites is None or not self._physical_mode():
             return False
         self._frozen = True
         return True
@@ -2079,17 +2155,27 @@ class Embedding:
             charges_p, dipoles_p, e_pol, fock_dphi_2s, fock_dgrad_2s = self.polarizer(
                 phi_in, grad_in, dm, is_final,
             )
-            if self.images is not None and not (e_pol is None and fock_dphi_2s is None and fock_dgrad_2s is None):
-                raise NotImplementedError("periodic images need a physical-mode polarizer")
+            n, ns = len(self.coords), len(sigmas)
+            _check_shape("polarizer charges", charges_p, (n,))
+            _check_shape("polarizer dipoles", dipoles_p, (n, 3))
+            _check_shape("polarizer dphi", fock_dphi_2s, (n, ns))
+            _check_shape("polarizer dgrad", fock_dgrad_2s, (n, ns, 3))
+            if self.images is not None or self.split_zval is not None:
+                if e_pol is not None or fock_dphi_2s is not None or fock_dgrad_2s is not None:
+                    raise ValueError("periodic images and split require physical-mode multipoles, not Fock adjoints")
+                if self.images is not None:
+                    from .periodic_images import _require_neutral
+                    _require_neutral(self._engine.mol.charge, charges_p)
+                if self.split_zval is not None and charges_p is None:
+                    charges_p = np.zeros(n)
             self._last_charges = None if charges_p is None else np.ascontiguousarray(charges_p, dtype=np.float64)
             self._last_dipoles = None if dipoles_p is None else np.ascontiguousarray(dipoles_p, dtype=np.float64)
             self._last_fock_dphi = None if fock_dphi_2s is None else np.ascontiguousarray(fock_dphi_2s, dtype=np.float64)
             self._last_fock_dgrad = None if fock_dgrad_2s is None else np.ascontiguousarray(fock_dgrad_2s, dtype=np.float64)
             self._last_e_pol = None if e_pol is None else float(e_pol)
 
-            v_emb = np.zeros((self._engine.nao, self._engine.nao), dtype=np.float64)
             if self._last_fock_dphi is not None or self._last_fock_dgrad is not None:
-                ns = len(sigmas)
+                v_emb = np.zeros((self._engine.nao, self._engine.nao), dtype=np.float64)
                 for s_idx in range(ns):
                     sig = sigmas[s_idx]
                     zs = None if sig <= 0.0 else np.full(len(self.coords), 1.0 / (math.sqrt(2.0) * sig))
@@ -2097,26 +2183,24 @@ class Embedding:
                     ps = self._last_fock_dgrad[:, s_idx, :] if self._last_fock_dgrad is not None else None
                     v_emb += self._engine.ext_vmat(self.coords, qs, ps, zs)
             else:
-                z_phys = self.zetas
-                if z_phys is None and len(sigmas) > 0 and sigmas[0] > 0.0:
-                    z_phys = np.full(len(self.coords), 1.0 / (math.sqrt(2.0) * sigmas[0]))
-                c_s, q_s, p_s, z_s = self._phys_sites(z_phys)
-                v_emb += self._engine.ext_vmat(c_s, q_s, p_s, z_s)
+                q, p, zeta, zv = self._multipoles()
+                v_emb = self._engine.ext_vmat(self.coords, q, p, zeta, zval=zv)
 
-            if self._v_pauli is not None:
-                v_emb += self._v_pauli
-
-            if e_pol is None and self.split_zval is not None and self._last_fock_dphi is None \
-                    and self._last_fock_dgrad is None:
-                # Interaction of the split sites with the QM charge density, consistent with the Fock matrix:
-                # Tr[D V_sites] (electrons) + sum_s q_s phi_nuc(R_s) - p_s . E_nuc(R_s) (QM nuclei)
-                mol = self._mf.mol
-                phi_n, e_n, _ = _nuclear_fields_at_sites(mol.atom_coords(), np.asarray(mol.atom_charges(), float),
-                                                         c_s, z_s, need_hess=False)
-                v_sites = v_emb - self._v_pauli if self._v_pauli is not None else v_emb
-                e_dir = float(np.einsum("ij,ij->", dm, v_sites)) + float(np.dot(q_s, phi_n))
-                if p_s is not None:
-                    e_dir -= float(np.sum(p_s * e_n))
+            if self._physical_mode() and (self.split_zval is not None or self.zetas is not None):
+                # The polarizer probes and the operator can have different widths. Cache the
+                # geometry-only nuclear terms: q*phi_cloud + Z*(phi_bare - phi_cloud) - p.E_cloud.
+                if self._phi_nuc is None:
+                    mol = self._engine.mol
+                    x, z = mol.atom_coords(), np.asarray(mol.atom_charges(), float)
+                    self._phi_nuc, self._e_nuc, _ = _nuclear_fields_at_sites(x, z, self.coords, zeta, need_hess=False)
+                    if zv is not None:
+                        bare, _, _ = _nuclear_fields_at_sites(x, z, self.coords, None, need_hess=False)
+                        self._e_nuc_static = float(zv @ (bare - self._phi_nuc))
+                e_dir = float(np.einsum("ij,ij->", dm, v_emb)) + self._e_nuc_static
+                if q is not None:
+                    e_dir += float(q @ self._phi_nuc)
+                if p is not None:
+                    e_dir -= float(np.sum(p * self._e_nuc))
                 self.e_tot = e_dir + e_pauli
             elif e_pol is None:
                 e_dir = 0.0
@@ -2127,6 +2211,8 @@ class Embedding:
                 self.e_tot = e_dir + e_pauli
             else:
                 self.e_tot = float(e_pol) + e_pauli
+            if self._v_pauli is not None:
+                v_emb += self._v_pauli
             if self.images is not None:
                 c_mm = self._image_charges()
                 self.e_tot += float(c_mm @ phi_src)
@@ -2180,7 +2266,9 @@ class Embedding:
         pauli_done = False
 
         if self.polarizer is not None:
-            if self._last_charges is None and self._last_fock_dphi is None:
+            if self._coupled_pcm:
+                self._ensure_polarizer(dm_tot, is_final=True)
+            elif self._last_charges is None and self._last_dipoles is None and self._last_fock_dphi is None:
                 self.energy_vmat(dm_tot, is_final=True)
             sigmas = self._last_sigmas
             if self._last_fock_dphi is not None or self._last_fock_dgrad is not None:
@@ -2192,11 +2280,8 @@ class Embedding:
                     h1 += self._engine.ext_giao_h1(self.coords, qs, ps, zs, **kw)
                     pauli_done = pauli_done or bool(kw)
             else:
-                z_phys = self.zetas
-                if z_phys is None and len(sigmas) > 0 and sigmas[0] > 0.0:
-                    z_phys = np.full(len(self.coords), 1.0 / (math.sqrt(2.0) * sigmas[0]))
-                c_s, q_s, p_s, z_s = self._phys_sites(z_phys)
-                h1 += self._engine.ext_giao_h1(c_s, q_s, p_s, z_s, **self._phys_pauli_kw(pk))
+                q, p, zeta, zv = self._multipoles()
+                h1 += self._engine.ext_giao_h1(self.coords, q, p, zeta, zval=zv, **pk)
                 pauli_done = bool(pk)
         elif self.polarizabilities is not None:
             if self._mu_ind is None:
@@ -2231,7 +2316,11 @@ class Embedding:
         return h1
 
     def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
-        """Nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr, projector included."""
+        """Nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr, projector included.
+
+        Physical polarizers: explicit interaction derivative at fixed returned multipoles, not
+        an ML energy or a relaxed-polarization force. Variational callbacks supply energy adjoints.
+        """
         if self.images is not None:
             raise NotImplementedError("nuclear gradients with periodic images")
         g_qm, g_mm = self._grad_sites(mf, dm)
@@ -2275,9 +2364,31 @@ class Embedding:
         if n == 0:
             return g_qm, g_mm
 
-        # Track 3A: External polarizer
         if self.polarizer is not None:
-            self.energy_vmat(dm, is_final=True)
+            if self._coupled_pcm or self.freeze_polarizer:
+                self._ensure_polarizer(dm, is_final=True)
+            else:
+                self.energy_vmat(dm, is_final=True)
+
+        # Both sub-sites have the same displacement. Differentiate the actual bare and
+        # smeared interactions at fixed (q,p), not the neural model's probe energy.
+        if self.site_zval is not None or (self.polarizer is not None and self._physical_mode()):
+            q, p, zeta, zv = self._multipoles()
+            g_qm += self._engine.ext_grad_qm(dm, self.coords, q, p, zeta, zval=zv, **pk)
+            for q_s, p_s, z_s in self._site_parts():
+                g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, self.coords, q_s, p_s, z_s)
+                _, e_n, h_n = _nuclear_fields_at_sites(atom_coords, atom_charges, self.coords, z_s,
+                                                       need_hess=(p_s is not None))
+                _, e_e, h_e = self._engine.ext_phi_field(dm, self.coords, zetas=z_s, need_phi=False,
+                                                         need_field=(q_s is not None), need_hess=(p_s is not None))
+                if q_s is not None:
+                    g_mm -= q_s[:, None] * (e_n + e_e)
+                if p_s is not None:
+                    g_mm += _apply_sym6(h_n + h_e, p_s)
+            return g_qm, g_mm
+
+        # Track 3A: variational energy and model derivative
+        if self.polarizer is not None:
             sigmas = self._last_sigmas
             if self._last_fock_dphi is not None or self._last_fock_dgrad is not None:
                 for s_idx, sig in enumerate(sigmas):
@@ -2287,12 +2398,9 @@ class Embedding:
                     g_qm += self._engine.ext_grad_qm(dm, self.coords, qs, ps, zs, **(pk if s_idx == 0 else {}))
                     g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, self.coords, qs, ps, zs)
             else:
-                z_phys = self.zetas
-                if z_phys is None and len(sigmas) > 0 and sigmas[0] > 0.0:
-                    z_phys = np.full(n, 1.0 / (math.sqrt(2.0) * sigmas[0]))
-                c_s, q_s, p_s, z_s = self._phys_sites(z_phys)
-                g_qm += self._engine.ext_grad_qm(dm, c_s, q_s, p_s, z_s, **self._phys_pauli_kw(pk))
-                g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, c_s, q_s, p_s, z_s)
+                q, p, zeta, _ = self._multipoles()
+                g_qm += self._engine.ext_grad_qm(dm, self.coords, q, p, zeta, **pk)
+                g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, self.coords, q, p, zeta)
 
             if hasattr(self.polarizer, "last_mm_forces_au"):
                 f_mm = self.polarizer.last_mm_forces_au()
@@ -2327,21 +2435,6 @@ class Embedding:
             e_qm = self._e_nuc + e_e
             hess_qm = self._hess_nuc + h_e
             g_mm += self._engine.pe_grad(e_qm, hess_qm)
-            return g_qm, g_mm
-
-        # Static embedding with nucleus + cloud sites (no RI): one fused electronic QM pass, then per part
-        if self.site_zval is not None:
-            g_qm += self._engine.ext_grad_qm(dm, self.coords, self.charges, self.dipoles, self.zetas, **pk,
-                                             zval=self.site_zval)
-            for q_s, p_s, z_s in self._site_parts():
-                g_qm += _nuclear_multipole_grad_qm(atom_coords, atom_charges, self.coords, q_s, p_s, z_s)
-                _, e_n, h_n = _nuclear_fields_at_sites(atom_coords, atom_charges, self.coords, z_s,
-                                                       need_hess=(p_s is not None))
-                _, e_e, h_e = self._engine.ext_phi_field(dm, self.coords, zetas=z_s, need_phi=False,
-                                                         need_field=True, need_hess=(p_s is not None))
-                g_mm -= q_s[:, None] * (e_n + e_e)
-                if p_s is not None:
-                    g_mm += _apply_sym6(h_n + h_e, p_s)
             return g_qm, g_mm
 
         # Static embedding (near + optional RI far)
@@ -2459,9 +2552,14 @@ def split_sites(coords, charges, dipoles, z_val, cloud_sigma=None, zetas=None):
     if zetas is None:
         if cloud_sigma is None:
             raise ValueError("give cloud_sigma or zetas")
-        zc = 1.0 / (math.sqrt(2.0) * np.broadcast_to(np.asarray(cloud_sigma, float), (n,)))
+        sigma = np.broadcast_to(np.asarray(cloud_sigma, float), (n,))
+        if not np.isfinite(sigma).all() or np.any(sigma <= 0.0):
+            raise ValueError("cloud_sigma must be finite and positive")
+        zc = 1.0 / (math.sqrt(2.0) * sigma)
     else:
         zc = np.broadcast_to(np.asarray(zetas, float), (n,))
+        if not np.isfinite(zc).all() or np.any(zc <= 0.0):
+            raise ValueError("cloud zetas must be finite and positive")
     c2 = np.ascontiguousarray(np.vstack([c, c]))
     q2 = np.ascontiguousarray(np.concatenate([zv, q - zv]))
     z2 = np.ascontiguousarray(np.concatenate([np.zeros(n), zc]))

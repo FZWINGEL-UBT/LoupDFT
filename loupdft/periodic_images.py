@@ -23,6 +23,14 @@ import numpy as np
 BOHR = 0.52917721092
 
 
+def _require_neutral(qm_charge, charges):
+    """The harmonic image fit has no compensating background. Allow FP32 charge reduction noise."""
+    solvent = 0.0 if charges is None else float(np.sum(charges, dtype=np.float64))
+    if not abs(qm_charge + solvent) <= 1e-4:
+        raise ValueError(f"periodic embedding requires a neutral cell: QM {qm_charge:+g} e, "
+                         f"solvent {solvent:+.8g} e; include counterions and check the solvent charge")
+
+
 class PeriodicImages:
     """cell: (3, 3) or (3,), Bohr. margin: distance the inner sphere reaches beyond the outermost solute atom (Bohr);
     ratio: outer / inner sphere radius; tol: Ewald truncation."""

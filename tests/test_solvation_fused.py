@@ -193,16 +193,44 @@ def test_pcm_adaptive_tol_matches_tight(method):
 # ========================================================================================================
 
 def test_nucleus_cloud_params_table():
+    from math import factorial
+
+    from loupdft.qmml import split_cloud_sigma_bohr
     from loupdft.solvation import BOHR_TO_ANG, nucleus_cloud_params
 
-    zv, zt = nucleus_cloud_params(["H", "C", "N", "O"])
-    assert np.allclose(zv, [1.0, 4.0, 5.0, 6.0])
-    sigma_ang = 1.0 / (np.sqrt(2.0) * zt) * BOHR_TO_ANG
-    assert np.allclose(np.round(sigma_ang, 2), [0.43, 0.75, 0.62, 0.53])
+    symbols = ["H", "C", "N", "O", "Na", "Cl"]
+    zv, zt = nucleus_cloud_params(symbols)
+    np.testing.assert_array_equal(zv, [1, 4, 5, 6, 1, 7])
+    # Independent normalized radial integral for H 1s, second-row 2p, Na 3s and Cl 3p.
+    for el, n, orbital, alpha in zip(symbols, [1, 2, 2, 2, 3, 3],
+                                     [1.24, 1.5679, 1.9170, 2.2266, 0.8358, 2.0387], zt):
+        r2 = factorial(2*n + 2) / factorial(2*n) / (2 * orbital)**2
+        assert 3 / (2 * alpha**2) == pytest.approx(r2, rel=1e-13)
+        assert 3 * split_cloud_sigma_bohr(el)**2 == pytest.approx(r2, rel=1e-13)
     zv2, zt2 = nucleus_cloud_params(["O"], zval={"O": 2.0}, sigma_ang={"O": 0.4})
     assert zv2[0] == 2.0 and abs(1.0 / (np.sqrt(2.0) * zt2[0]) * BOHR_TO_ANG - 0.4) < 1e-12
     with pytest.raises(KeyError):
         nucleus_cloud_params(["Xe"])
+    for bad in (0.0, -0.5, np.nan, np.inf):
+        with pytest.raises(ValueError, match="width"):
+            nucleus_cloud_params(["O"], sigma_ang={"O": bad})
+
+
+def test_invalid_site_counts_before_native_calls():
+    with pytest.raises(ValueError, match="cavity radii"):
+        ImplicitSolvent(method="iefpcm", cavity=(np.zeros((2, 3)), [3.0]))
+    mol = _water_mol(basis="sto-3g")
+    eng = SolvEngine(mol)
+    try:
+        x = mol.atom_coords()
+        with pytest.raises(ValueError, match="dipoles"):
+            eng.pcm_set_sites(x, dipoles=np.zeros((mol.natm + 1, 3)))
+        with pytest.raises(ValueError, match="zval"):
+            eng.ext_vmat(x, np.ones(mol.natm), zetas=np.ones(mol.natm), zval=np.ones(mol.natm + 1))
+        with pytest.raises(ValueError, match="projector weights"):
+            eng.proj_setup(mol, x[None], np.ones((1, 1, mol.nao_cart())), np.ones(2), np.zeros((1, 3)))
+    finally:
+        eng.close()
 
 
 @pytest.mark.parametrize("basis,cart", [("def2-svp", False), ("def2-tzvpp", False), ("def2-svp", True)])
@@ -399,6 +427,42 @@ class _LinearPolarizer:
         q = -0.02 * np.asarray(phi_2s)[:, 0]
         p = -0.05 * np.asarray(grad_2s)[:, 0, :]
         return q, p, None, None, None
+
+
+def test_coupled_pcm_matches_current_density_and_freeze():
+    """Compare solvent-first calls (including final GIAO) with an independent explicit site set."""
+    mol = _water_mol(basis="sto-3g")
+    mf = mol.RHF().run()
+    dm = mf.make_rdm1()
+    x = np.array([[3.2, 0.3, -0.6], [3.5, 1.6, 0.0]])
+    cavity = (np.zeros((1, 3)), [9.0])
+    pol = _LinearPolarizer(len(x))
+    emb = Embedding(x, polarizer=pol, split=([6., 1.], [0.72, 0.8]), freeze_polarizer=True)
+    pcm = ImplicitSolvent(method="iefpcm", cavity=cavity, embedding=emb)
+    try:
+        emb.bind(mf)
+        pcm.bind(mf)
+        for i, density in enumerate((dm, 0.9 * dm, dm)):
+            # After freezing, changing D changes the QM reaction field but not the solvent sources.
+            if i < 2:
+                phi, grad, _ = emb.eval_qm_fields(density, x, need_hess=False)
+                q, p, *_ = pol(phi, grad, density, True)
+            else:
+                assert emb.freeze()
+            static = Embedding(x, charges=q, dipoles=p, site_zval=[6., 1.], smearing_sigma=[0.72, 0.8])
+            ref = ImplicitSolvent(method="iefpcm", cavity=cavity, embedding=static)
+            try:
+                ref.bind(mf)
+                e, v = pcm.energy_vmat(density, is_final=True)
+                er, vr = ref.energy_vmat(density, is_final=True)
+                assert abs(e - er) < 1e-10
+                np.testing.assert_allclose(v, vr, atol=1e-10, rtol=0)
+                np.testing.assert_allclose(pcm.giao_h1(density), ref.giao_h1(density), atol=1e-10, rtol=0)
+            finally:
+                ref.close()
+    finally:
+        pcm.close()
+        emb.close()
 
 
 def test_split_polarizer_fused_wall_matches_unfused():

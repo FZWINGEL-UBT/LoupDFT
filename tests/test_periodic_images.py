@@ -63,6 +63,24 @@ def test_image_charges_reproduce_the_lattice_potential():
     assert abs(phi_src @ im.w @ phi_src - s @ ks @ s) < 1e-7
 
 
+def test_periodic_ion_needs_countercharge():
+    from pyscf import gto, scf
+
+    mol = gto.M(atom="He 0 0 0", basis="sto-3g", charge=1, spin=1, verbose=0)
+    mf = scf.UHF(mol)
+    x = np.array([[6., 0., 0.]])
+    images = PeriodicImages([L, L, L])
+    with pytest.raises(ValueError, match="neutral"):
+        Embedding(x, charges=[0.], images=images).bind(mf)
+    emb = Embedding(x, charges=[-1.0 + 1e-6], images=images)
+    try:
+        emb.bind(mf)
+        e, v = emb.energy_vmat(1.0 / mol.intor("int1e_ovlp"))
+        assert np.isfinite(e) and np.isfinite(v).all()
+    finally:
+        emb.close()
+
+
 class _LinearPolarizer:
     mode, recommended_conv_tol_ha = "physical", 0.0
 
