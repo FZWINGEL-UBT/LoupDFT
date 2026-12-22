@@ -280,7 +280,7 @@ def test_solvent_projector_mixture_and_ions():
     species = sp + ["O", "H", "H"] + ["Cl"] + sp
     pos = np.vstack([a, WATERS[0], ion, b])
     ids = np.array([5] * 6 + [6] * 3 + [7] + [8] * 6)
-    q = {("Cl",): -1}
+    q = {"Cl": -1}
     out = []
     for sh in (np.zeros(3), SHIFT):
         mol = _water_mol(shift=sh)

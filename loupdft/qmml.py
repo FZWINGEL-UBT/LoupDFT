@@ -1040,8 +1040,8 @@ class SnapshotNMRConfig:
     freeze_polarizer: bool = False
     # Continuum tolerance that follows the density change during the SCF (ImplicitSolvent.adaptive_tol)
     adaptive_pcm: bool = False
-    # Net charges of ionic solvent molecules by their symbols in input order, e.g. {("O", "H", "H", "H"): 1}
-    solvent_charges: Optional[Dict[Tuple[str, ...], int]] = None
+    # Net charges of ionic solvent molecules by formula (solvent_box.formula), e.g. {"H3O": 1, "ClO4": -1}
+    solvent_charges: Optional[Dict[str, int]] = None
 
     @classmethod
     def preset(cls, name: str = "full_mace", solvent: str = "water", **overrides) -> "SnapshotNMRConfig":
@@ -1227,6 +1227,14 @@ class SnapshotNMRPipeline:
                     eps=cfg.outer_eps,
                 )
 
+        if cfg.solvent_charges and len(droplet.emb_indices) > 0:
+            from .solvent_box import formula
+            sp = np.asarray(droplet.emb_species)
+            net = sum(cfg.solvent_charges.get(formula(sp[droplet.emb_mol_ids == m]), 0)
+                      for m in np.unique(droplet.emb_mol_ids))
+            if net + (cfg.charge if cfg.periodic else 0):
+                raise ValueError(f"the embedded solvent has net charge {net:+d}: the carving separated ion pairs. "
+                                 "Use the periodic preset, which keeps the whole neutral box")
         emb_obj = None
         polarizer_obj = None
         if self.level in ("2", "3a", "3b") and len(droplet.emb_indices) > 0:

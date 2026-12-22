@@ -301,9 +301,11 @@ def solvent_projector(species: Sequence[str], positions_bohr: np.ndarray, mol_id
     share templates: the first molecule met of each conformer (RMSD < conformer_tol Bohr) is solved in the gas phase
     at the QM level and fitted onto the others. Water keeps its fixed template.
 
-    charges: {(symbols...): net charge} of ions; near: solute atoms (Bohr), molecules farther than r_cut from all of
+    charges: {formula: net charge} of ions, e.g. {"H3O": 1}; near: solute atoms (Bohr), molecules farther than r_cut from all of
     them are left out."""
     sp, pos, ids = np.asarray(species), np.asarray(positions_bohr, float), np.asarray(mol_ids)
+    from .solvent_box import formula
+
     groups, water = {}, []
     for i in dict.fromkeys(ids.tolist()):
         at = np.where(ids == i)[0]
@@ -312,8 +314,9 @@ def solvent_projector(species: Sequence[str], positions_bohr: np.ndarray, mol_id
         if sorted(sp[at]) == ["H", "H", "O"]:
             water += [at[sp[at] == "O"][0], *at[sp[at] == "H"]]
             continue
+        at = at[np.argsort(sp[at] == "H", kind="stable")]   # protons last: they may have changed molecule
         key = tuple(str(s) for s in sp[at])
-        q = int((charges or {}).get(key, 0))
+        q = int((charges or {}).get(formula(key), 0))
         k, pool = _conformer(key, pos[at], xc, basis, q, conformer_tol)
         groups.setdefault((key, q, k), (pool[k], []))[1].append(at)
     kw = dict(xc=xc, basis=basis, r_cut=r_cut, scale=scale)
