@@ -154,6 +154,7 @@ class CarvedDroplet:
     n_qm_solvent_mols: int = 0
     n_emb_mols: int = 0
     n_outer_mols: int = 0
+    cell: Optional[np.ndarray] = None   # (3, 3) Angstrom, periodic input only
 
 
 def _mic_vectors(vecs: np.ndarray, cell: np.ndarray, inv_cell: np.ndarray) -> np.ndarray:
@@ -383,6 +384,7 @@ def unwrap_and_carve_droplet(
         n_qm_solvent_mols=n_qm_solv,
         n_emb_mols=n_emb_mols,
         n_outer_mols=n_outer_mols,
+        cell=cell_arr,
     )
 
 
@@ -1029,6 +1031,9 @@ class SnapshotNMRConfig:
     # them); "droplet" = spheres of r_drop + outer_pad_ang on the solute atoms, polarized by the embedded multipoles too
     outer_cavity: str = "qm"
     outer_pad_ang: float = 2.0
+    # Whole periodic box of embedded solvent with Ewald electrostatics (periodic_images.py) and no continuum. Needs
+    # every solvent molecule embedded (r_drop=None) and outer_solvent=None.
+    periodic: bool = False
     projector_scale: float = 1.0
     projector_basis: Optional[str] = None   # None: the QM basis
     # Level 3A: converge the last SCF cycles with MACE-POLAR's multipoles held (see Embedding.freeze_polarizer)
@@ -1246,6 +1251,7 @@ class SnapshotNMRPipeline:
                     solvent_species=droplet.emb_species,
                     solvent_positions_ang=droplet.emb_positions,
                     mode="physical",
+                    solvent_cell_ang=droplet.cell if cfg.periodic else None,
                 )
                 # Width of the Gaussians that carry MACE-POLAR-1's (q, p) into the Fock matrix. The default is the
                 # model's own density width (1.5 A); at a first-shell H-bond (1.9-2.0 A) that smearing leaves
@@ -1286,6 +1292,13 @@ class SnapshotNMRPipeline:
                 emb_obj.projector, emb_obj._proj_index = water_projector(
                     droplet.emb_species, coords_bohr, droplet.emb_mol_ids, xc=cfg.xc,
                     basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
+        if cfg.periodic:
+            from .periodic_images import PeriodicImages
+            if self.level not in ("2", "3a") or emb_obj is None or droplet.cell is None:
+                raise ValueError("periodic=True needs embedded solvent (Level 2 or 3A) and a cell")
+            if solvent_obj is not None or droplet.n_outer_mols or droplet.n_qm_solvent_mols:
+                raise ValueError("periodic=True needs r_drop=None, no QM solvent shell and no outer continuum")
+            emb_obj.images = PeriodicImages(droplet.cell * ANG_TO_BOHR)
         if cfg.outer_cavity == "droplet" and solvent_obj is not None and emb_obj is not None:
             if cfg.r_drop is None:
                 raise ValueError("outer_cavity='droplet' needs r_drop")

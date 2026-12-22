@@ -1641,6 +1641,8 @@ class Embedding:
       - ``projector``: optional ``projector.FrozenOrbitalProjector`` (or the ``(projector, atom_index)`` pair of
         ``projector.water_projector``): exchange repulsion from the sites' frozen occupied orbitals, added to
         V_ext, the GIAO h1 and the gradients of every path. Use it instead of ``pauli_wall``.
+      - ``images``: optional ``periodic_images.PeriodicImages``: the sites are one copy of a neutral periodic cell and
+        the solute feels, and polarizes, the whole lattice. Static sites or a physical-mode polarizer; no gradients.
       - ``freeze_polarizer``: physical-mode polarizers only. When the SCF reaches the polarizer's energy noise floor
         (``recommended_conv_tol_ha``, single precision for MACE), keep its last (q, p) for the remaining cycles: V_ext
         is then constant and the SCF goes on to its own conv_tol.
@@ -1651,7 +1653,7 @@ class Embedding:
                  r_cut: Optional[float] = None, smearing_sigma=None, pauli_wall=None,
                  mol_ids=None, damp_perm: bool = True, tol: float = 1e-12, max_iter: int = 200,
                  fuse_pauli: bool = True, site_zval=None, split=None,
-                 projector=None, freeze_polarizer: bool = False):
+                 projector=None, freeze_polarizer: bool = False, images=None):
         self.coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
         n = len(self.coords)
         self.charges = None if charges is None else np.ascontiguousarray(charges, dtype=np.float64).reshape(n)
@@ -1700,6 +1702,9 @@ class Embedding:
 
         self.projector, self._proj_index = projector if isinstance(projector, tuple) else (projector, None)
 
+        self.images = images
+        if images is not None and polarizabilities is not None:
+            raise NotImplementedError("periodic images with induced-dipole embedding")
         self.freeze_polarizer = bool(freeze_polarizer)
         self._last_v_sites: Optional[np.ndarray] = None    # last polarizer V_ext, density and energy
         self._last_dm: Optional[np.ndarray] = None
@@ -1824,6 +1829,8 @@ class Embedding:
     def bind(self, mf) -> "Embedding":
         self._frozen, self._last_v_sites, self._last_dm = False, None, None
         self._bind_sites(mf)
+        if self.images is not None:
+            self.images.bind(mf.mol.atom_coords(), self.coords)
         if self.projector is not None:
             self.projector.bind(mf.mol, self._engine)
         return self
@@ -2019,10 +2026,29 @@ class Embedding:
             e, v = self._energy_vmat_sites(dm_tot, is_final)
             if self.freeze_polarizer and self.polarizer is not None:
                 self._last_e_sites, self._last_v_sites, self._last_dm = e, v, np.array(dm_tot)
+        if self.images is not None:   # the solute's own images (quadratic in the density, never frozen)
+            phi = self._phi_src(dm_tot)
+            c = self.images.w @ phi
+            e_img = 0.5 * float(c @ phi)
+            if self.polarizer is None:
+                c_mm = self._image_charges()
+                c, e_img = c + c_mm, e_img + float(c_mm @ phi)
+            v = v + self._engine.ext_vmat(self.images.src, c)
+            self.e_tot = e = e + e_img
         if self.projector is not None:
             v = v + self.projector.v
             self.e_tot = e = e + float(np.einsum("ij,ij->", dm_tot, self.projector.v))
         return e, v
+
+    def _phi_src(self, dm) -> np.ndarray:
+        """The solute's potential at the image charges' positions."""
+        return self.eval_qm_fields(np.ascontiguousarray(dm, dtype=np.float64), self.images.src, (0.0,),
+                                   need_hess=False)[0][:, 0]
+
+    def _image_charges(self) -> np.ndarray:
+        """Charges that stand for the periodic images of the sites' current multipoles."""
+        q, p = (self._last_charges, self._last_dipoles) if self.polarizer is not None else (self.charges, self.dipoles)
+        return self.images.solvent_charges(q, p)
 
     def freeze(self) -> bool:
         """Hold the polarizer's last (q, p) from now on (until the next bind). True if this changed anything."""
@@ -2045,9 +2071,16 @@ class Embedding:
             phi_2s, grad_phi_2s, hess_2s = self.eval_qm_fields(dm, self.coords, sigmas, need_hess=need_hess)
             if hess_2s is not None and hasattr(self.polarizer, "set_last_hess"):
                 self.polarizer.set_last_hess(hess_2s)
+            phi_in, grad_in, phi_src = phi_2s, grad_phi_2s, None
+            if self.images is not None:   # smooth over the probe widths: the same for every width
+                phi_src = self._phi_src(dm)
+                phi_i, grad_i = self.images.field_at_sites(phi_src)
+                phi_in, grad_in = phi_2s + phi_i[:, None], grad_phi_2s + grad_i[:, None, :]
             charges_p, dipoles_p, e_pol, fock_dphi_2s, fock_dgrad_2s = self.polarizer(
-                phi_2s, grad_phi_2s, dm, is_final,
+                phi_in, grad_in, dm, is_final,
             )
+            if self.images is not None and not (e_pol is None and fock_dphi_2s is None and fock_dgrad_2s is None):
+                raise NotImplementedError("periodic images need a physical-mode polarizer")
             self._last_charges = None if charges_p is None else np.ascontiguousarray(charges_p, dtype=np.float64)
             self._last_dipoles = None if dipoles_p is None else np.ascontiguousarray(dipoles_p, dtype=np.float64)
             self._last_fock_dphi = None if fock_dphi_2s is None else np.ascontiguousarray(fock_dphi_2s, dtype=np.float64)
@@ -2094,6 +2127,10 @@ class Embedding:
                 self.e_tot = e_dir + e_pauli
             else:
                 self.e_tot = float(e_pol) + e_pauli
+            if self.images is not None:
+                c_mm = self._image_charges()
+                self.e_tot += float(c_mm @ phi_src)
+                v_emb = v_emb + self._engine.ext_vmat(self.images.src, c_mm)
             return self.e_tot, v_emb
 
         # Track 3B: GPU variational Thole-damped PE
@@ -2130,6 +2167,9 @@ class Embedding:
 
     def giao_h1(self, dm_tot: np.ndarray) -> np.ndarray:
         h1 = self._giao_h1_sites(dm_tot)
+        if self.images is not None:
+            c = self._image_charges() + self.images.w @ self._phi_src(dm_tot)
+            h1 = h1 + self._engine.ext_giao_h1(self.images.src, c)
         return h1 if self.projector is None else h1 + self.projector.giao_h1()
 
     def _giao_h1_sites(self, dm_tot: np.ndarray) -> np.ndarray:
@@ -2192,6 +2232,8 @@ class Embedding:
 
     def grad(self, mf, dm: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
         """Nuclear gradients ``(g_qm (natm, 3), g_mm (N, 3))`` in Hartree / Bohr, projector included."""
+        if self.images is not None:
+            raise NotImplementedError("nuclear gradients with periodic images")
         g_qm, g_mm = self._grad_sites(mf, dm)
         if self.projector is not None:
             gq, gm = self.projector.grad(_dm_total(mf) if dm is None else np.asarray(dm, dtype=np.float64))
