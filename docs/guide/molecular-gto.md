@@ -110,7 +110,9 @@ Key numerical and systems optimizations in `GtoDf`:
 
 ### 2. Device-resident SCF, TF32 coarse predictor & guarded occupied solves (`GtoScf`)
 
-By default (`LOUPDFT_GTO_RESIDENT_SCF=1`), plain closed-shell `NativeRKS` calculations on **one or more GPUs** with an in-core dense fit (and `LOUPDFT_GTO_GPU_EIGH != 0`, no `k_local`, `neural_xc_hook`, `solvent`, or `embedding`) run entirely in **`GtoScf`** (`src/operators/gto_scf.cu`):
+By default (`LOUPDFT_GTO_RESIDENT_SCF=1`), plain closed-shell `NativeRKS` calculations with a stored dense fit (and `LOUPDFT_GTO_GPU_EIGH != 0`, no `k_local`, `neural_xc_hook`, `solvent`, or `embedding`) use **`GtoScf`** (`src/operators/gto_scf.cu`). On one GPU this includes host-backed integrals or work arrays when the separate SCF workspace fits. Multiple GPUs require an in-core fit.
+
+With `lagged_hooks=True`, solvent and embedding calculations can also use this loop. Each refresh transfers the occupied orbitals and updated core. `mf.hook_updates` counts resident hook evaluations for the current solve, including the guess and final checks. `hook_tol` (default `1e-5` Ha) limits the maximum change in potential; it does not replace `conv_tol_grad`. Convergence requires a tight refresh and a check of the returned canonical density with the full Fock matrix.
 
 - **Device-resident iterations (`mf.resident_scf`):** Uploads $H$, $S$, and the initial guess once; keeps density, Fock matrix, Pulay DIIS history, Cholesky orthogonalizer $X = U^{-1}$, and orbital solves on the primary GPU, returning only 4 convergence scalars per cycle until final canonical orbitals are downloaded. Multi-GPU ranks share $J$, $K$, and grid XC. Set `LOUPDFT_GTO_RESIDENT_SCF=0` to force the host SCF loop.
 - **Shared overlap & $J$ reuse (`a0eb252`, `faca54a`):** Reuses the preflight or host overlap matrix $S$ within one solve without re-integrating, and retains the FP64 Coulomb matrix $J$ across grid or precision switches (since the occupied density does not change at a switch, saving two full $J$ builds per solve).

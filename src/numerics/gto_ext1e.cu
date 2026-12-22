@@ -441,7 +441,8 @@ template <bool kField, bool kHess, int NW>
 __global__ LDFT_HIP_BOUNDS(kPhiMultiBlock) void ext1e_phi_multi_small_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, int chunk, const double* d_cart, int ncart_tot, const double* coords,
-    PhiWidths zw, const double* site_zetas, int nsites, double* part) {
+    PhiWidths zw, const double* site_zetas, int nsites, double* part, double* phi_out, double* efield_out,
+    double* hess_out) {
   const int s = static_cast<int>(blockIdx.x) * kPhiMultiBlock + static_cast<int>(threadIdx.x);
   const int p_begin = static_cast<int>(blockIdx.y) * chunk;
   const int p_end = min(npair, p_begin + chunk);
@@ -567,6 +568,19 @@ __global__ LDFT_HIP_BOUNDS(kPhiMultiBlock) void ext1e_phi_multi_small_kernel(
   }
 
   if (!active) return;
+  // A single pair chunk owns every output for its site. No scratch or reduction required.
+  if (!part) {
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+      const i64 o = static_cast<i64>(w) * nsites + s;
+      if (phi_out) phi_out[o] = acc_phi[w];
+      if constexpr (kField)
+        for (int i = 0; i < 3; ++i) efield_out[3 * o + i] = acc_e[w][i];
+      if constexpr (kHess)
+        for (int i = 0; i < 6; ++i) hess_out[6 * o + i] = acc_h[w][i];
+    }
+    return;
+  }
   constexpr int kComp = 1 + (kField ? 3 : 0) + (kHess ? 6 : 0);
   double* out = part + static_cast<i64>(blockIdx.y) * NW * nsites * kComp;
 #pragma unroll
@@ -590,7 +604,7 @@ template <bool kField, bool kHess>
 __global__ LDFT_HIP_BOUNDS(32 * kPhiGenWarps) void ext1e_phi_gen_add_kernel(
     const Shell* shells, const double* exps, const double* coefs, const double* rys, const int* pair_a,
     const int* pair_b, int npair, const double* d_cart, int ncart_tot, const double* coords, const double* zetas,
-    int nsites, double* phi_out, double* efield_out, double* hess_out) {
+    double uniform_zeta, int nsites, double* phi_out, double* efield_out, double* hess_out) {
   constexpr int kMaxF = kHess ? 2 : (kField ? 1 : 0);
   __shared__ double sh_rw[kPhiGenWarps][2 * kRysMaxRoots];
   __shared__ double sh_i0[kPhiGenWarps][3][kMaxI];
@@ -602,7 +616,7 @@ __global__ LDFT_HIP_BOUNDS(32 * kPhiGenWarps) void ext1e_phi_gen_add_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int wib = tid / 32, lane = tid % 32;
   const double Cx = coords[3 * s + 0], Cy = coords[3 * s + 1], Cz = coords[3 * s + 2];
-  const double zeta = zetas ? zetas[s] : 0.0;
+  const double zeta = zetas ? zetas[s] : uniform_zeta;
   const double z2 = zeta * zeta;
 
   double acc_phi = 0.0;
@@ -1993,9 +2007,11 @@ void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, con
   if (nsites <= 0) return;
   if (!phi_out && !efield_out && !hess_out) return;
   const i64 nw_n = static_cast<i64>(nwidths) * nsites;
-  if (phi_out) dev.zero(phi_out, static_cast<std::size_t>(nw_n) * sizeof(double));
-  if (efield_out) dev.zero(efield_out, static_cast<std::size_t>(nw_n) * 3 * sizeof(double));
-  if (hess_out) dev.zero(hess_out, static_cast<std::size_t>(nw_n) * 6 * sizeof(double));
+  if (!pairs.nsmall) {
+    if (phi_out) dev.zero(phi_out, static_cast<std::size_t>(nw_n) * sizeof(double));
+    if (efield_out) dev.zero(efield_out, static_cast<std::size_t>(nw_n) * 3 * sizeof(double));
+    if (hess_out) dev.zero(hess_out, static_cast<std::size_t>(nw_n) * 6 * sizeof(double));
+  }
   if (pairs.npair <= 0) return;
 
   ArenaScope sc(dev.arena());
@@ -2012,18 +2028,23 @@ void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, con
     // Enough blocks to fill the GPU: site tiles x pair chunks (each chunk >= 8 pairs).
     const int tiles = (nsites + kPhiMultiBlock - 1) / kPhiMultiBlock;
     const int want = std::max(1, (8 * multiprocessor_count(dev)) / tiles);
-    const int nchunk = std::max(1, std::min(want, (pairs.nsmall + 7) / 8));
+    const int ncomp = 1 + (need_e ? 3 : 0) + (need_h ? 6 : 0);
+    const i64 chunk_stride = nw_n * ncomp;
+    auto& ar = dev.arena();
+    const std::size_t start = (ar.used() + 255) & ~std::size_t(255);
+    const std::size_t room = ar.capacity() > start ? ar.capacity() - start : 0;
+    const int limit = std::min<std::size_t>(want, room / (sizeof(double) * chunk_stride));
+    const int nchunk = std::max(1, std::min(limit, (pairs.nsmall + 7) / 8));
     const int chunk = (pairs.nsmall + nchunk - 1) / nchunk;
     const int nch = (pairs.nsmall + chunk - 1) / chunk;
     const dim3 grid(tiles, nch);
-    const int ncomp = 1 + (need_e ? 3 : 0) + (need_h ? 6 : 0);
-    double* part = dev.arena().alloc<double>(static_cast<i64>(nch) * nw_n * ncomp);
+    double* part = nch > 1 ? ar.alloc<double>(nch * chunk_stride) : nullptr;
     auto launch = [&](auto fld, auto hes, auto nwc) {
       constexpr bool kF = decltype(fld)::value, kH = decltype(hes)::value;
       constexpr int kNW = decltype(nwc)::value;
       ext1e_phi_multi_small_kernel<kF, kH, kNW><<<grid, kPhiMultiBlock, 0, dev.stream()>>>(
           orb.shells, orb.exps, orb.coefs, rys, pairs.a, pairs.b, pairs.nsmall, chunk, d_cart, nc, coords, zw,
-          site_zetas, nsites, part);
+          site_zetas, nsites, part, phi_out, efield_out, hess_out);
     };
     auto by_width = [&](auto fld, auto hes) {
       switch (nwidths) {
@@ -2041,9 +2062,8 @@ void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, con
     double* ph = phi_out;
     double* ef = efield_out;
     double* hs = hess_out;
-    const i64 chunk_stride = nw_n * ncomp;
     const bool e_on = need_e, h_on = need_h;
-    parallel_for(dev, nw_n, [=] __device__(i64 o) {
+    if (part) parallel_for(dev, nw_n, [=] __device__(i64 o) {
       double acc[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
       for (int k = 0; k < nch; ++k) {
         const double* src = part + k * chunk_stride + o * ncomp;
@@ -2066,11 +2086,7 @@ void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, con
 
   const int nbig = pairs.npair - pairs.nsmall;
   if (nbig > 0) {
-    double* zfill = site_zetas ? nullptr : dev.arena().alloc<double>(nsites);
-    const double* zs = site_zetas ? site_zetas : zfill;
     for (int w = 0; w < nwidths; ++w) {
-      const double z = zw.z[w] > 0.0 ? zw.z[w] : 0.0;
-      if (zfill) parallel_for(dev, nsites, [=] __device__(i64 i) { zfill[i] = z; });
       const i64 o = static_cast<i64>(w) * nsites;
       double* ph = phi_out ? phi_out + o : nullptr;
       double* ef = efield_out ? efield_out + 3 * o : nullptr;
@@ -2079,7 +2095,7 @@ void phi_field_impl(Device& dev, const ExtBasis& orb, const ExtPairs& pairs, con
         constexpr bool kF = decltype(fld)::value, kH = decltype(hes)::value;
         ext1e_phi_gen_add_kernel<kF, kH><<<nsites, 32 * kPhiGenWarps, 0, dev.stream()>>>(
             orb.shells, orb.exps, orb.coefs, rys, pairs.a + pairs.nsmall, pairs.b + pairs.nsmall, nbig, d_cart, nc,
-            coords, zs, nsites, ph, ef, hs);
+            coords, site_zetas, zw.z[w], nsites, ph, ef, hs);
       });
       LDFT_CUDA(gpuGetLastError());
     }
