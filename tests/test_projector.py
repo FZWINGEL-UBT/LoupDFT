@@ -7,7 +7,7 @@ import pytest
 from pyscf import gto
 
 from loupdft.projector import FrozenOrbitalProjector, _water_template, ao_rotation, water_projector
-from loupdft.solvation import Embedding
+from loupdft.solvation import Embedding, SolvEngine
 
 from test_solvation_ext1e import _rhf_vac_grad, _solve_rhf_with_hook, _water_mol
 from test_solvation_fused import SHIFT, _gauge_shift
@@ -263,3 +263,42 @@ def test_shielding_per_atom_basis():
     assert abs(out[2][1] - ref.e_tot) < 2e-5
     with pytest.raises(ValueError):
         mn.shielding(list("OHHOHH"), x, basis=["pcSseg-1"] * 5, **kw)
+
+
+def test_solvent_projector_mixture_and_ions():
+    """Any molecule: kinds and conformers get their own template, same V on device and host, exact rotations, GIAO
+    gauge shift; water alone reproduces water_projector."""
+    from loupdft.projector import solvent_projector, water_projector
+
+    rng = np.random.default_rng(3)
+    mecn = np.array([[0, 0, 0], [0, 0, 2.77], [0, 0, 4.95], [1.95, 0, -0.7], [-0.97, 1.69, -0.7],
+                     [-0.97, -1.69, -0.7]], float)
+    sp = ["C", "C", "N", "H", "H", "H"]
+    a = mecn @ _rot(1).T + [6.0, 0.0, 1.0]
+    b = mecn @ _rot(2).T + rng.normal(size=(6, 3)) * 0.05 + [-6.5, 1.0, 0.0]
+    ion = np.array([[0.5, 6.5, 0.0]])
+    species = sp + ["O", "H", "H"] + ["Cl"] + sp
+    pos = np.vstack([a, WATERS[0], ion, b])
+    ids = np.array([5] * 6 + [6] * 3 + [7] + [8] * 6)
+    q = {("Cl",): -1}
+    out = []
+    for sh in (np.zeros(3), SHIFT):
+        mol = _water_mol(shift=sh)
+        proj, index = solvent_projector(species, pos + sh, ids, charges=q, xc="hf", basis=BASIS)
+        assert len(proj.parts) == 3 and sorted(index.tolist()) == list(range(16))
+        host = proj.bind(mol)
+        v, h = host.v.copy(), host.giao_h1()
+        eng = SolvEngine(mol)
+        proj.bind(mol, eng)
+        assert np.max(np.abs(proj.v - v)) < 1e-9
+        assert np.max(np.abs(proj.giao_h1() - h)) < 1e-9
+        eng.close()
+        out.append((mol, v, h))
+    assert np.max(np.abs(out[0][1] - out[1][1])) < 1e-9
+    assert np.max(np.abs(out[1][2] - out[0][2] - _gauge_shift(out[0][0], out[0][1]))) < 1e-8
+    mol = _water_mol()
+    w = np.vstack(WATERS)
+    n = len(w)
+    p1 = solvent_projector(["O", "H", "H"] * (n // 3), w, np.arange(n) // 3, xc="hf", basis=BASIS)[0].bind(mol)
+    p2 = water_projector(["O", "H", "H"] * (n // 3), w, xc="hf", basis=BASIS)[0].bind(mol)
+    assert np.max(np.abs(p1.v - p2.v)) < 1e-12

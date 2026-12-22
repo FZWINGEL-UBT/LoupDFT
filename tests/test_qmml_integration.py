@@ -618,6 +618,31 @@ def test_mode_a_snapshot_pipeline_sharding_and_thole(tmp_path: Path):
     assert len(s0["frame_indices"]) == 2 and len(s1["frame_indices"]) == 2
 
 
+def test_presets_and_run_frame():
+    """preset(): overrides, unknown names; run_frame() equals carving by hand + evaluate_snapshot."""
+    assert SnapshotNMRConfig.preset() == SnapshotNMRConfig.preset("full_mace")
+    assert SnapshotNMRConfig.preset().outer_solvent is None
+    assert SnapshotNMRConfig.preset("hybrid", basis="pcSseg-2").basis == "pcSseg-2"
+    assert SnapshotNMRConfig.preset("hybrid").outer_cavity == "droplet"
+    assert SnapshotNMRConfig.preset("periodic").r_drop is None
+    with pytest.raises(ValueError, match="full_mace"):
+        SnapshotNMRConfig.preset("nope")
+
+    cl = get_molecule("acetone_4h2o")
+    atoms = cl.to_ase()
+    cfg = SnapshotNMRConfig.preset("full_mace", level="3b", charge_split=False, basis="def2-svp", grid_level=1,
+                                   classical_charge_map={"O": -0.834, "H": 0.417},
+                                   classical_alpha_map={"O": 5.7494, "H": 2.7927})
+    pipe = SnapshotNMRPipeline(cfg)
+    x, sym = atoms.get_positions(), atoms.get_chemical_symbols()
+    res = pipe.run_frame(x, None, sym, cl.mol_ids)
+    drop = unwrap_and_carve_droplet(x, None, sym, cl.mol_ids, (0,), cfg.r_qm_shell, cfg.r_drop)
+    want, _ = pipe.evaluate_snapshot(drop)
+    assert res["solute_symbols"] == [sym[i] for i in res["solute_indices"]]
+    assert res["n_emb_atoms"] == 12
+    np.testing.assert_allclose(res["sigma_iso"], want["sigma_iso"], atol=1e-4)
+
+
 # =============================================================================
 # 3. Cross-Engine LoupMD MACE-POLAR-1-M Integration Tests (Skipped without loupmd)
 # =============================================================================

@@ -20,7 +20,7 @@ Primary references:
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -1038,6 +1038,34 @@ class SnapshotNMRConfig:
     projector_basis: Optional[str] = None   # None: the QM basis
     # Level 3A: converge the last SCF cycles with MACE-POLAR's multipoles held (see Embedding.freeze_polarizer)
     freeze_polarizer: bool = False
+    # Continuum tolerance that follows the density change during the SCF (ImplicitSolvent.adaptive_tol)
+    adaptive_pcm: bool = False
+    # Net charges of ionic solvent molecules by their symbols in input order, e.g. {("O", "H", "H", "H"): 1}
+    solvent_charges: Optional[Dict[Tuple[str, ...], int]] = None
+
+    @classmethod
+    def preset(cls, name: str = "full_mace", solvent: str = "water", **overrides) -> "SnapshotNMRConfig":
+        """A tested combination of settings by name; keyword arguments replace single fields.
+
+        ``full_mace``: solute QM, all solvent within 8 A as MACE-POLAR multipoles with frozen-orbital repulsion,
+        vacuum outside. ``periodic``: the same with the whole box and its images. ``hybrid``: ``full_mace`` plus a
+        dielectric beyond the droplet. ``hbond_qm``: ``hybrid`` with the solvent molecules within 2.1 A of the solute
+        in the QM region. ``reference``: the same with 2.5 A, the level the others were compared against.
+
+        ``solvent`` names the dielectric (any entry of ``solvation.SOLVENT_DB``); the explicit molecules are whatever
+        the frames contain. Errors against ``reference`` are known for water only."""
+        base = dict(level="3a", xc="pbe0", basis="pcSseg-1", r_drop=8.0, outer_solvent=None, charge_split=True,
+                    projector=True, freeze_polarizer=True, use_kabsch_warmstart=False,
+                    scf_options={"lagged_hooks": True, "coarse_grid_level": 0, "coarse_switch": 1e-2,
+                                 "single_switch": 1e-4})
+        from .solvation import resolve_solvent
+        resolve_solvent(solvent)
+        dielectric = dict(outer_solvent=solvent, outer_method="iefpcm", outer_cavity="droplet", adaptive_pcm=True)
+        extra = {"full_mace": {}, "periodic": dict(r_drop=None, periodic=True), "hybrid": dielectric,
+                 "hbond_qm": dict(dielectric, r_qm_shell=2.1), "reference": dict(dielectric, r_qm_shell=2.5)}
+        if name not in extra:
+            raise ValueError(f"unknown preset {name!r}; available: {', '.join(extra)}")
+        return cls(**{**base, **extra[name], **overrides})
 
 
 class SnapshotNMRPipeline:
@@ -1286,12 +1314,19 @@ class SnapshotNMRPipeline:
                     pauli_wall=wall,
                 )
             if cfg.projector:
-                from .projector import water_projector
+                from .projector import solvent_projector, water_projector
                 if wall is not None:
                     raise ValueError("projector and pauli_wall_map both model exchange repulsion; give one")
-                emb_obj.projector, emb_obj._proj_index = water_projector(
-                    droplet.emb_species, coords_bohr, droplet.emb_mol_ids, xc=cfg.xc,
-                    basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
+                kw = dict(xc=cfg.xc, basis=cfg.projector_basis or cfg.basis, scale=cfg.projector_scale)
+                _, first = np.unique(droplet.emb_mol_ids, return_index=True)
+                sizes = np.diff(np.append(np.sort(first), len(droplet.emb_species)))
+                if np.all(sizes == 3) and sorted(set(droplet.emb_species)) == ["H", "O"]:
+                    pair = water_projector(droplet.emb_species, coords_bohr, droplet.emb_mol_ids, **kw)
+                else:
+                    pair = solvent_projector(droplet.emb_species, coords_bohr, droplet.emb_mol_ids,
+                                             charges=cfg.solvent_charges,
+                                             near=np.asarray(droplet.qm_positions) * ANG_TO_BOHR, **kw)
+                emb_obj.projector, emb_obj._proj_index = pair
         if cfg.periodic:
             from .periodic_images import PeriodicImages
             if self.level not in ("2", "3a") or emb_obj is None or droplet.cell is None:
@@ -1306,8 +1341,13 @@ class SnapshotNMRPipeline:
             solvent_obj = ImplicitSolvent(
                 method=cfg.outer_method, solvent=cfg.outer_solvent or "water", eps=cfg.outer_eps, embedding=emb_obj,
                 cavity=(centers, np.full(len(centers), (cfg.r_drop + cfg.outer_pad_ang) * ANG_TO_BOHR)))
+        elif cfg.outer_cavity == "qm" and solvent_obj is not None and emb_obj is not None:
+            warnings.warn("outer_cavity='qm' puts the continuum on top of the embedded solvent; 'droplet' starts it at "
+                          "the droplet's edge", stacklevel=3)
         elif cfg.outer_cavity not in ("qm", "droplet"):
             raise ValueError(f"outer_cavity must be 'qm' or 'droplet', got {cfg.outer_cavity!r}")
+        if solvent_obj is not None and cfg.adaptive_pcm:
+            solvent_obj.adaptive_tol = True
         return solvent_obj, emb_obj, polarizer_obj
 
     def evaluate_snapshot(
@@ -1338,23 +1378,8 @@ class SnapshotNMRPipeline:
             if len(emb_pos) > 0:
                 emb_pos = emb_pos @ rot.T + kb.translation[None, :]
 
-        aligned_droplet = CarvedDroplet(
-            qm_indices=droplet.qm_indices,
-            solute_indices=droplet.solute_indices,
-            emb_indices=droplet.emb_indices,
-            outer_indices=droplet.outer_indices,
-            qm_positions=qm_pos,
-            qm_species=droplet.qm_species,
-            qm_mol_ids=droplet.qm_mol_ids,
-            emb_positions=emb_pos,
-            emb_species=droplet.emb_species,
-            emb_mol_ids=droplet.emb_mol_ids,
-            solute_com_orig=droplet.solute_com_orig,
-            needs_outer_continuum=droplet.needs_outer_continuum,
-            n_qm_solvent_mols=droplet.n_qm_solvent_mols,
-            n_emb_mols=droplet.n_emb_mols,
-            n_outer_mols=droplet.n_outer_mols,
-        )
+        aligned_droplet = replace(droplet, qm_positions=qm_pos, emb_positions=emb_pos,
+                                  cell=None if droplet.cell is None else np.asarray(droplet.cell) @ rot.T)
 
         mol = _build_pyscf_mol(
             aligned_droplet.qm_species,
@@ -1377,6 +1402,7 @@ class SnapshotNMRPipeline:
         opts.update(cfg.scf_options)
         mf = NativeUKS(mol, **opts) if cfg.spin != 0 else NativeRKS(mol, **opts)
 
+        mf._purpose = "nmr"
         dm0 = reorthonormalize_dm0(prev_mf, mol) if cfg.use_kabsch_warmstart else None
         try:
             e_tot = float(mf.kernel(dm0=dm0))
@@ -1435,6 +1461,20 @@ class SnapshotNMRPipeline:
                 solvent_obj.close()
 
         return record, mf
+
+    def run_frame(self, positions, cell, symbols, mol_ids, qm_mol_ids: Sequence[int] = (0,)) -> Dict[str, Any]:
+        """Shieldings of the solute (molecules ``qm_mol_ids``) in one frame: positions in Angstrom, cell (3, 3) or None.
+
+        Carves the frame with the config's ``r_qm_shell`` and ``r_drop`` and runs ``evaluate_snapshot``. The record
+        (``sigma_iso``, ``sigma_tensor``, ``e_tot_ha``, ``wall_s``, ...) also has ``solute_symbols`` and
+        ``solute_indices``, the atoms in the order of the shieldings."""
+        cfg = self.config
+        droplet = unwrap_and_carve_droplet(positions=positions, cell=cell, species=symbols, mol_ids=mol_ids,
+                                           qm_mol_ids=qm_mol_ids, r_qm_shell=cfg.r_qm_shell, r_drop=cfg.r_drop)
+        record, _ = self.evaluate_snapshot(droplet)
+        n = len(droplet.solute_indices)
+        record.update(solute_symbols=list(droplet.qm_species[:n]), solute_indices=np.asarray(droplet.solute_indices))
+        return record
 
     def compute_reference_shielding(
         self,
