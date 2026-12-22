@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import loupdft.molecular_nmr as mn
+from loupdft.gto_scf import NativeRKS
 from loupdft.solvation import Embedding, ImplicitSolvent
 
 L = 26.0
@@ -40,16 +41,51 @@ def _hooks(kind):
     return dict(solvent=pcm) if kind == "pcm" else dict(solvent=pcm, embedding=Embedding(x, **pol))
 
 
+@pytest.fixture
+def scf_hook_calls(monkeypatch):
+    """Count the guess, iterations, phase rebuilds and final checks, but not NMR response."""
+    iterate = NativeRKS._iterate
+    calls = []
+
+    def measured(mf, *args, **kwargs):
+        counts = {}
+        calls.append(counts)
+
+        def counted(name, evaluate):
+            def run(*args, **kwargs):
+                result = evaluate(*args, **kwargs)
+                counts[name] += 1
+                return result
+            return run
+
+        with monkeypatch.context() as scoped:
+            for name in ("solvent", "embedding"):
+                hook = getattr(mf, name)
+                if hook is not None:
+                    counts[name] = 0
+                    scoped.setattr(hook, "energy_vmat", counted(name, hook.energy_vmat))
+            return iterate(mf, *args, **kwargs)
+
+    monkeypatch.setattr(NativeRKS, "_iterate", measured)
+    return calls
+
+
 @pytest.mark.parametrize("kind", ["static", "polarizer", "pcm", "both"])
-def test_lagged_matches_every_cycle(kind):
+def test_lagged_matches_every_cycle(kind, scf_hook_calls):
     out = []
     for lagged in (False, True):
+        hooks = _hooks(kind)
         _, iso, mf = mn.shielding(list("OHH"), ANG, xc="pbe0", basis="pcSseg-1", device="native", conv_tol=1e-10,
                                   return_mf=True, scf_options={"verbose": False, "lagged_hooks": lagged,
-                                                               "hook_tol": 1e-6}, **_hooks(kind))
-        assert mf.converged and mf.resident_scf == lagged
-        out.append((mf.e_tot, np.asarray(iso), mf.hook_updates, mf.cycles))
-        mf.close()
+                                                               "hook_tol": 1e-6}, **hooks)
+        with mf:
+            assert mf.converged and mf.resident_scf == lagged
+            assert scf_hook_calls[-1].keys() == hooks.keys()
+            out.append((mf.e_tot, np.asarray(iso), mf.hook_updates))
     assert abs(out[0][0] - out[1][0]) < 1e-8
     assert np.max(np.abs(out[0][1] - out[1][1])) < 5e-3
-    assert out[1][2] < out[0][3]
+    eager, lagged = scf_hook_calls
+    for name in eager:
+        detail = f"{kind}/{name}: eager={eager[name]}, lagged={lagged[name]}, hook_updates={out[1][2]}"
+        assert 0 < lagged[name] < eager[name], detail
+        assert lagged[name] == out[1][2], detail
