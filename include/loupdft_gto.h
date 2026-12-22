@@ -115,6 +115,10 @@ int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, do
  * decisions (1 switch grid, 2 establish reference, 4 converged)]. Re-evaluate after a phase switch. */
 int ldft_gto_scf_evaluate(ldft_gto* g, int mode, int coarse, double* out);
 int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double damping, double shift);
+/* During a solve: a new core Hamiltonian (n x n, e.g. with an updated solvent potential), used from the next
+ * evaluate on, and the current occupied orbitals (n x nocc, column-major). */
+int ldft_gto_scf_set_core(ldft_gto* g, const double* h);
+int ldft_gto_scf_occupied(ldft_gto* g, double* c);
 /* Returns final canonical orbital energies, column-major coefficients and K seconds. Pass null eps to
  * abandon an incomplete solve. Releases the SCF workspace in both cases. */
 int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time);

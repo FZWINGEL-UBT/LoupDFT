@@ -200,7 +200,8 @@ class NativeRKS:
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
                  k_local=None, k_method=None, cosx_grid_level=None, fit_method=None, ldf_rdom=None, ldf_pcut=None,
-                 neural_xc_hook=None, solvent=None, embedding=None, *, gpus=None):
+                 neural_xc_hook=None, solvent=None, embedding=None, *, gpus=None, lagged_hooks=False,
+                 hook_tol=1e-5):
         from .gto_mgpu import parse_gpus
         self.gpus = parse_gpus(gpus)
         key = xc.lower().replace(" ", "")
@@ -261,6 +262,10 @@ class NativeRKS:
         # optional duck-typed implicit solvent and explicit/polarizable embedding objects
         self.solvent = solvent
         self.embedding = embedding
+        # lagged_hooks: keep the SCF on the GPU with solvent / embedding: their potential is refreshed when the
+        # residual has dropped tenfold and at convergence, until its largest element changes by < hook_tol (Ha)
+        self.lagged_hooks, self.hook_tol = bool(lagged_hooks), float(hook_tol)
+        self.hook_updates = 0
         self.grad_mm = None
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
@@ -275,6 +280,19 @@ class NativeRKS:
         # Python callbacks need the density each cycle; bind() may also consume the fine grid.
         return (type(self) is NativeRKS and self.neural_xc_hook is None
                 and self.solvent is None and self.embedding is None)
+
+    def _lagged(self):
+        return (self.lagged_hooks and type(self) is NativeRKS and self.neural_xc_hook is None
+                and (self.solvent is not None or self.embedding is not None))
+
+    def _hook_energy_vmat(self, dm, is_final=False):
+        """(E, V) of the solvent and embedding hooks."""
+        e, v = 0.0, np.zeros((self.mol.nao, self.mol.nao))
+        for hook in (self.solvent, self.embedding):
+            if hook is not None:
+                eh, vh = hook.energy_vmat(dm, is_final=is_final)
+                e, v = e + float(eh), v + np.asarray(vh, dtype=np.float64)
+        return e, v
 
     def _auto_profile(self):
         # No extrapolation to other engines, functionals, bases, grid/screening settings
@@ -639,6 +657,23 @@ class NativeRKS:
         initial = np.asfortranarray(initial, float)
         eps = np.empty(n)
         coeff = np.empty((n, n), order="F")
+        lagged = self._lagged()
+        h, v_ext, seen = self.h, None, np.inf
+        if lagged:
+            v_ext = self._hook_energy_vmat(initial @ initial.T)[1]
+            h = np.asfortranarray(self.h + v_ext)
+            self.hook_updates, c_occ = 1, np.empty((n, nocc), order="F")
+
+        def hooks_now():
+            check(api.ldft_gto_scf_occupied(handle, _ptr(c_occ)))
+            self.hook_updates += 1
+            return self._hook_energy_vmat(2.0 * c_occ @ c_occ.T)[1]
+
+        def use(v):
+            nonlocal v_ext
+            v_ext = v
+            check(api.ldft_gto_scf_set_core(handle, _ptr(np.asfortranarray(self.h + v))))
+
         k_time = c_double()
         metrics = np.empty(4)
         kind = -1 if self.kind is None else self.fit._KINDS[self.kind]
@@ -652,7 +687,7 @@ class NativeRKS:
         check(api.ldft_gto_scf_begin(
             handle, nocc, min(self.diis_space, self.max_cycle), kind, c_double(self.x_scale), c_double(self.c_scale),
             c_double(self.hyb), int(self.k_method == "cosx"), c_double(self.mol.energy_nuc()), _ptr(tol),
-            _ptr(self.h), _ptr(self.s), _ptr(initial), initial.shape[1], int(mode == single)))
+            _ptr(h), _ptr(self.s), _ptr(initial), initial.shape[1], int(mode == single)))
         outputs = (None, None, None)
         try:
             for it in range(1, self.max_cycle + 1):
@@ -661,8 +696,13 @@ class NativeRKS:
                     print(f"SCF {it:3d} E {metrics[0]:.12f} |[F,D]| {metrics[1]:.2e}", flush=True)
                 decision = int(metrics[3])
                 if decision & 4:
-                    self.converged = True
-                    break
+                    v = hooks_now() if lagged else None
+                    if v is None or np.abs(v - v_ext).max() < self.hook_tol:
+                        self.converged = True
+                        break
+                    use(v)
+                    check(api.ldft_gto_scf_evaluate(handle, mode, int(coarse), _ptr(metrics)))
+                    decision, seen = 0, metrics[1]
                 if decision & 1:
                     self._use_grid(self.grids, fine.result() if fine is not None else None)
                     if self.k_method == "cosx":
@@ -679,11 +719,18 @@ class NativeRKS:
                     damping = self.damping if it <= self.damp_cycles and self.damping > 0 else 0.0
                     check(api.ldft_gto_scf_advance(handle, int(bool(decision)), int(it >= self.diis_start),
                                                    c_double(damping), c_double(self.level_shift)))
+                    if lagged and 0.1 * seen > metrics[1] > 10.0 * self.conv_tol_grad:
+                        seen = metrics[1]
+                        use(hooks_now())   # the orbitals of the next evaluation: no extra Fock build
             outputs = (_ptr(eps), _ptr(coeff), byref(k_time))
         finally:
             # Release the separate DIIS arena even if host grid construction failed.
             check(api.ldft_gto_scf_end(handle, *outputs))
         self.e_tot = metrics[0]
+        if lagged:   # the hooks' energy of this density instead of the linear term
+            co = coeff[:, :nocc]
+            dm = 2.0 * co @ co.T
+            self.e_tot += self._hook_energy_vmat(dm, is_final=True)[0] - float(np.einsum("ij,ij->", dm, v_ext))
         self.mo_energy, self.mo_coeff, self.mo_occ = eps, coeff, occ
         if self.kind is not None:
             self.nelec_grid = metrics[2]
@@ -719,7 +766,7 @@ class NativeRKS:
         if not hasattr(self, "fit") and mol.nao >= 200:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
-                if self._plain_rks():
+                if self._plain_rks() or (self._lagged() and self.solvent is None):
                     guess, fine = self._build(pool, initial_factor, s_initial)
                 else:
                     guess = pool.submit(initial_factor, s_initial)
@@ -750,7 +797,7 @@ class NativeRKS:
         occ[:nocc] = 2.0
         # Re-evaluate on every solve: update_embedding/update_solvent reuse the fit.
         resident = os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1")
-        self.resident_scf = (resident != "0" and nocc > 0 and self._plain_rks()
+        self.resident_scf = (resident != "0" and nocc > 0 and (self._plain_rks() or self._lagged())
                              and not self.k_local and self.fit._in_core_df
                              and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0")
         if self.resident_scf:

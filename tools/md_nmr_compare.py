@@ -323,7 +323,7 @@ def cmd_nmr(a):
     pauli = load_pauli(a.pauli)
     settings = dict(tag=a.tag or a.xc, xc=a.xc, basis=a.basis, auxbasis=a.auxbasis, grid=a.grid, level=a.level, r_drop=r_drop,
                     r_qm_shell=a.r_qm_shell, outer=a.outer, polar_model=a.polar_model, sigma=a.sigma,
-                    split=bool(a.split), pauli=pauli, gpu=phys, warm_start=bool(a.warm_start),
+                    split=bool(a.split), pauli=pauli, lagged_hooks=bool(a.lagged_hooks), gpu=phys, warm_start=bool(a.warm_start),
                     adaptive_pcm=bool(a.adaptive_pcm), frames=a.frames,
                     host=os.uname().nodename, lib=os.environ["LOUPDFT_LIB"],
                     slurm_job=os.environ.get("SLURM_JOB_ID"))
@@ -426,6 +426,8 @@ def cmd_nmr(a):
                 # A warm density skips the coarse-grid and single-precision start-up phases: they cost a fixed ~10
                 # cycles even from a converged density (ala4 L3A: 12 cycles staged, 3 without).
                 scf_opts = {"verbose": False}
+                if a.lagged_hooks:
+                    scf_opts["lagged_hooks"] = True
                 if rot is not None:
                     scf_opts.update(coarse_grid_level=None, single_switch=None)
 
@@ -449,6 +451,7 @@ def cmd_nmr(a):
                     ref = np.array(np.asarray(drop.qm_positions)[:n_sol])
                 both = time.perf_counter() - t1
                 rec.update(nmr_s=timer.s, scf_s=both - (timer.s or 0.0), cycles=int(getattr(mf, "cycles", -1)),
+                           hook_updates=int(getattr(mf, "hook_updates", 0)),
                            e_tot=float(mf.e_tot), nao=int(mf.mol.nao),
                            iso=[round(float(x), 5) for x in np.asarray(iso)[:n_sol]], status="ok")
                 if pol is not None:
@@ -690,6 +693,8 @@ def main():
     q.add_argument("--split", action="store_true",
                    help="2m/3a: each water atom's MACE-POLAR charge as point nucleus + Gaussian electron cloud "
                    "(charge penetration) instead of one Gaussian of --sigma")
+    q.add_argument("--lagged-hooks", action="store_true",
+                   help="SCF on the GPU; solvent and embedding potentials refreshed only when the density has moved")
     q.add_argument("--pauli", default=None,
                    help="JSON file {element: [A_Ha, beta_Bohr^-2]} (e.g. from tools/fit_pauli_wall.py): a local "
                    "Gaussian exchange-repulsion wall on each embedded atom (2m, 3a, 3b, 2c)")

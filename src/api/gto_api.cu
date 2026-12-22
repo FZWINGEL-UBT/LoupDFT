@@ -452,6 +452,20 @@ int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double dampi
   });
 }
 
+int ldft_gto_scf_set_core(ldft_gto* g, const double* h) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && h, "gto: SCF core update without an active solve");
+    g->scf->set_core(h);
+  });
+}
+
+int ldft_gto_scf_occupied(ldft_gto* g, double* c) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && c, "gto: SCF orbitals without an active solve");
+    g->scf->occupied(c);
+  });
+}
+
 int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->scf, "gto: SCF end without an active solve");

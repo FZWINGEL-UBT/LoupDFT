@@ -29,6 +29,9 @@ class GtoScf {
   // Only scalar energy, residual norm, electron count and decision bits leave the GPU.
   void evaluate(Mode mode, bool coarse, double* metrics);
   void advance(bool restart, bool extrapolate, double damping, double shift);
+  // Replace the core Hamiltonian during a solve (external potential that follows the density).
+  void set_core(const double* h) { dev_.upload(h_, h, nn_ * sizeof(double)); }
+  void occupied(double* c) const { dev_.download(c, c_, no_ * sizeof(double)); }
   void finish(double* eps, double* c, double* k_time);
   // Internal diagonalization helper; nvcc requires public device-lambda owners.
   const double* recycled_occupied(bool refresh);
