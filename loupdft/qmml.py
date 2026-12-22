@@ -1029,7 +1029,8 @@ class SnapshotNMRConfig:
     projector: bool = False
     # Outer continuum: "qm" = cavity on the QM atoms (the continuum overlaps the embedded waters and does not see
     # them); "droplet" = spheres of r_drop + outer_pad_ang on the solute atoms, polarized by the embedded multipoles too
-    outer_cavity: str = "qm"
+    # "auto" = "droplet" where it is available (Levels 2 and 3A with r_drop, PCM methods), else "qm" with a warning
+    outer_cavity: str = "auto"
     outer_pad_ang: float = 2.0
     # Whole periodic box of embedded solvent with Ewald electrostatics (periodic_images.py) and no continuum. Needs
     # every solvent molecule embedded (r_drop=None) and outer_solvent=None.
@@ -1342,18 +1343,27 @@ class SnapshotNMRPipeline:
             if solvent_obj is not None or droplet.n_outer_mols or droplet.n_qm_solvent_mols:
                 raise ValueError("periodic=True needs r_drop=None, no QM solvent shell and no outer continuum")
             emb_obj.images = PeriodicImages(droplet.cell * ANG_TO_BOHR)
-        if cfg.outer_cavity == "droplet" and solvent_obj is not None and emb_obj is not None:
+        cavity, why = cfg.outer_cavity, "'droplet' starts it at the droplet's edge"
+        if cavity not in ("auto", "qm", "droplet"):
+            raise ValueError(f"outer_cavity must be 'auto', 'qm' or 'droplet', got {cavity!r}")
+        if cavity == "auto":
+            missing = [reason for bad, reason in (
+                (cfg.r_drop is None, "r_drop is not set"),
+                (self.level == "3b", "Level 3B does not support it"),
+                ("".join(filter(str.isalpha, cfg.outer_method.lower())) not in ImplicitSolvent._PCM_METHODS,
+                 f"{cfg.outer_method} does not support it")) if bad]
+            cavity = "qm" if missing else "droplet"
+            why = f"the 'droplet' cavity is not available here: {'; '.join(missing)}"
+        if cavity == "droplet" and solvent_obj is not None and emb_obj is not None:
             if cfg.r_drop is None:
                 raise ValueError("outer_cavity='droplet' needs r_drop")
             centers = np.asarray(droplet.qm_positions)[:len(droplet.solute_indices)] * ANG_TO_BOHR
             solvent_obj = ImplicitSolvent(
                 method=cfg.outer_method, solvent=cfg.outer_solvent or "water", eps=cfg.outer_eps, embedding=emb_obj,
                 cavity=(centers, np.full(len(centers), (cfg.r_drop + cfg.outer_pad_ang) * ANG_TO_BOHR)))
-        elif cfg.outer_cavity == "qm" and solvent_obj is not None and emb_obj is not None:
-            warnings.warn("outer_cavity='qm' puts the continuum on top of the embedded solvent; 'droplet' starts it at "
-                          "the droplet's edge", stacklevel=3)
-        elif cfg.outer_cavity not in ("qm", "droplet"):
-            raise ValueError(f"outer_cavity must be 'qm' or 'droplet', got {cfg.outer_cavity!r}")
+        elif solvent_obj is not None and emb_obj is not None:
+            warnings.warn(f"the outer continuum overlaps the embedded solvent (cavity on the QM atoms); {why}",
+                          stacklevel=3)
         if solvent_obj is not None and cfg.adaptive_pcm:
             solvent_obj.adaptive_tol = True
         return solvent_obj, emb_obj, polarizer_obj

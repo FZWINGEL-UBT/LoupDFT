@@ -768,8 +768,9 @@ def main():
     q.add_argument("--outer-solvent", default="water", help="dielectric of the outer continuum")
     q.add_argument("--lagged-hooks", action="store_true",
                    help="SCF on the GPU; solvent and embedding potentials refreshed only when the density has moved")
-    q.add_argument("--outer-cavity", choices=("qm", "droplet"), default="qm",
-                   help="continuum cavity: around the QM atoms (overlaps the embedded waters) or around the droplet")
+    q.add_argument("--outer-cavity", choices=("auto", "qm", "droplet"), default="auto",
+                   help="continuum cavity: around the droplet, or around the QM atoms (overlaps the embedded waters); "
+                   "auto: the droplet where the level and continuum support it")
     q.add_argument("--outer-pad", type=float, default=2.0,
                    help="droplet cavity: sphere radius on the solute atoms = r_drop + this (Angstrom)")
     q.add_argument("--shell-basis", default=None,

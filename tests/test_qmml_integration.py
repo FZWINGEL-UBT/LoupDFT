@@ -618,6 +618,34 @@ def test_mode_a_snapshot_pipeline_sharding_and_thole(tmp_path: Path):
     assert len(s0["frame_indices"]) == 2 and len(s1["frame_indices"]) == 2
 
 
+def test_outer_cavity_default():
+    """The continuum starts at the droplet's edge by default; where that is unavailable the old cavity is used, loudly."""
+    cl = get_molecule("acetone_4h2o")
+    atoms = cl.to_ase()
+    x, sym = atoms.get_positions(), atoms.get_chemical_symbols()
+    far = x[-3:] + np.array([0.0, 0.0, 40.0])       # one water outside the droplet: the continuum is needed
+    x, sym, ids = np.vstack([x, far]), list(sym) + list(sym[-3:]), list(cl.mol_ids) + [max(cl.mol_ids) + 1]*3
+    kw = dict(basis="def2-svp", r_drop=8.0, classical_charge_map={"O": -0.834, "H": 0.417})
+
+    def build(**over):
+        cfg = SnapshotNMRConfig(**{**kw, "level": "2", **over})
+        drop = unwrap_and_carve_droplet(x, None, sym, ids, (0,), cfg.r_qm_shell, cfg.r_drop)
+        assert drop.needs_outer_continuum
+        return SnapshotNMRPipeline(cfg)._build_solvent_and_embedding(drop)[0]
+
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        solv = build()
+    assert np.allclose(solv.cavity[1], (8.0 + 2.0) / 0.529177210903) and solv.embedding is not None
+    for over, reason in ((dict(outer_method="ddcosmo"), "ddcosmo"), (dict(level="3b"), "Level 3B"),
+                         (dict(outer_cavity="qm"), "droplet's edge")):
+        with pytest.warns(UserWarning, match=reason):
+            assert build(**over).cavity is None
+    with pytest.raises(ValueError, match="outer_cavity"):
+        build(outer_cavity="sphere")
+
+
 def test_presets_and_run_frame():
     """preset(): overrides, unknown names; run_frame() equals carving by hand + evaluate_snapshot."""
     assert SnapshotNMRConfig.preset() == SnapshotNMRConfig.preset("full_mace")
