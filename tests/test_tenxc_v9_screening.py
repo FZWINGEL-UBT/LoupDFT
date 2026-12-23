@@ -148,6 +148,35 @@ def test_dense_log_rpa_high_frequency_rank_one():
                                [energy, energy, curvature], rtol=2e-8, atol=0.)
 
 
+def test_dense_response_across_zero_rank_node(monkeypatch):
+    """The staged Pi and Y must not leak between a finite node, a zero pivot and the next finite node."""
+    monkeypatch.setenv("LOUPDFT_NMR_UK_THR", "0")
+    mol = gto.M(atom='P 0 0 0; P 0 2 2; P 2 0 2; P 2 2 0', basis='def2-svp', verbose=0)
+    with TenXCV7.v8(mol, auxbasis='def2-universal-jkfit', use_thc=False, for_response=True, **KW).build() as tx:
+        n, no, nv = tx.fit_j.naux, 8, 36
+        eye = np.eye(mol.nao)
+        b = .2 * np.eye(n, no*nv).reshape(n, no, nv)
+        b1 = np.random.default_rng(413).normal(scale=.01, size=(3, n, no, nv))
+        freq = np.array([.3, 1., 2.**30, 2.])
+        weights = np.array([.1, .2, .5, .3])
+
+        def response(nodes):
+            return _v7_nmr_response_rks(
+                tx.fit_j, eye[:, :no], 0, eye[:, no:no+nv], np.zeros(no), np.linspace(.7, 2., nv),
+                b, b1, np.zeros((3, no, no)), np.zeros((3, nv, nv)), np.array([[.2, .1, .4, .3]]),
+                freq[nodes], weights[nodes], sigma2=2*S, mr_mode_int=4, return_mv=True, return_mk=True,
+                return_freq_derivs=True,
+            )
+
+        combined = response(slice(None))
+        separate = [response([j]) for j in range(len(freq))]
+    release_cached_devices()
+    for actual, terms in zip(combined[:-2], zip(*separate)):
+        np.testing.assert_allclose(actual, sum(terms), rtol=2e-10, atol=2e-12)
+    for k in (-2, -1):
+        np.testing.assert_allclose(combined[k], np.concatenate([r[k] for r in separate]), rtol=2e-10, atol=2e-12)
+
+
 def test_degenerate_screened_response_and_complex_finite_field():
     """Hold gaps equal and whiten two transitions so the high-cutoff modes coincide."""
     mol = _h2()

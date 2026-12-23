@@ -2920,7 +2920,13 @@ void GtoDf::exchange_projected(const double* m0, const double* m1, const double*
     gemm(dev_, 'N', 'N', nr, 1, np, 1., w_, nr, cw, np, 0., cfit, nr);
   }
   ScopedDfEmu emu(dev_);
-  const bool direct = emu.active;
+  // cuBLAS often leaves rectangular occupied products on weak FP64 units.
+  // Use ordinary RI-K's eight-slice path for the magnetic projection only:
+  // rounding in the earlier real-Z source propagates into both response legs.
+  const bool magnetic_ozaki = mag && n >= 64 && occ >= 16 && emu.prev_mode == 0 &&
+                              !std::getenv("LOUPDFT_NMR_EMU") && !std::getenv("LOUPDFT_GTO_GEMM_EMU") &&
+                              !std::getenv("LOUPDFT_OZAKI") && !std::getenv("LOUPDFT_OZAKI_SLICES");
+  const bool direct = emu.active && !magnetic_ozaki;
   const int branches = combined_exchange() ? 2 : 1;
   const double* maps[] = {w_, wj_};  // column-major W^T, nr x np
   const i64 room = static_cast<i64>(ar.capacity() - ar.used());

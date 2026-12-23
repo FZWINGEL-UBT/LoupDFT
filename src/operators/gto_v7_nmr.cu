@@ -25,7 +25,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <vector>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include "core/arena.hpp"
 #include "core/error.hpp"
@@ -178,7 +182,7 @@ inline void sym_eigh(Device& dev, int n, double* d_a, double* d_w, std::vector<d
 // Complete-pivoted Cholesky factorization Pi0 = L L^T (L is n x r_out, column-major) via LAPACK dpstrf
 // (Higham, 1990; Lucas, LAPACK WN 161). Handles rank-deficient PSD Pi0 cleanly without inversion and is
 // ~4x faster than CPU dsyevd. The caller checks LAPACK availability and size before staging Pi0.
-inline bool factor_host_pi0(Device& dev, int n, std::vector<double>& h_a, double* d_lmat, int& r_out) {
+inline int pivot_pi0(int n, std::vector<double>& h_a, std::vector<double>& h_l) {
   const i64 n64 = n;
   double dmax = 0.0;
   for (int i = 0; i < n; ++i) {
@@ -195,10 +199,9 @@ inline bool factor_host_pi0(Device& dev, int n, std::vector<double>& h_a, double
   std::vector<int> h_piv(static_cast<std::size_t>(n), 0);
   int rank = 0;
   const int rc = host_lapack::pstrf_lower(n, h_a.data(), h_piv.data(), rank, tol);
-  if (rc < 0 || rank < 0 || rank > n) return false;
-  r_out = rank;
-  if (rank == 0) return true;
-  std::vector<double> h_l(static_cast<std::size_t>(n64) * static_cast<std::size_t>(rank), 0.0);
+  if (rc < 0 || rank < 0 || rank > n) return -1;
+  if (rank == 0) return 0;
+  h_l.assign(n64 * rank, 0.0);
   for (int col = 0; col < rank; ++col) {
     const double* src_col = h_a.data() + static_cast<std::size_t>(col) * n;
     double* dst_col = h_l.data() + static_cast<std::size_t>(col) * n;
@@ -206,8 +209,7 @@ inline bool factor_host_pi0(Device& dev, int n, std::vector<double>& h_a, double
       dst_col[h_piv[static_cast<std::size_t>(row)]] = src_col[row];
     }
   }
-  dev.upload(d_lmat, h_l.data(), h_l.size() * sizeof(double));
-  return true;
+  return rank;
 }
 
 inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* d_lmat, int& r_out) {
@@ -215,7 +217,10 @@ inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* 
   if (!host_lapack::has_pstrf() || n <= 0 || n > cpu_max_n) return false;
   std::vector<double> h_a(static_cast<std::size_t>(n) * n);
   dev.download(h_a.data(), d_pi0, h_a.size() * sizeof(double));
-  return factor_host_pi0(dev, n, h_a, d_lmat, r_out);
+  std::vector<double> h_l;
+  r_out = pivot_pi0(n, h_a, h_l);
+  if (r_out > 0) dev.upload(d_lmat, h_l.data(), h_l.size() * sizeof(double));
+  return r_out >= 0;
 }
 
 __global__ LDFT_HIP_BOUNDS(256) void trace_prod_kernel(int n, const double* __restrict__ a,
@@ -1660,7 +1665,7 @@ struct DysonAuxFreqState {
 };
 
 struct DysonAuxSolver {
-  // Bound the extra host matrices (second log pair and next Y) to 24 MiB.
+  // At most five extra host matrices (second log pair, next Y, Pi and L): 40 MiB.
   static constexpr int kMaxStagedAux = 1024;
   // The staged lookahead forms the same auxiliary products as eval_ground.
   static constexpr auto v7_gemm = v7_nmr_detail::v7_gemm<true>;
@@ -1751,8 +1756,23 @@ struct DysonAuxSolver {
     bool valid = false;
   };
   LogFactor log_factor[2];
-  std::vector<double> next_y;
+  std::vector<double> next_y, next_pi, next_l, log_diag;
   int next_rank = -1;
+  bool overlap = false;
+  // Last member: even on exception the worker joins before its inputs die.
+  // Only the submitting thread touches the device, including all transfers.
+  std::future<int> pending;
+
+  template <class F>
+  static auto host_task(F solve) {
+    return std::async(std::launch::async | std::launch::deferred, [solve] {
+#if defined(_OPENMP)
+      // A new thread need not inherit the caller's OpenMP team size.
+      omp_set_num_threads(1);
+#endif
+      return solve();
+    });
+  }
 
   static double log1pmx(double x) {
     if (x < 1.0e-4) return -x * x * (0.5 - x * ((1.0 / 3.0) - x * (0.25 - 0.2 * x)));
@@ -1761,7 +1781,7 @@ struct DysonAuxSolver {
 
   void factor_log(LogFactor& f, double s_log) {
     auto& a = f.a;
-    auto& diag = h_eig;
+    auto& diag = log_diag;
     if (dense_psd) diag.resize(naux);
     f.valid = false;
     double tr_x = 0.0, frob2_x = 0.0;
@@ -1812,19 +1832,33 @@ struct DysonAuxSolver {
     v7_gemm(*dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, vh, naux, 0.0, d_tmpp2, naux, oz);
   }
 
+  void stage_pivot(const double* pi0) {
+    // When serial, the previous Y has already been consumed by eval_ground.
+    auto& pi = overlap ? next_pi : next_y;
+    pi.resize(static_cast<i64>(naux) * naux);
+    dev->download(pi.data(), pi0, pi.size() * sizeof(double));
+    if (overlap) pending = host_task([this] { return pivot_pi0(naux, next_pi, next_l); });
+  }
+
+  int solve_y() {
+    return host_lapack::syevd_batch(next_rank, 1, next_y.data(), next_y.size(), h_eig.data(), next_rank);
+  }
+
   // Full-rank mode 2 only. The current magnetic response uses Z, Vul and A0
   // but no longer needs N. Reuse N for the next L, without storing OV panels.
   void stage_next(const double* pi0) {
-    int r = 0;
-    next_rank = -1;
-    if (!factor_host_pi0(*dev, naux, next_y, d_nr, r)) return;
-    next_rank = r;
+    next_rank = overlap ? pending.get() : pivot_pi0(naux, next_y, next_l);
+    const int r = next_rank;
+    if (r < 0) return;
     if (r > 0) {
+      dev->upload(d_nr, next_l.data(), next_l.size() * sizeof(double));
       v7_gemm(*dev, 'N', 'N', naux, r, naux, 1.0, d_k_aux, naux, d_nr, naux, 0.0, d_tmpp3, naux, oz);
       v7_gemm(*dev, 'T', 'N', r, r, naux, 1.0, d_nr, naux, d_tmpp3, naux, 0.0, d_y0, r, oz);
       symmetrize_cm(*dev, r, d_y0);
       next_y.resize(static_cast<i64>(r) * r);
       dev->download(next_y.data(), d_y0, next_y.size() * sizeof(double));
+      h_eig.resize(r);
+      if (overlap && r >= 256) pending = host_task([this] { return solve_y(); });
     }
     for (int j = 0; j < 2; ++j) {
       auto& a = log_factor[j].a;
@@ -1834,15 +1868,12 @@ struct DysonAuxSolver {
     }
   }
 
-  // Called on the submitting thread while the device works through the queued
-  // skew response. All transfers finish on this thread, so on exception there
-  // is no worker or asynchronous transfer that could outlive these vectors.
+  // The two Log-RPA inverses and Y solve have disjoint host scratch.
   void solve_next() {
     if (next_rank < 0) return;
     for (auto& f : log_factor) factor_log(f, 0.5 * mr_beta);
     if (next_rank > 0) {
-      h_eig.resize(next_rank);
-      const int info = host_lapack::syevd_batch(next_rank, 1, next_y.data(), next_y.size(), h_eig.data(), next_rank);
+      const int info = pending.valid() ? pending.get() : solve_y();
       LDFT_REQUIRE(info == 0, "gto_v7_nmr: host_lapack::syevd_batch failed with info " << info);
     }
   }
@@ -1893,6 +1924,19 @@ struct DysonAuxSolver {
         device.download(a.data(), uv, nn * sizeof(double));
       }
     }
+
+    // K construction may synchronize for the U_K spectrum. Start the two
+    // metric solves before that barrier, not after K has drained the stream.
+    overlap = stage_sqrt && naux >= 256 && host_lapack::can_overlap();
+    auto solve_metrics = [this, nn] {
+      h_eig.resize(2 * naux);
+      for (int j = 0; j < 2; ++j) {
+        const int info = host_lapack::syevd_batch(naux, 1, log_factor[j].a.data(), nn, h_eig.data() + j * naux, naux);
+        LDFT_REQUIRE(info == 0, "gto_v7_nmr: Log-RPA metric eigensolve failed with info " << info);
+      }
+    };
+    std::future<void> metrics;
+    if (overlap) metrics = host_task(solve_metrics);
 
     if (run_dyson) {
       if (is_drpa) {
@@ -2005,13 +2049,8 @@ struct DysonAuxSolver {
     }
     if (!run_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa) return;
 
-    if (stage_sqrt) {
-      h_eig.resize(2 * naux);
-      for (int j = 0; j < 2; ++j) {
-        const int info = host_lapack::syevd_batch(naux, 1, log_factor[j].a.data(), nn, h_eig.data() + j * naux, naux);
-        LDFT_REQUIRE(info == 0, "gto_v7_nmr: Log-RPA metric eigensolve failed with info " << info);
-      }
-    }
+    if (overlap) metrics.get();
+    else if (stage_sqrt) solve_metrics();
     auto build_psd_sqrt = [&](const double* d_src, double* d_dst) {
       ArenaScope sc_sq(ar);
       double* d_uv = ar.alloc<double>(nn);
@@ -3230,10 +3269,10 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       v7_gemm(dev, 'N', 'T', nv, nv, vv_k, alpha, left, nv, right, nv, beta, d_tvv, nv, oz_resp);
     }
   };
-  auto form_pi0 = [&](const double* xr) {
+  auto form_pi0 = [&](const double* xr, double* pi) {
     v7_gemm(dev, 'T', 'N', naux, naux, static_cast<int>(nov), 2.0 * kSpinFactor, d_b0, static_cast<int>(nov), xr,
-            static_cast<int>(nov), 0.0, d_pi0, naux, oz);
-    symmetrize_cm(dev, naux, d_pi0);
+            static_cast<int>(nov), 0.0, pi, naux, oz);
+    symmetrize_cm(dev, naux, pi);
   };
   for (int m = 0; m < nomega; ++m) {
     ArenaScope sc_freq(ar);
@@ -3251,7 +3290,22 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       d_xr[idx] = b * (d * inv);
       d_xi[idx] = b * (w * inv);
     });
-    if (!pipeline || m == 0) form_pi0(d_xr);
+    if (!pipeline || m == 0) form_pi0(d_xr, d_pi0);
+    const bool stage = pipeline && m + 1 < nomega;
+    const bool early = stage && dyson.overlap;
+    auto prepare_next = [&](double* pi) {
+      const double wnext2 = omegas[m + 1] * omegas[m + 1];
+      parallel_for(dev, nbuf, [=] __device__(i64 idx) {
+        const double d = d_ev[idx % nv64] - d_eo[(idx / nv64) % noc64];
+        const double inv = 1.0 / (d * d + wnext2);
+        d_s3[idx] = d_b0[idx] * (d * inv);
+      });
+      form_pi0(d_s3, pi);
+      dyson.stage_pivot(pi);
+    };
+    // Pi1 is dead until the magnetic stage. Use its storage for the next
+    // polarization so the CPU pivot can run throughout this ground response.
+    if (early) prepare_next(d_pi1);
 
     // 2) Ground-state Dyson + optional MR-OS-Ring -> Wc0, energies, m_v_lo/hi, m_k_aux, frequency-common factors
     DysonAuxFreqState fstate;
@@ -3259,6 +3313,10 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
     dyson.eval_ground(d_pi0, scale, d_wc0, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss,
                       fstate, &ew_m);
     if (out_e_omega) out_e_omega[m] = ew_m;
+    if (early) {
+      std::swap(d_pi0, d_pi1);
+      dyson.stage_next(d_pi0);
+    }
 
     // 3) Ground-state response contractions using ONE O(N_aux^2 N_o N_v) GEMM: d_s1 = B0 @ Wc0
     //    Use magnetic precision only for response contractions, not the energy above.
@@ -3284,22 +3342,8 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       out_de_dw[m] = (-4.0 * kSpinFactor) * dot[0];
     }
 
-    // Pi0 is dead after the mode-2 ground response. Recompute just Xr for
-    // the next node in an unused panel; do not retain all transition tensors.
-    const bool stage = pipeline && m + 1 < nomega;
-    if (stage) {
-      const double wnext2 = omegas[m + 1] * omegas[m + 1];
-      parallel_for(dev, nbuf, [=] __device__(i64 idx) {
-        const double d = d_ev[idx % nv64] - d_eo[(idx / nv64) % noc64];
-        const double inv = 1.0 / (d * d + wnext2);
-        d_s3[idx] = d_b0[idx] * (d * inv);
-      });
-      form_pi0(d_s3);
-      // The next Y is dead until the next eigensolve. Stage Pi0 there
-      // before submitting P0 and Pi1 so the CPU pivoting overlaps them.
-      dyson.next_y.resize(nn);
-      dev.download(dyson.next_y.data(), d_pi0, nn * sizeof(double));
-    }
+    // Serial LAPACK still overlaps the pivot with queued P0 and Pi1 work.
+    if (stage && !early) prepare_next(d_pi0);
 
     // P0_vv += (-2s*scale) * (yr_pa^T xr_pa - yi_pa^T xi_pa)
     vv_product(d_yr, d_xr, +1.0, 0.0);
@@ -3331,7 +3375,7 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
           d_pi1[idx] = (2.0 * kSpinFactor) * (d_tmpp[idx] - d_tmpp[tr]);
         });
 
-        if (stage && x == 0) dyson.stage_next(d_pi0);
+        if (stage && !early && x == 0) dyson.stage_next(d_pi0);
 
         // 4b) Compute d_wc1 (1*nn) from d_pi1 using frequency-common Dyson + MR-Ring factors
         dyson.eval_mag(d_pi0, d_pi1, d_wc1, fstate);

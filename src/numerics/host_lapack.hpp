@@ -18,6 +18,8 @@ void set_library(const std::string& path);
 std::string library();
 // True when a host LAPACK shared library is loaded and ready for direct calls.
 bool available();
+// Two independent one-thread solves can run without changing process-wide BLAS settings.
+bool can_overlap();
 // Largest order solved on the host (0 = never) and largest batch: many small matrices (k-points) are the
 // batched GPU solvers' case (measured on an RTX 4000 Ada, PLAN.md: up to 192 rows and 4 matrices gain, 16 and
 // 29 small ones lose). BLAS threads for matrices of 128 rows or more (smaller ones always take one).

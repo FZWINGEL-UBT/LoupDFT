@@ -337,6 +337,14 @@ void set_library(const std::string& path) {
 std::string library() { return ready().path; }
 bool available() { return ready().handle != nullptr; }
 
+bool can_overlap() {
+#if defined(_OPENMP)
+  if (omp_in_parallel() || omp_get_max_threads() != 1) return false;
+#endif
+  const State& s = ready();
+  return s.threads_local && s.threads == 1;
+}
+
 void set_max_order(int n) { state().max_order = n < 0 ? 0 : n; }
 int max_order() { return state().max_order; }
 void set_max_batch(int b) { state().max_batch = b < 1 ? 1 : b; }
