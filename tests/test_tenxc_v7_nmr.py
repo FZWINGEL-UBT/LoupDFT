@@ -1804,6 +1804,10 @@ def test_v72_nmr_thc_pullback_parity_and_gauge(mol_name, atom, monkeypatch):
     pytest.param("H 0 0 0; F 0 0 .917", False, id="HF"),
     pytest.param("C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587", True, id="H2CO"),
     pytest.param("P .777 .777 .777; P .777 -.777 -.777; P -.777 .777 -.777; P -.777 -.777 .777", True, id="P4"),
+    pytest.param(
+        "P 0 0 0; Cl 0 0 2.14; Cl 0 0 -2.14; Cl 2.02 0 0; Cl -1.01 1.749371315644566 0; Cl -1.01 -1.749371315644566 0",
+        True, id="PCl5",
+    ),
 ])
 def test_v8_pgg_mixed_matches_exact(monkeypatch, atom, auto_mixed):
     """Check the automatic choice and the full tensor on both sides of the crossover."""

@@ -725,8 +725,8 @@ struct PggStrip {
 };
 
 constexpr int kPggStrip = 2048;
-// Largest validated widths, not register limits. The forward dot streams
-// occupations; stay below 48, where gamma itself can use an Ozaki product.
+// The forward dot stays below 48, where gamma itself can use an Ozaki
+// product. The magnetic pair sum has an independent mixed-precision range.
 constexpr int kPggValidatedOcc = 41;
 static_assert(kPggValidatedOcc < 48);
 
@@ -9104,11 +9104,18 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   };
   const bool explicit_oz = specified("LOUPDFT_PGG_NMR_OZ") || specified("LOUPDFT_OZAKI_SLICES") ||
                            specified("LOUPDFT_OZAKI");
-  bool wide = false;
+  bool wide = false, use_mixed = false;
 #if !defined(LDFT_HIP)
-  wide = !explicit_oz && !specified("LOUPDFT_GTO_GEMM_EMU") && need_mag && v_pgg_0 && !current_mgga &&
-         !is_full_pgg && !dev.row_split() && dev.fp64_ratio() >= 16 && nao <= 128 && ne <= 640 &&
-         npoints <= 36 * 1024 && nocc_full <= kPggValidatedOcc;
+  if (!explicit_oz && !specified("LOUPDFT_GTO_GEMM_EMU") && need_mag && v_pgg_0 && !current_mgga &&
+      !is_full_pgg && !dev.row_split() && dev.fp64_ratio() >= 16 && nao <= 144 && ne <= 768 &&
+      npoints <= 45 * 1024 && nocc_full <= 50) {
+    // Estimate directed work after compaction. Keep the original FP64
+    // dispatch outside its validated range, including explicit opt-outs.
+    const char* request = std::getenv("LOUPDFT_PGG_NMR_F32");
+    use_mixed = request ? std::strcmp(request, "1") == 0
+                        : static_cast<i64>(n_act) * n_act * nocc_full >= 400'000'000;
+    wide = use_mixed || (nao <= 128 && ne <= 640 && npoints <= 36 * 1024 && nocc_full <= kPggValidatedOcc);
+  }
 #endif
   // Shrink the spatial leaves rather than batch occupations: all occupations
   // contribute to gamma before any adjoint channel can be accumulated.
@@ -9214,11 +9221,6 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       const std::size_t free = ar.capacity() - ar.used();
       const std::size_t bytes = (partials + static_cast<i64>(n_act + kPggBlk) * r_g) * sizeof(double) + (129ULL << 20);
       fused_mag |= bytes < free;
-      const char* request = std::getenv("LOUPDFT_PGG_NMR_F32");
-      // Estimate directed pair work after point compaction. Below ~400M
-      // orbital products the savings are small relative to full-call noise.
-      const bool use_mixed = request ? std::strcmp(request, "1") == 0
-                                     : static_cast<i64>(n_act) * n_act * nocc_full >= 400'000'000;
       bulk = use_mixed && bytes + 7LL * n_act * sizeof(double) + 4 * act_occ * sizeof(float) < free;
     }
     const bool need_panels = !fused_mag || keep_oz;

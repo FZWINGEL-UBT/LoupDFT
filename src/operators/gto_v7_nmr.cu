@@ -1660,6 +1660,8 @@ struct DysonAuxFreqState {
 };
 
 struct DysonAuxSolver {
+  // Bound the extra host matrices (second log pair and next Y) to 24 MiB.
+  static constexpr int kMaxStagedAux = 1024;
   // The staged lookahead forms the same auxiliary products as eval_ground.
   static constexpr auto v7_gemm = v7_nmr_detail::v7_gemm<true>;
 
@@ -1879,7 +1881,7 @@ struct DysonAuxSolver {
     // LAPACK inputs before submitting K so the eigensolves can run while
     // the device is busy. Reuse the two bounded host lookahead matrices.
     const bool stage_sqrt = run_dyson && !is_drpa && ralda_mode == 2 && do_mr_log_rpa && mr_eta == 0.0 &&
-                            need_mag && naux >= 64 && naux <= 512 && host_lapack::available();
+                            need_mag && naux >= 64 && naux <= kMaxStagedAux && host_lapack::available();
     if (stage_sqrt) {
       ArenaScope sc_sqrt(ar);
       double* uv = ar.alloc<double>(nn);
@@ -3210,10 +3212,10 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
   double* d_tmpp = dyson.d_tmpp;
   const int oz_resp = need_mag ? nmr_mag_oz(dev, oz) : oz;
 
-  // Reuse only scratch dead between ground and magnetic stages. Bound the
-  // extra host storage (second log pair and next Y) to 3 * 512^2 doubles.
+  // Reuse only scratch dead between ground and magnetic stages.
   const bool pipeline = need_mag && dense_psd && do_mr_log_rpa && dyson.mr_eta == 0.0 && dyson.use_ralda2 &&
-                        !dyson.use_uk && naux >= 64 && naux <= 512 && nomega > 1 && host_lapack::has_pstrf();
+                        !dyson.use_uk && naux >= 64 && naux <= DysonAuxSolver::kMaxStagedAux &&
+                        nomega > 1 && host_lapack::has_pstrf();
 
   // For a small virtual square and long contraction the INT8 packing and
   // reduction cost more than native DGEMM. Leave explicit slice policies alone.
