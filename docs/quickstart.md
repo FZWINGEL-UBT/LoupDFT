@@ -245,8 +245,9 @@ Attach `ImplicitSolvent` (SwIG `"cpcm"`, `"cosmo"`, `"iefpcm"`, `"ssvpe"`, `"smd
     from loupdft.qmml import SnapshotNMRConfig, SnapshotNMRPipeline
 
     # One MD frame with tested settings: positions (N, 3) in Angstrom, cell (3, 3), symbols, one molecule id per atom
-    # (solute = 0). Presets: "full_mace" (default: MACE solvent within 8 A, vacuum outside), "periodic" (whole box with
-    # images), "hybrid" (dielectric beyond the droplet), "hbond_qm" and "reference" (QM solvent within 2.1 / 2.5 A).
+    # (solute = 0). Presets: "full_mace" (default: MACE solvent within 8 A, vacuum outside, waters near the solute respond
+    # with their orbitals), "periodic" (whole box with images), "hybrid" (dielectric beyond the droplet), "hbond_qm" and
+    # "reference" (QM solvent within 2.1 / 2.5 A).
     pipe = SnapshotNMRPipeline(SnapshotNMRConfig.preset("full_mace"))
     result = pipe.run_frame(positions, cell, symbols, mol_ids)
     print(result["solute_symbols"], result["sigma_iso"])      # ppm

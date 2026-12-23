@@ -726,10 +726,13 @@ class NativeRKS:
         # Embeddings with a cheap, strongly coupled response follow every density: the SCF then sees one consistent
         # functional instead of a potential that jumps
         each = wants_w and bool(getattr(self.embedding, "follow_each_cycle", False))
+        wants_c = lagged and hasattr(self.embedding, "set_occupied")   # C with D = 2 C C^T of the next hook call
 
         def hooks_now(is_final=False):
             check(api.ldft_gto_scf_occupied(handle, _ptr(c_occ)))
             self.hook_updates += 1
+            if wants_c:
+                self.embedding.set_occupied(c_occ)
             dm = 2.0 * (c_occ @ c_occ.T)
             e, v = self._hook_energy_vmat(dm, is_final=is_final)
             return e - float(np.einsum("ij,ij->", dm, v)), v

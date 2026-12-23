@@ -902,6 +902,11 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         form_on_device = (device_cg and not use_cosx and giao_2e == "df"
                           and solvent is None and embedding is None)
         dm_tot = None if form_on_device else xp.asarray(mf.make_rdm1())
+    responsive = getattr(embedding, "responsive", None)
+    if responsive is not None and (probes is not None or magnetic is not None or loop is not None):
+        raise ValueError("probes, magnetic and loop are not available together with responding waters")
+    if responsive is not None:    # their part of the shielding needs the first-order density on the host
+        device_cg = False
     timings["cphf_gpu"] = bool(device_cg)
 
     if not native:
@@ -1136,6 +1141,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         timings["assemble"] = time.perf_counter() - t0
     ppm = ALPHA ** 2 * 1e6
     out = (dia + para) * ppm
+    if responsive is not None:
+        t0 = time.perf_counter()
+        out = out + responsive.joint_shielding(_host(d1))
+        timings["responsive"] = time.perf_counter() - t0
     if magnetic is not None:
         t0 = time.perf_counter()
         out, observations = magnetic._apply(mol, targets, source_index, out, return_parts)
@@ -1143,7 +1152,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         timings["magnetic"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
     if return_parts:
-        parts = dict(dia=dia * ppm, para=para * ppm, timings=timings, hybrid=bool(hf_like))
+        parts = dict(dia=dia * ppm, para=para * ppm, timings=timings, hybrid=bool(hf_like),
+                     d1=None if device_cg else _host(d1))   # first-order density (host CPHF only)
         if magnetic is not None:
             parts["magnetic"] = observations
         return out, parts

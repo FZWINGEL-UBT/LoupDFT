@@ -124,6 +124,25 @@ Key low-level operators exposed on `SolvEngine` (and module-level helpers in `lo
     - **`mode="variational"` (Mode B NVE dynamics):** Because `MACE-POLAR-1` uses an unrolled 2-step non-variational neural SCF + `OneBodyMLPFieldReadout`, naive physical multipoles do not satisfy $\partial E_\text{tot}/\partial D = 0$. Variational mode feeds the exact neural external-field adjoints $(\partial E_\text{tot}/\partial\tilde{\phi}_{a,s}, \partial E_\text{tot}/\partial\nabla\tilde{\phi}_{a,s})$ across **both** probe widths back into the QM Fock matrix and returns complete $E_\text{ML}(\tilde{\phi}_\text{QM})$ as `e_pol` (zero electrostatic double-counting), guaranteeing exact conservative forces and Newton's 3rd law.
 - **FP32 SIMT convergence floor:** `MACE-POLAR-1` executes its message-passing GEMMs in FP32 SIMT, introducing a small energy scatter on large droplets ($300+$ solvent atoms). `PolarMacePolarizer.recommended_conv_tol_ha` reports `max(1e-7, 2e-9 * N_env)` Ha, which `NativeRKS.kernel()` and `NativeUKS.kernel()` apply automatically to the $|\Delta E|$ check while keeping strict commutator convergence (`conv_tol_grad`) and pure-FP64 behavior untouched (`206c671`).
 
+### Responding waters: `ResponsiveWaters` (`loupdft.responsive_water`)
+
+Default of `SnapshotNMRConfig.preset("full_mace")`. Waters within 6 Bohr of the solute (`responsive_r_cut_ang`) are not MACE-POLAR charges but frozen molecules with the occupied orbitals of one gas-phase calculation. No quantum calculation runs on the solvent and nothing is fitted to shieldings:
+
+- **Solute:** feels the waters' real densities (Gaussian multipoles plus the density-fitted rest), the Huzinaga repulsion of their orbitals and PBE[ρ + ρ_w] − PBE[ρ] on the solver's grid.
+- **Waters:** feel the solute, each other and the MACE-POLAR solvent farther out. Their orbitals follow every SCF cycle through a precomputed inverse orbital Hessian, U = −(A + B)⁻¹V.
+- **Shielding:** the waters' orbitals and their field response enter through the first-order density of all orbitals together (`joint_shielding`).
+
+Mean absolute errors in ppm against PBE0/pcSseg-1 with all molecules within 2.5 Å in the QM region, 40 frames of Ac-Ala₄-NH₂ in water:
+
+| | amide ¹H | ¹Hα | amide ¹⁵N | ¹³C=O | ¹³Cα | ¹⁷O=C |
+|---|---|---|---|---|---|---|
+| responding waters | 0.39 | 0.19 | 6.2 | 1.1 | 0.9 | 6.7 |
+| fixed waters (`responsive_water=False`) | 1.11 | 0.40 | 8.0 | 2.1 | 1.9 | 37 |
+
+One frame (53 QM atoms) takes 7 to 8 s on one MI210 with the templates stored, 3.5 s with fixed waters.
+
+Limits: closed-shell solutes, one GPU, PBE or PBE0, `lagged_hooks` and `freeze_polarizer` with stored density fitting, no nuclear gradients, no dielectric tested together with it. Only water responds; other solvent molecules keep their MACE-POLAR multipoles. The energy is not meant for energy differences. Templates (one per water shape, about 1.5 s each on one core) are stored in `$LOUPDFT_CACHE` (default `~/.cache/loupdft`), so the first frames take longer.
+
 ### Mode A: Explicit & semi-explicit snapshot NMR (`SnapshotNMRPipeline`)
 
 `SnapshotNMRConfig.preset("periodic")` requires a neutral whole cell. The sum of the QM charge and the actual static or returned solvent charges must be zero within $10^{-4}\,e$. Include counterions for charged solutes. For an automatically loaded ionic solvent model give the molecular charges by formula in `solvent_charges`; injected or pre-exported models must already produce the right solvent charge. No compensating background or periodic gradients are provided. With a droplet cavity the continuum uses the current embedding multipoles, or the held values after the polarizer freezes.
