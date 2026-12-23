@@ -71,6 +71,51 @@ void digits(Device& dev, int k, bool transposed) {
   }
 }
 
+// Independent integer oracle for partial tiles, including K tails. Every
+// packed row has exponent zero. Check all output and untouched ldc padding.
+void product(Device& dev, int rows, int cols, int width, int slices) {
+  auto& ar = dev.arena();
+  ArenaScope scope(ar);
+  std::mt19937_64 rng(8831);
+  const int ldc = rows + 3;
+  std::vector<double> x((rows + cols) * width);
+  std::vector<int8_t> digits(x.size() * slices);
+  for (int r = 0; r < rows + cols; ++r) {
+    for (int l = 0; l < width; ++l) {
+      const int i = r * width + l;
+      double v = x[i] = l == 0 ? 0.875 : std::uniform_real_distribution<double>(-1, 1)(rng);
+      for (int p = 0; p < slices; ++p) {
+        v *= 128.;
+        const int d = static_cast<int>(v);
+        digits[(r * slices + p) * width + l] = static_cast<int8_t>(d);
+        v -= d;
+      }
+    }
+  }
+  std::vector<double> got(ldc * cols, 3.);
+  auto a = ar.alloc<double>(x.size()), out = ar.alloc<double>(got.size());
+  dev.upload(a, x.data(), x.size() * sizeof(double));
+  dev.upload(out, got.data(), got.size() * sizeof(double));
+  assert(dgemm_ozaki(dev, 'T', 'N', rows, cols, width, -0.5, a, width, a + rows * width, width, 0.25, out, ldc, slices));
+  dev.download(got.data(), out, got.size() * sizeof(double));
+  for (int j = 0; j < cols; ++j) {
+    for (int i = 0; i < rows; ++i) {
+      double value = 0.;
+      for (int d = 0; d < slices; ++d) {
+        int dot = 0;
+        for (int p = 0; p <= d; ++p) {
+          const auto* left = &digits[(i * slices + p) * width];
+          const auto* right = &digits[((j + rows) * slices + d - p) * width];
+          for (int l = 0; l < width; ++l) dot += left[l] * right[l];
+        }
+        value += std::ldexp(double(dot), -7 * (d + 2));
+      }
+      assert(got[j * ldc + i] == -0.5 * value + 0.75);
+    }
+    for (int i = rows; i < ldc; ++i) assert(got[j * ldc + i] == 3.);
+  }
+}
+
 constexpr int m = 257, n = 256, k = 257, ld = m + 3;
 void generate(Device& dev, const void* context, int start, int rows, int kp, int s, int8_t* out, int* e) {
   auto a = static_cast<const double*>(context) + start;
@@ -82,6 +127,11 @@ void generate(Device& dev, const void* context, int start, int rows, int kp, int
 int main() {
   using namespace oracle;
   ldft::Device dev(32 << 20);
+  for (int s : {6, 7, 8}) product(dev, 129, 131, 193, s);
+  for (int s : {7, 8}) {
+    product(dev, 67, 35, 65, s);
+    product(dev, 35, 21, 1537, s);
+  }
   for (int width : {255, 256, 257, 449}) for (bool t : {false, true}) digits(dev, width, t);
   std::vector<double> x(ld * k), material(m * n), generated(m * n);
   for (int i = 0; i < ld * k; ++i) x[i] = std::sin(i + 0.25);

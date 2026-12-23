@@ -13,6 +13,9 @@
 #include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#if !defined(LDFT_HIP)
+#include "numerics/ozaki_imma.cuh"
+#endif
 
 namespace ldft {
 namespace {
@@ -33,29 +36,28 @@ __global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double s
   for (i64 j = blockIdx.y * blockDim.y + threadIdx.y; j < n; j += gridDim.y * blockDim.y) {
     // Each partition is a subset of the same overflow-bounded INT32 dot.
     // Combine before conversion so the FP64 diagonal order stays identical.
-    int dot = sum[i + j * lds];
+    const i64 plane = lds * ((n + 3) & ~3);
+    auto dot = [&](int diagonal) {
+      const int32_t* src = sum + i + j * lds + diagonal * Parts * plane;
+      int value = src[0];
 #pragma unroll
-    for (int p = 1; p < Parts; ++p) dot += sum[i + (j + i64(p) * ((n + 3) & ~3)) * lds];
-    const double v = static_cast<double>(dot) * scale;
+      for (int p = 1; p < Parts; ++p) value += src[p * plane];
+      return static_cast<double>(value);
+    };
+    const double v = dot(0) * scale;
     double x = first ? v : acc[i + j * m] + v;
     if constexpr (Diagonals > 1) {
       // The integer planes share a padded stride. Fold in the original
       // left-to-right FP64 order, with exact base-128 weights.
-      const i64 plane = lds * ((n + 3) & ~3);
       double weight = 0x1p-21;
 #pragma unroll
       for (int p = 1; p < Diagonals; ++p) {
-        x += static_cast<double>(sum[i + j * lds + p * plane]) * weight;
+        x += dot(p) * weight;
         weight *= 0x1p-7;
       }
     }
     if constexpr (Last) {
-      const int power = e[i] + f[j];
-      const double scaled = power >= -1022 && power <= 1023
-                                ? x * __longlong_as_double(static_cast<long long>(1023 + power) << 52)
-                                : ldexp(x, power);
-      double& out = c[i + j * ldc];
-      out = beta == 0.0 ? alpha * scaled : alpha * scaled + beta * out;
+      ozaki_store(x, e[i] + f[j], alpha, beta, c[i + j * ldc]);
     } else {
       acc[i + j * m] = x;
     }
@@ -267,13 +269,19 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
   const i64 skp = static_cast<i64>(s) * kp;
   const std::size_t fixed = static_cast<std::size_t>(skp * n4 + 4LL * n + 4096);
   if (room < fixed) return false;
-  // per row of a chunk of C: its slices, int32 sums, the FP64 accumulator, the exponent
-  const double per_row = static_cast<double>(skp) + 4.0 * n4 + 8.0 * n + 4.0 + 64.0;
+#if defined(LDFT_OZAKI_IMMA)
+  const bool fused = (s == 7 || s == 8) && kp <= 192 && kp % 32 == 0 && m >= 64 && n >= 16 && n <= 65535 * 32;
+  const bool group_split = split && m <= 64 && n <= 64 && (s == 7 || s == 8);
+#else
+  constexpr bool fused = false, group_split = false;
+#endif
+  // Short fused products need only the packed row and its exponent.
+  const double per_row = static_cast<double>(skp) + (fused ? 0.0 : 4.0 * n4 + 8.0 * n) + 4.0 + 64.0;
   i64 mc = split ? m : static_cast<i64>(0.9 * static_cast<double>(room - fixed) / per_row);
   mc = std::min<i64>(mc, m);
   if (mc < std::min(m, 32)) return false;
   if (mc < m) mc = std::max<i64>(32, mc / 32 * 32);
-  const i64 mcp = (mc + 15) / 16 * 16;
+  const i64 mcp = fused ? mc : (mc + 15) / 16 * 16;
 
   // op(A)(i, l) = a[i sr + l sl]; op(B)(l, j) = b[j sr + l sl] (as rows j of op(B)^T)
   const i64 a_sr = op_a == 'N' ? 1 : lda, a_sl = op_a == 'N' ? lda : 1;
@@ -290,10 +298,11 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
   // registers instead of streaming an FP64 accumulator after every GEMM.
   // Cap the stack at 64 MiB. Never shrink a row chunk to make it fit.
   const i64 plane = mcp * n4;
-  const bool staged = !split && (s == 7 || s == 8) && plane <= (1LL << 21) &&
-                      s * plane * sizeof(int32_t) + 256 <= ar.capacity() - ar.used();
-  int32_t* sum = ar.alloc<int32_t>(plane * (split ? kParts : staged ? s : 1));
-  double* acc = staged ? nullptr : ar.alloc<double>(mc * n);
+  const i64 dots = plane * (split ? kParts : 1);
+  const bool staged = !fused && (!split || group_split) && s >= 6 && s <= 8 && dots <= (1LL << 21) &&
+                      s * dots * sizeof(int32_t) + 256 <= ar.capacity() - ar.used();
+  int32_t* sum = fused ? nullptr : ar.alloc<int32_t>(dots * (staged ? s : 1));
+  double* acc = fused || staged ? nullptr : ar.alloc<double>(mc * n);
   const int32_t one = 1, zero = 0;
   for (i64 i0 = 0; i0 < m; i0 += mc) {
     const int mi = static_cast<int>(std::min<i64>(mc, m - i0));
@@ -305,7 +314,34 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
       slices_of(dev, ai, a_sr, a_sl, mi, k, kp, e, s, false, as);
     }
     const int mi4 = (mi + 15) / 16 * 16;  // padded rows (sums never read): cuBLAS 13.4 on sm_89 refuses some m % 16 != 0
-    for (int d = 2; d <= s + 1; ++d) {
+    const dim3 block(64, 4), grid((mi + 63) / 64, std::min((n + 3) / 4, 65535));
+#if defined(LDFT_OZAKI_IMMA)
+    if (fused) {
+      const dim3 tiles((mi + 63) / 64, (n + 31) / 32);
+      if (s == 7)
+        ozaki_short<7><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, as, bs, e, f, alpha, beta, c + i0, ldc);
+      else
+        ozaki_short<8><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, as, bs, e, f, alpha, beta, c + i0, ldc);
+      LDFT_CUDA(gpuGetLastError());
+      continue;
+    }
+    // A single grid amortizes the partially filled wave at the end of
+    // each diagonal. Leave long, already saturated products to cuBLAS.
+    const bool grouped = staged && (split || (mi >= 128 && n >= 128 && kp >= 192 && kp <= 2048));
+    if (grouped) {
+      if (split) {
+        const dim3 tiles((mi + 31) / 32, (n + 31) / 32, s * kParts);
+        ozaki_planes<kParts><<<tiles, 128, 0, dev.stream()>>>(mi, n, kp, skp, as, bs, sum, mcp);
+      } else {
+        const dim3 tiles((mi + 127) / 128, (n + 127) / 128, s);
+        ozaki_planes<1><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, skp, as, bs, sum, mcp);
+      }
+      LDFT_CUDA(gpuGetLastError());
+    }
+#else
+    constexpr bool grouped = false;
+#endif
+    for (int d = 2; !grouped && d <= s + 1; ++d) {
       const int kk = (d - 1) * kp;
       {
         const int8_t* bd = bs + static_cast<i64>(s - d + 1) * kp;
@@ -331,24 +367,31 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
         LDFT_REQUIRE(st == CUBLAS_STATUS_SUCCESS, "ozaki: cuBLAS INT8 product status " << st << " (m " << m << " n " << n
                                                     << " k " << k << " mi4 " << mi4 << " kk " << kk << ")");
       }
-      if (staged && d != s + 1) continue;
-      const dim3 block(64, 4), grid((mi + 63) / 64, std::min((n + 3) / 4, 65535));
-      auto add = [&]<int Parts, int Count = 1>() {
-        if constexpr (Count > 1) {
-          add_diagonal<true, 1, Count><<<grid, block, 0, dev.stream()>>>(
-              mi, n, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
-        } else {
-          const double scale = std::ldexp(1.0, -7 * d);
-          if (d == s + 1)
-            add_diagonal<true, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
-          else
-            add_diagonal<false, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
-        }
+      if (staged) continue;
+      auto add = [&]<int Parts>() {
+        const double scale = std::ldexp(1.0, -7 * d);
+        if (d == s + 1)
+          add_diagonal<true, Parts><<<grid, block, 0, dev.stream()>>>(
+              mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
+        else
+          add_diagonal<false, Parts><<<grid, block, 0, dev.stream()>>>(
+              mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
       };
-      if (staged && s == 7) add.template operator()<1, 7>();
-      else if (staged) add.template operator()<1, 8>();
-      else if (split) add.template operator()<kParts>();
+      if (split) add.template operator()<kParts>();
       else add.template operator()<1>();
+      LDFT_CUDA(gpuGetLastError());
+    }
+    if (staged) {
+      auto fold = [&]<int Parts, int Count>() {
+        add_diagonal<true, Parts, Count><<<grid, block, 0, dev.stream()>>>(
+            mi, n, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
+      };
+      if (split) {
+        if (s == 7) fold.template operator()<kParts, 7>();
+        else fold.template operator()<kParts, 8>();
+      } else if (s == 6) fold.template operator()<1, 6>();
+      else if (s == 7) fold.template operator()<1, 7>();
+      else fold.template operator()<1, 8>();
       LDFT_CUDA(gpuGetLastError());
     }
   }
