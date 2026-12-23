@@ -28,9 +28,18 @@ struct NuclearShielding {
   int nocc = 0;
   const double* factors = nullptr;
   std::chrono::steady_clock::time_point* contraction_start = nullptr;
+  const double* zetas = nullptr;  // optional host [atom], overrides uniform zeta
 
   // Each rank owns complete tensors for [begin,end). No matrix reduction across ranks.
   void contract(Device& dev, const GtoDf::DevBasis& orb, const double* rys, double* d_mat, int begin, int end) const;
 };
+
+// Host-only effective shielding, also usable on archival totals without an active molecular handle.
+void magnetic_contract(int n, const double* sites, int m, const double* probes, const double* zeta,
+                       double p, double q, double ppm, int nc, const double* c, int nd, const double* d,
+                       double* out, bool combine);
+void magnetic_readout(int n, const double* sites, const double* z, int m, const double* probes,
+                      const double* zeta, double p, double q, double ppm, const double* weights,
+                      const double* point, const double* high, const double* low, double* out, double* chi);
 
 }  // namespace ldft::gto

@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "core/parallel_for.cuh"
+#include "loupdft_gto.h"
 #include "numerics/blas.hpp"
 
 namespace ldft::gto {
@@ -26,32 +28,136 @@ struct Dots {
 double worst_relative(const double* rr, const double* bb) {
   double worst = 0.0;
   for (int x = 0; x < 3; ++x) {
-    if (bb[x] > 0) {
-      const double rel = std::sqrt(rr[2 * x]) / std::sqrt(bb[x]);
-      if (!std::isfinite(rel)) return rel;
-      worst = std::max(worst, rel);
-    }
+    // A homogeneous direction is solved by zero; never discard an invalid
+    // or nonzero residual just because the RHS norm vanished.
+    if (bb[x] == 0. && rr[2 * x] == 0.) continue;
+    if (!(bb[x] > 0.) || !std::isfinite(bb[x])) return std::numeric_limits<double>::infinity();
+    const double rel = std::sqrt(rr[2 * x]) / std::sqrt(bb[x]);
+    if (!std::isfinite(rel)) return rel;
+    worst = std::max(worst, rel);
   }
   return worst;
 }
 
+// The independent imaginary orbital coordinates here are U_ai, not 2 U_ai:
+// a spin pair contributes 2 (ea-ei) U_ai^2 to the energy. Thus the solver
+// represents E''/4. Absorb sqrt(w)/2 into the real vertex adjoint H so both
+// the Hessian and the field source have the same normalization.
+//
+// For triangle t, O and V are the occupied and virtual values at its vertices.
+// (sqrt(w)/2 J u)_t = sum_{p in t,i} H_ip (u^T V)_ip. Store just H and V,
+// never the ntriangle x (occ*virt) rotation Jacobian.
+struct LoopProjection {
+  int points, occ, virt;
+  double *h, *v;
+};
+
+// Replace dpsi by H times the three directional loop derivatives, then apply
+// V to return to rotation space. dpsi has three (occ x points) blocks.
+void loop_pullback(Device& dev, LoopProjection loop, double* dpsi, double alpha, double beta, double* out) {
+  const int m = loop.points, o = loop.occ, v = loop.virt;
+  const i64 om = i64(o) * m, width = 3LL * o;
+  const double* h = loop.h;
+  double* dl = dev.arena().alloc<double>(m);  // 3 fields x (m/3) triangles
+  reduce_rows(dev, m, width, [=] __device__(i64 row, i64 j) {
+    const i64 index = row * width + j;
+    return h[index % om] * dpsi[index];
+  }, dl);
+  parallel_for(dev, 3 * om, [=] __device__(i64 i) { dpsi[i] = h[i % om] * dl[i / width]; });
+  gemm_batched(dev, 'N', 'T', v, o, m, alpha, loop.v, v, 0, dpsi, o, om, beta, out, v, i64(v) * o, 3);
+}
+
+LoopProjection setup_loops(Device& dev, int n, int o, const double* coeff, const ldft_gto_loop& loops,
+                           const double* left, double* rhs) {
+  LDFT_REQUIRE(loops.count > 0 && loops.count <= std::numeric_limits<int>::max() / 3 &&
+               loops.points && loops.centres && loops.ao && loops.weights && left &&
+               loops.density_floor > 0 && std::isfinite(loops.density_floor), "gto: invalid GIAO loop collocation");
+  for (int t = 0; t < loops.count; ++t)
+    LDFT_REQUIRE(loops.weights[t] >= 0 && std::isfinite(loops.weights[t]), "gto: invalid GIAO loop weight");
+  Arena& ar = dev.arena();
+  const int m = 3 * loops.count, v = n - o;
+  const i64 om = i64(o) * m, nm = i64(n) * m, no = i64(n) * o;
+  double* h = ar.alloc<double>(om);
+  double* virt = ar.alloc<double>(i64(v) * m);
+  LoopProjection loop{m, o, v, h, virt};
+  ArenaScope setup(ar);
+  double* ao = ar.alloc<double>(nm);
+  dev.upload(ao, loops.ao, nm * sizeof(double));
+  gemm_batched(dev, 'T', 'T', v, m, n, 1., coeff + no, n, 0, ao, m, 0, 0., virt, v, 0, 1);
+  {
+    ArenaScope links(ar);
+    double* occ = ar.alloc<double>(om);
+    double* weights = ar.alloc<double>(loops.count);
+    double* gram = ar.alloc<double>(2LL * m);
+    dev.upload(weights, loops.weights, loops.count * sizeof(double));
+    gemm_batched(dev, 'T', 'T', o, m, n, 1., coeff, n, 0, ao, m, 0, 0., occ, o, 0, 1);
+    // One-spin gamma_ab = O_a.O_b. Its three real links and three densities
+    // are sufficient even for London orbitals; d(rho) multiplies a zero loop.
+    reduce_rows_k<6>(dev, loops.count, o, [=] __device__(i64 t, i64 i, double* a) {
+      const double* p = occ + t * 3 * o + i;
+      const double x = p[0], y = p[o], z = p[2 * o];
+      a[0] += x * y; a[1] += y * z; a[2] += z * x;
+      a[3] += x * x; a[4] += y * y; a[5] += z * z;
+    }, gram);
+    const double floor = loops.density_floor;
+    parallel_for(dev, om / 3, [=] __device__(i64 j) {
+      const i64 t = j / o, idx = t * 3 * o + j % o;
+      const double* g = gram + 6 * t;
+      const double s = .5 * sqrt(weights[t]) / ((g[3] + floor) * (g[4] + floor) * (g[5] + floor));
+      const double x = occ[idx], y = occ[idx + o], z = occ[idx + 2 * o];
+      h[idx] = s * g[1] * (g[2] * y - g[0] * z);
+      h[idx + o] = s * g[2] * (g[0] * z - g[1] * x);
+      h[idx + 2 * o] = s * g[0] * (g[1] * x - g[2] * y);
+    });
+  }
+  double* dpsi = ar.alloc<double>(3 * om);
+  {
+    ArenaScope field(ar);
+    double* dl = ar.alloc<double>(3 * no);
+    double* centres = ar.alloc<double>(3LL * n);
+    double* points = ar.alloc<double>(3LL * m);
+    double* phase = ar.alloc<double>(nm);
+    dev.upload(dl, left, 3 * no * sizeof(double));
+    dev.upload(centres, loops.centres, 3LL * n * sizeof(double));
+    dev.upload(points, loops.points, 3LL * m * sizeof(double));
+    // London (J. Phys. Radium 8, 397, 1937), with the symmetric metric
+    // connection -Co S1_oo/2. left is the spin-pair factor, hence the 1/2.
+    gemm_batched(dev, 'N', 'T', o, m, n, .5, dl, o, no, ao, m, 0, 0., dpsi, o, om, 3);
+    for (int x = 0; x < 3; ++x) {
+      const int y = (x + 1) % 3, z = (x + 2) % 3;
+      parallel_for(dev, nm, [=] __device__(i64 i) {
+        const double* r = points + 3 * (i % m);
+        const double* c = centres + 3 * (i / m);
+        phase[i] = -.5 * (c[y] * r[z] - c[z] * r[y]) * ao[i];
+      });
+      gemm_batched(dev, 'T', 'T', o, m, n, 1., coeff, n, 0, phase, m, 0, 1., dpsi + x * om, o, 0, 1);
+    }
+  }
+  loop_pullback(dev, loop, dpsi, -1., 1., rhs);  // rhs -= J^T W b / 4
+  return loop;
+}
+
 }  // namespace
 
-int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* energy, const double* rhs,
+int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* energy, double* rhs,
                double hybrid, double tol, int max_cycle, CphfProduct predictor, CphfProduct replacement,
-               const std::function<void(const double*, double*, CphfProduct)>& exchange, double* u, double* relative) {
+               const std::function<void(const double*, double*, CphfProduct)>& exchange, double* u, double* relative,
+               const ldft_gto_loop* loops, const double* left) {
   const int virt = n - occ;
   const i64 nn = i64(n) * n, no = i64(n) * occ, vo = i64(virt) * occ;
   *relative = 0.0;
   if (!vo) return 0;
-  if (hybrid == 0.0) {
+  if (occ == 1) loops = nullptr;  // A rank-one cyclic product is real at every field.
+  if (!loops && hybrid == 0.0) {
     parallel_for(dev, 3 * vo, [=] __device__(i64 i) { u[i] = rhs[i] / gap(energy, occ, virt, i % vo); });
     return 0;
   }
 
   Arena& arena = dev.arena();
   ArenaScope scope(arena);
-  double* k = arena.alloc<double>(3 * nn);
+  const auto loop = loops ? setup_loops(dev, n, occ, coeff, *loops, left, rhs) : LoopProjection{};
+  const double k_scale = loops ? 1. : -.5 * hybrid;
+  double* k = arena.alloc<double>(3 * (hybrid ? nn : vo));
   double* factors = arena.alloc<double>(3 * no);
   double* p = arena.alloc<double>(3 * vo);
   double* r = arena.alloc<double>(3 * vo);
@@ -60,13 +166,22 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
   // D1 = X Co^T - Co X^T, X = 2 Cv p. Contract K with Co first. Once K Co
   // is in factors, the projection fits at the front of K itself.
   auto project = [&](const double* v, CphfProduct precision) {
-    gemm_batched(dev, 'N', 'N', n, occ, virt, 2.0, cv, n, 0, v, virt, vo, 0.0, factors, n, no, 3);
-    {
-      ArenaScope scratch(arena);
-      exchange(factors, k, precision);
+    if (hybrid) {
+      gemm_batched(dev, 'N', 'N', n, occ, virt, 2.0, cv, n, 0, v, virt, vo, 0.0, factors, n, no, 3);
+      {
+        ArenaScope scratch(arena);
+        exchange(factors, k, precision);
+      }
+      gemm_batched(dev, 'N', 'N', n, occ, n, 1.0, k, n, nn, coeff, n, 0, 0.0, factors, n, no, 3);
+      gemm_batched(dev, 'T', 'N', virt, occ, n, 1.0, cv, n, 0, factors, n, no, 0.0, k, virt, vo, 3);
     }
-    gemm_batched(dev, 'N', 'N', n, occ, n, 1.0, k, n, nn, coeff, n, 0, 0.0, factors, n, no, 3);
-    gemm_batched(dev, 'T', 'N', virt, occ, n, 1.0, cv, n, 0, factors, n, no, 0.0, k, virt, vo, 3);
+    if (loops) {
+      ArenaScope scratch(arena);
+      const i64 om = i64(occ) * loop.points;
+      double* dpsi = arena.alloc<double>(3 * om);
+      gemm_batched(dev, 'T', 'N', occ, loop.points, virt, 1., v, virt, vo, loop.v, virt, 0, 0., dpsi, occ, om, 3);
+      loop_pullback(dev, loop, dpsi, 1., -.5 * hybrid, k);
+    }
   };
 
   // A TF32 recurrence can report a tiny residual while the recomputed
@@ -98,11 +213,11 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
       ++iterations;
       project(p, product);
       const int prev = cycle & 1, next = 1 - prev;
-      // A p = (ev - eo) p - ax/2 Cv^T K[D1] Co. Reuse K for Ap and
+      // A p = gap p - ax/2 Cv^T K[D1] Co + J^T W J p/4. Reuse K for Ap and
       // factors for the preconditioned residual until the next projection.
       reduce_rows_tiled_k<1>(dev, 3, vo, [=] __device__(i64 x, i64 j, double* a) {
         const i64 i = x * vo + j;
-        const double ap = gap(energy, occ, virt, j) * p[i] - 0.5 * hybrid * k[i];
+        const double ap = gap(energy, occ, virt, j) * p[i] + k_scale * k[i];
         k[i] = ap;
         a[0] += p[i] * ap;
       }, dots->pap);
@@ -148,13 +263,14 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
       });
     }
 
-    if (!outer) {
-      // Recompute the first residual, optionally using double K. Later solves
-      // already return r_in = r - A du, so need no extra exchange application.
+    if (outer) parallel_for(dev, 3 * vo, [=] __device__(i64 i) { u[i] += du[i]; });
+    if (!outer || loops) {
+      // Check the full coupled residual after each loop refinement. The
+      // unmodified path still replaces only its first residual.
       project(u, replacement);
       reduce_rows_tiled_k<2>(dev, 3, vo, [=] __device__(i64 x, i64 j, double* a) {
         const i64 i = x * vo + j;
-        const double au = gap(energy, occ, virt, j) * u[i] - 0.5 * hybrid * k[i];
+        const double au = gap(energy, occ, virt, j) * u[i] + k_scale * k[i];
         const double ri = rhs[i] - au;
         r[i] = ri;
         a[0] += ri * ri;
@@ -164,8 +280,6 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
       dev.download(norms, dots->sums[0], sizeof(norms));
       for (int x = 0; x < 3; ++x) bb[x] = norms[2 * x + 1];
       *relative = worst_relative(norms, bb);
-    } else {
-      parallel_for(dev, 3 * vo, [=] __device__(i64 i) { u[i] += du[i]; });
     }
     if (*relative < tol || max_cycle <= 0) break;
   }

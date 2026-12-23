@@ -304,6 +304,38 @@ def test_native_scf_single_precision_start_pbe():
     assert abs(e - e_ref) < 1e-9
 
 
+def test_small_gemm_matches_padded_numpy_products():
+    from contextlib import closing
+
+    from pyscf import gto
+
+    from loupdft._lib import check
+    from loupdft.gto import DensityFit, _ptr
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 1", basis="cc-pvdz", verbose=0)
+    aux = gto.M(atom=mol.atom, basis="cc-pvdz-jkfit", verbose=0)
+    rng = np.random.default_rng(42)
+    with closing(DensityFit(mol, aux, arena_gib=0.5)) as fit:
+        for m, n, k, ta, tb in ((15, 17, 16, 0, 0), (16, 16, 16, 0, 0), (37, 49, 31, 1, 0),
+                                (47, 33, 25, 0, 1), (21, 20, 19, 1, 1), (27, 35, 0, 1, 0),
+                                (256, 256, 512, 0, 1), (64, 64, 513, 1, 0)):
+            ar, ac = (k, m) if ta else (m, k)
+            br, bc = (n, k) if tb else (k, n)
+            a = np.asfortranarray(rng.standard_normal((ar + 3, ac)))
+            b = np.asfortranarray(rng.standard_normal((br + 5, bc)))
+            ref = -1.25 * ((a[:ar].T if ta else a[:ar]) @ (b[:br].T if tb else b[:br]))
+            for mode in (3, 4):
+                c = np.asfortranarray(rng.standard_normal((m + 7, n)))
+                expected = c.copy()
+                if mode == 4:
+                    c[:m] = np.nan  # beta=0 must not read the previous output
+                expected[:m] = ref + (0.5 * expected[:m] if mode == 3 else 0.)
+                check(lib().ldft_gto_test_gemm(fit._h, ta, tb, m, n, k, _ptr(a), a.shape[0], _ptr(b),
+                                              b.shape[0], _ptr(c), c.shape[0], mode, 0))
+                np.testing.assert_allclose(c[:m], expected[:m], rtol=2e-13, atol=1e-12)
+                np.testing.assert_array_equal(c[m:], expected[m:])
+
+
 @pytest.mark.parametrize("ta,tb", [(0, 0), (1, 0), (0, 1), (1, 1)])
 def test_ozaki_gemm_matches_dgemm(ta, tb):
     """The INT8 Ozaki product (8 slices) against DGEMM: errors ~1e-15 relative to max |A_i.| max |B_.j| k."""

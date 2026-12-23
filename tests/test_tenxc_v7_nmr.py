@@ -31,6 +31,8 @@ Tests:
      - for_response=True fused SCF + NMR fit_x retention parity (< 1e-10 ppm),
      - Theorem-3 AO-LS-THC GIAO NMR pullback: < 1e-6 ppm +100 Bohr gauge invariance and <= 0.02 ppm
        parity vs exact dense RI on main-group molecules.
+  8. Full v8 and nonzero-eta v9: complex mixed-field energy differences with moving Iso-PGG
+     and quadrature endpoints, including an endpoint-sensitive coarse-grid control.
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ from loupdft.tenxc_v7_grad import _get_w_col
 from loupdft.tenxc_v7_nmr import (
     _v7_fxc_giao,
     _v7_nmr_response_rks,
+    _v7_pgg_nmr_rks,
     _v7_vxc_giao,
     _v7_vxc_giao_current_rhs,
     giao_shielding,
@@ -128,33 +131,15 @@ def _xc_kw_for_tx(tx: TenXCV7) -> dict:
     )
 
 
-def _complex_v7_energy_bm(
-    tx: TenXCV7,
-    atom_idx: int,
-    b_axis: int,
-    m_axis: int,
-    b_val: float,
-    m_val: float,
-    *,
-    include_dyson: bool = True,
-    include_mros: bool = True,
-    ralda_mode: int = 0,
-    precomp: dict,
-    return_parts: bool = False,
-):
-    """Self-contained complex-Hermitian E_tot^{v7}(B_{b_axis}, m_{atom, m_axis}) through O(B^1, m^1, B*m).
+def _complex_ff_scf(tx, atom_idx, b_axis, m_axis, b_val, m_val, precomp):
+    """Re-solve complex GKS at each field, retaining all terms through B*m (current_mgga=False).
 
-    Because mixed partial derivative d^2 E / (dB dm)|_{0} depends strictly on terms up to O(B^1), O(m^1),
-    and O(B^1 m^1), evaluating complex SCF + complex Dyson + complex canonical OS-MP2_diff at (+/-h_B, +/-h_m)
-    gives an exact independent reference for the full analytic GIAO shielding tensor sig[atom, b_axis, m_axis]!
+    Share the AO integrals and semilocal XC primitives, not the CPHF or Z-vector solutions.
     """
     mol = tx.mol
     fit_j = tx.fit_j
-    fit_x = tx.fit_x
     nao = mol.nao
     nocc = mol.nelectron // 2
-    ncore = num_core_orbitals(mol) if tx.frozen_core else 0
-    ncore = min(ncore, max(0, nocc - 1))
 
     s_mat = precomp["s0"] + 1j * b_val * precomp["s1"][b_axis]
     h_mat = (
@@ -253,6 +238,27 @@ def _complex_v7_energy_bm(
                 f_use = f_mat
         eps, c_cur = eigh(f_use, s_mat)
 
+    return e_scf, eps, c_cur, b_j_ao, gnorm
+
+
+def _complex_v7_energy_bm(
+    tx: TenXCV7,
+    atom_idx: int,
+    b_axis: int,
+    m_axis: int,
+    b_val: float,
+    m_val: float,
+    *,
+    include_dyson: bool = True,
+    include_mros: bool = True,
+    ralda_mode: int = 0,
+    precomp: dict,
+    return_parts: bool = False,
+):
+    """Complex finite-field energy with fixed quadrature and Dyson kernel for the legacy modes."""
+    e_scf, eps, c_cur, b_j_ao, _ = _complex_ff_scf(tx, atom_idx, b_axis, m_axis, b_val, m_val, precomp)
+    nocc = tx.mol.nelectron // 2
+    ncore = min(num_core_orbitals(tx.mol) if tx.frozen_core else 0, max(0, nocc - 1))
     co_act = c_cur[:, ncore:nocc]
     cv = c_cur[:, nocc:]
     eo_act = eps[ncore:nocc]
@@ -359,8 +365,8 @@ def _complex_v7_energy_bm(
     return e_scf + e_corr
 
 
-def _prepare_complex_ff(tx: TenXCV7):
-    """Precompute exact AO 1e/2e/3c tensors and fixed Dyson kernel K_aux for 4-pt finite-field check."""
+def _prepare_complex_ff(tx: TenXCV7, *, fixed_dyson=True):
+    """Precompute field-independent tensors and, only for legacy modes, fixed K and frequencies."""
     if hasattr(tx, "_ensure_fit_x"):
         tx._ensure_fit_x()
     mol = tx.mol
@@ -416,6 +422,20 @@ def _prepare_complex_ff(tx: TenXCV7):
             t_xc_giao[:, p, q] = dv
             t_xc_giao[:, q, p] = dv
 
+    data = dict(
+        s0=s0, h0=h0, s1=s1, h1=h1, h01=h01, h11=h11_ao,
+        b0_ao=b0_ao, g1_ao=g1_ao, b0_x_ao=b0_x_ao, g1_x_ao=g1_x_ao,
+        t_xc_giao=t_xc_giao,
+    )
+    if not fixed_dyson:
+        w_col = _get_w_col(fit_j)
+        data["w_col"] = w_col
+        for key, omega in (("v_lo", tx.omega_lo), ("v_hi", tx.omega_hi)):
+            with auxmol.with_range_coulomb(omega):
+                v = w_col.T @ auxmol.intor("int2c2e") @ w_col
+            data[key] = 0.5 * (v + v.T)
+        return data
+
     v_lo = _j_metric_v_aux(auxmol, float(tx.omega_lo))
     v_hi = _j_metric_v_aux(auxmol, abs(float(tx.omega_hi)))
 
@@ -434,12 +454,8 @@ def _prepare_complex_ff(tx: TenXCV7):
     keep = wk > kthr
     l_k = uk[:, keep] * np.sqrt(wk[keep])[None, :]
 
-    return dict(
-        s0=s0, h0=h0, s1=s1, h1=h1, h01=h01, h11=h11_ao,
-        b0_ao=b0_ao, g1_ao=g1_ao, b0_x_ao=b0_x_ao, g1_x_ao=g1_x_ao,
-        t_xc_giao=t_xc_giao, v_lo=v_lo, v_hi=v_hi,
-        omegas=omegas, weights=weights, k_aux=k_aux, l_k=l_k,
-    )
+    data.update(v_lo=v_lo, v_hi=v_hi, omegas=omegas, weights=weights, k_aux=k_aux, l_k=l_k)
+    return data
 
 
 def _build_reference_k_aux(mol, auxmol, co_full, pts, omega_lo, fxc_mode, pgg_rho_cut, v_lo):
@@ -1401,21 +1417,78 @@ def _build_k_aux_complex_giao_ref(
     wiso_a = w_iso[act]
     phi_a = phi_o[act]
     phi_t = phi_a * np.sqrt(wiso_a / rho_a)[:, None]
-    gam = phi_t @ phi_t.conj().T
-    g2 = np.minimum(np.real(gam * gam.conj()), wiso_a[:, None] * wiso_a[None, :])
-    g2 = np.where(g2 > 1e-15, g2, 0.0)
-    diff = coords_a[:, None, :] - coords_a[None, :, :]
-    r = np.linalg.norm(diff, axis=-1)
-    v_lr = np.where(
-        r < 1e-6,
-        (2.0 / np.sqrt(np.pi)) * omega_lo * (1.0 - (omega_lo * r) ** 2 / 3.0),
-        erf(omega_lo * r) / np.maximum(r, 1e-30),
-    )
+    # Bound peak memory across repeated field evaluations: no (ng, ng, 3) pair displacements.
+    from scipy.spatial.distance import cdist
+
     chi = auxmol.eval_gto("GTOval_sph", coords_a) * w_a[:, None]
-    f_raw = -0.5 * (chi.T @ ((g2 * v_lr) @ chi))
+    phi_h = phi_t.conj().T
+    f_raw = np.zeros((chi.shape[1], chi.shape[1]))
+    for start in range(0, len(coords_a), 512):
+        sl = slice(start, start + 512)
+        gam = phi_t[sl] @ phi_h
+        g2 = np.minimum(np.real(gam * gam.conj()), wiso_a[sl, None] * wiso_a[None, :])
+        g2[g2 <= 1e-15] = 0.0
+        r = cdist(coords_a[sl], coords_a)
+        v_lr = np.where(
+            r < 1e-6,
+            (2.0 / np.sqrt(np.pi)) * omega_lo * (1.0 - (omega_lo * r) ** 2 / 3.0),
+            erf(omega_lo * r) / np.maximum(r, 1e-30),
+        )
+        f_raw -= 0.5 * (chi[sl].T @ ((g2 * v_lr) @ chi))
     f_aux = w_col.T @ f_raw @ w_col
     k_aux = v_lo + 0.5 * (f_aux + f_aux.T)
     return 0.5 * (k_aux + k_aux.T)
+
+
+def test_pgg_magnetic_adjoint_vs_complex_field():
+    """All AO derivatives on an uneven grid with coincident points and a signed, singular adjoint."""
+    from contextlib import closing
+
+    from loupdft.gto import DensityFit
+
+    # One 1s AO per centre; use the same four functions as the auxiliary basis.
+    mol = _make_mol("H 0 0 0; H 0.9 0 0; H 0.2 0.8 0; H 0.3 0.1 0.7", basis="sto-3g")
+    centers = mol.atom_coords()
+    _, coeff = eigh(mol.intor("int1e_kin") + mol.intor("int1e_nuc"), mol.intor("int1e_ovlp"))
+    co = coeff[:, :2]
+    rng = np.random.default_rng(2201)
+    c1 = rng.normal(scale=0.2, size=(3, *co.shape))
+    pts = np.column_stack((rng.uniform(-0.2, 1.5, (13, 3)), rng.uniform(0.1, 0.3, 13)))
+    # Splitting a quadrature weight into equal parts leaves the integral unchanged.
+    # 1131 samples exercise both tile orientations and incomplete edge panels.
+    split = np.repeat(pts, 87, axis=0)
+    split[:, 3] /= 87
+    gk = np.diag([1.0, -0.75, 1.0, 0.0])
+    omega = 0.42
+    with closing(DensityFit(mol, mol, fit_method="dense")) as fit:
+        w = _get_w_col(fit)
+        v0, v1 = _v7_pgg_nmr_rks(
+            fit, co, c1, centers, split, omega_lo=omega, fxc_mode=1, pgg_rho_cut=0.0,
+            current_mgga=False, g_k_aux=gk,
+        )
+
+    def energy(c, axis=0, b=0.0):
+        k = _build_k_aux_complex_giao_ref(
+            mol, mol, w, c, pts, omega, 1, 0.0, np.zeros_like(gk), b_axis=axis, b_val=b,
+        )
+        return np.sum(k * gk)
+
+    def finite_field(h):
+        real, imag = np.empty_like(co), np.empty_like(c1)
+        for mu, i in np.ndindex(co.shape):
+            dc = np.zeros_like(co)
+            dc[mu, i] = h
+            real[mu, i] = (energy(co + dc) - energy(co - dc)) / (2 * h)
+            for x in range(3):
+                # E(-B,-t) = E(B,t) for the imaginary variation i*t of C[mu,i].
+                c = co + 1j * h * c1[x]
+                imag[x, mu, i] = (energy(c + 1j * dc, x, h) - energy(c - 1j * dc, x, h)) / (2 * h**2)
+        return real, imag
+
+    coarse = finite_field(2e-3)
+    fine = finite_field(1e-3)
+    for result, lo, hi in zip((v0, v1), coarse, fine):
+        np.testing.assert_allclose(result, (4 * hi - lo) / 3, rtol=3e-6, atol=5e-9)
 
 
 @pytest.mark.parametrize(
@@ -1727,6 +1800,68 @@ def test_v72_nmr_thc_pullback_parity_and_gauge(mol_name, atom, monkeypatch):
         assert diff_iso <= 0.02, f"THC NMR {mol_name} vs dense RI iso diff={diff_iso:.5f} ppm > 0.02 ppm"
 
 
+@pytest.mark.parametrize("atom,auto_mixed", [
+    pytest.param("H 0 0 0; F 0 0 .917", False, id="HF"),
+    pytest.param("C 0 0 0; O 0 0 1.205; H 0 0.943 -0.587; H 0 -0.943 -0.587", True, id="H2CO"),
+    pytest.param("P .777 .777 .777; P .777 -.777 -.777; P -.777 .777 -.777; P -.777 -.777 .777", True, id="P4"),
+])
+def test_v8_pgg_mixed_matches_exact(monkeypatch, atom, auto_mixed):
+    """Check the automatic choice and the full tensor on both sides of the crossover."""
+    mol = _make_mol(atom, basis="pcSseg-1")
+    for key in ("PGG_NMR_OZ", "OZAKI", "OZAKI_SLICES", "GTO_GEMM_EMU"):
+        monkeypatch.delenv(f"LOUPDFT_{key}", raising=False)
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    with TenXCV7.v8(mol, lr_compress=0., use_thc=False, for_response=True, auxbasis="def2-universal-jkfit",
+                    frozen_core=True, grid_level=3, conv_tol=1.e-10, conv_tol_grad=1.e-7) as tx:
+        tx.run_scf_only()
+        assert tx.result.converged
+        kw = dict(tol=1.e-9, correlated=True, current_mgga=False, use_thc=False, ralda_mode=2, return_parts=True)
+        monkeypatch.setenv("LOUPDFT_PGG_NMR_F32", "0")
+        exact, _ = giao_shielding(tx, **kw)
+        monkeypatch.setenv("LOUPDFT_PGG_NMR_F32", "1")
+        mixed, _ = giao_shielding(tx, **kw)
+        np.testing.assert_allclose(mixed, exact, rtol=0., atol=1.e-6)
+        monkeypatch.delenv("LOUPDFT_PGG_NMR_F32")
+        automatic, _ = giao_shielding(tx, **kw)
+        np.testing.assert_array_equal(automatic, mixed if auto_mixed else exact)
+
+
+def test_v8_real_z_refinement_matches_fp64(monkeypatch):
+    """Compare the full tensor on one SCF reference, changing only the real-Z correction solve."""
+    mol = _make_mol("H 0 0 0; F 0 0 0.92", basis="pcSseg-1")
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_TF32", "0")
+    with TenXCV7.v8(mol, lr_compress=0., use_thc=False, for_response=True, auxbasis="def2-universal-jkfit",
+                    conv_tol=1.e-10, conv_tol_grad=1.e-7) as tx:
+        tx.run_scf_only()
+        assert tx.result.converged
+        kw = dict(tol=1.e-9, correlated=True, current_mgga=False, use_thc=False, return_parts=True)
+        monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+        exact, _ = giao_shielding(tx, **kw)
+        monkeypatch.delenv("LOUPDFT_CPHF_F32")
+        refined, parts = giao_shielding(tx, **kw)
+        assert parts["timings"]["zvec_real_cached"]
+        np.testing.assert_allclose(refined, exact, rtol=0., atol=1.e-6)
+
+
+def test_real_z_stagnation_restarts_exact_pcg():
+    """A positive inner operator can have a tiny CG residual yet quadruple the solution."""
+    from loupdft.molecular_nmr import _cphf_refined, _pcg
+
+    gap = np.array([[0.5], [1.5]])
+    hessian = np.array([[1., .25], [.25, 2.]])
+    rhs = np.array([[[1.], [-.75]]])
+
+    def exact(z):
+        return hessian @ z
+
+    ref, _, _ = _pcg(exact, rhs, gap, 1.e-10, 10)
+    z, _ = _cphf_refined(exact, rhs, gap, 1.e-10, 10, [], inner_apply=lambda x: .25 * exact(x))
+    np.testing.assert_allclose(z, ref, rtol=0., atol=1.e-12)
+    assert np.linalg.norm(rhs - exact(z)) < 1.e-10 * np.linalg.norm(rhs)
+
+
 def test_v8_nmr_analytic_quad_endpoints_and_uk_gauge(monkeypatch):
     """3A: Analytic quadrature endpoint derivatives match 4x FD (< 1e-8) in RI & THC, and U_K + fast PGG
     preserves < 1e-4 ppm exact parity and < 1e-6 ppm +100 Bohr gauge invariance."""
@@ -1831,6 +1966,16 @@ def test_v8_nmr_giao_ao_pair_chunking_and_thc_auto(monkeypatch):
         assert p_thc["used_thc"] is True
 
 
+def _ff_transitions(tx, eps, c, bj):
+    nocc = tx.mol.nelectron // 2
+    ncore = num_core_orbitals(tx.mol) if tx.frozen_core else 0
+    b = np.einsum("ui,puv,va->pia", c[:, ncore:nocc].conj(), bj, c[:, nocc:], optimize=True)
+    gaps = (eps[None, nocc:] - eps[ncore:nocc, None]).ravel()
+    dmin = max(1e-4, float(gaps.min()))
+    dmax = max(dmin + 1.0, float(gaps.max()))
+    return b.reshape(b.shape[0], -1), gaps, dmin, dmax
+
+
 def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
     """3C: Exact Log-RPA OS-MR (kMrLogRpa=4) GIAO NMR: < 1e-6 ppm +100 Bohr gauge invariance (RI & THC),
     < 0.05 ppm RI-vs-THC isotropic parity, and < 1e-4 ppm vs independent 4-pt total-energy complex FF."""
@@ -1876,7 +2021,7 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
         )
         tx._sync_v72_xc(tx.fit_j)
         try:
-            precomp = _prepare_complex_ff(tx)
+            precomp = _prepare_complex_ff(tx, fixed_dyson=False)
             gl_x, gl_w = np.polynomial.legendre.leggauss(32)
             gl_lam, gl_wt = 0.5 * (gl_x + 1.0), 0.5 * gl_w
             s_log = 0.5 * beta
@@ -1884,65 +2029,8 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
             eye_p = np.eye(v_lo.shape[0])
 
             def eval_log_rpa_bm(ia, b_ax, m_ax, bv, mv):
-                s_mat = 0.5 * ((precomp["s0"] + 1j * bv * precomp["s1"][b_ax]) + (precomp["s0"] + 1j * bv * precomp["s1"][b_ax]).conj().T)
-                h_mat = (
-                    precomp["h0"] + 1j * bv * precomp["h1"][b_ax] - 1j * mv * precomp["h01"][ia, m_ax]
-                    + (bv * mv) * precomp["h11"][ia, b_ax, m_ax]
-                )
-                h_mat = 0.5 * (h_mat + h_mat.conj().T)
-                bj = precomp["b0_ao"] + 1j * bv * precomp["g1_ao"][b_ax]
-                bx = precomp["b0_x_ao"] + 1j * bv * precomp["g1_x_ao"][b_ax]
-                nocc = mol_hf.nelectron // 2
-                ncore = num_core_orbitals(mol_hf) if tx.frozen_core else 0
-                a_sr, w_klr = float(tx.a_sr), 1.0 - float(tx.a_sr)
-                xc_kw = _xc_kw_for_tx(tx)
-                c_cur = np.asarray(tx.result.mo_coeff, dtype=np.complex128).copy()
-                eps = np.asarray(tx.result.mo_energy, dtype=np.float64).copy()
-                diis_f, diis_e, e_prev = [], [], 0.0
-                for _ in range(80):
-                    co = c_cur[:, :nocc]
-                    dm = 2.0 * (co @ co.conj().T)
-                    dm_r = np.ascontiguousarray(np.real(dm), dtype=np.float64)
-                    dm_i = np.ascontiguousarray(np.imag(dm), dtype=np.float64)
-                    wr, vr = np.linalg.eigh(0.5 * (dm_r + dm_r.T))
-                    xr = vr[:, wr > 1e-14] * np.sqrt(wr[wr > 1e-14])[None, :]
-                    cj = np.einsum("puv,vu->p", bj, dm, optimize=True)
-                    vj = 0.5 * (np.einsum("p,puv->uv", cj, bj, optimize=True) + np.einsum("p,puv->uv", cj, bj, optimize=True).conj().T)
-                    vk = a_sr * np.einsum("pul,ls,psv->uv", bj, dm, bj, optimize=True) + w_klr * np.einsum("pul,ls,psv->uv", bx, dm, bx, optimize=True)
-                    vk = 0.5 * (vk + vk.conj().T)
-                    vxc0, exc0, _ = _vxc_v7_rks(tx.fit_j, xr, **xc_kw)
-                    vxc1 = _v7_vxc_giao(tx.fit_j, xr, **xc_kw)[b_ax]
-                    vsym = 0.5 * bv * (np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True) + np.einsum("pquv,uv->pq", precomp["t_xc_giao"][b_ax], dm_i, optimize=True).T)
-                    f_mat = h_mat + vj - 0.5 * vk + (vxc0 + vsym) + 1j * bv * vxc1
-                    f_mat = 0.5 * (f_mat + f_mat.conj().T)
-                    e_scf = float(tx._enuc + np.real(np.sum(dm * h_mat.T)) + 0.5 * np.real(np.sum(dm * vj.T)) - 0.25 * np.real(np.sum(dm * vk.T)) + exc0 + bv * float(np.sum(dm_i * vxc1)))
-                    grad = f_mat @ dm @ s_mat - s_mat @ dm @ f_mat
-                    if abs(e_scf - e_prev) < 1e-14 and float(np.max(np.abs(grad))) < 1e-13:
-                        break
-                    e_prev = e_scf
-                    diis_f.append(f_mat); diis_e.append(grad.reshape(-1))
-                    if len(diis_f) > 8:
-                        diis_f.pop(0); diis_e.pop(0)
-                    f_use = f_mat
-                    if len(diis_f) >= 2:
-                        nd = len(diis_f)
-                        bd = np.empty((nd + 1, nd + 1), dtype=np.float64)
-                        bd[:nd, :nd] = [[float(np.real(np.vdot(diis_e[p], diis_e[q]))) for q in range(nd)] for p in range(nd)]
-                        bd[:nd, nd] = bd[nd, :nd] = -1.0; bd[nd, nd] = 0.0
-                        rh = np.zeros(nd + 1); rh[nd] = -1.0
-                        try:
-                            cw = np.linalg.solve(bd, rh)[:nd]
-                            f_use = sum(cw[p] * diis_f[p] for p in range(nd))
-                            f_use = 0.5 * (f_use + f_use.conj().T)
-                        except np.linalg.LinAlgError:
-                            pass
-                    eps, c_cur = eigh(f_use, s_mat)
-                co_act, cv = c_cur[:, ncore:nocc], c_cur[:, nocc:]
-                eo_act, ev = eps[ncore:nocc], eps[nocc:]
-                b2 = np.einsum("ui,puv,va->pia", co_act.conj(), bj, cv, optimize=True).reshape(v_lo.shape[0], -1)
-                d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
-                dmin = max(1e-4, float(ev.min() - eo_act.max()))
-                dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+                _, eps, c_cur, bj, _ = _complex_ff_scf(tx, ia, b_ax, m_ax, bv, mv, precomp)
+                b2, d_ia, dmin, dmax = _ff_transitions(tx, eps, c_cur, bj)
                 om, wt = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
                 ec_mr = 0.0
                 for wv, wtv in zip(om, wt):
@@ -1967,5 +2055,109 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
                 ff_val = ((epp - epm - emp + emm) / (4.0 * hb * hm)) * ppm
                 ana_val = float(parts["corr"][ia, b_ax, m_ax])
                 assert abs(ana_val - ff_val) < 1e-4, f"Log-RPA 4-pt FF atom={ia}: ana={ana_val} ff={ff_val}"
+        finally:
+            tx.fit_j.set_v72_xc(0.0, 0.0, 0)
+
+
+def _log_rpa_field_ref(pi, v, beta, eta):
+    """Trace log via the spectrum, independent of the native shifted inverses and pullbacks."""
+    # Direct RPA trace log (Furche, JCP 129, 114105 (2008)), scaled for closed-shell OS.
+    # Pi at finite field is real but NOT symmetric. Keep the complex conjugate pairs;
+    # Re log(1+z) = log(1+Re z) + log(1+(Im z/(1+Re z))^2)/2 avoids tail cancellation.
+    mu = np.linalg.eigvals(pi @ v)
+    s = 0.5 * beta
+    z = s * mu
+    log_sub = np.log1p(z.real) - z.real + 0.5 * np.log1p((z.imag / (1.0 + z.real)) ** 2)
+    g = (2.0 / beta**2) * log_sub
+    if eta:
+        g += eta * s**2 * (mu**4 / (1.0 + z)**3).real
+    return float(g.sum())
+
+
+def _preset_field_energies(tx, precomp, component, bv, mv, eta, grids):
+    """SCF and independent (Dyson, Log) energies for each moving frequency grid, in Ha."""
+    ia, b_ax, m_ax = component
+    e_scf, eps, c, bj, residual = _complex_ff_scf(tx, ia, b_ax, m_ax, bv, mv, precomp)
+    assert residual < 1e-12, f"complex SCF residual={residual:.3g} at B={bv}, m={mv}"
+    b, gaps, dmin, dmax = _ff_transitions(tx, eps, c, bj)
+    v_lo, v_hi = precomp["v_lo"], precomp["v_hi"]
+    k = _build_k_aux_complex_giao_ref(
+        tx.mol, tx.auxmol_j, precomp["w_col"], c[:, :tx.mol.nelectron // 2], tx._dyson_pts,
+        tx.omega_lo, tx.fxc_mode, tx.pgg_rho_cut, v_lo, b_axis=b_ax, b_val=bv,
+    )
+    energies = [e_scf]
+    bh = b.conj().T
+    for n in grids:
+        dyson = log = 0.0
+        omegas, weights = imaginary_freq_quadrature(n, dmin, dmax)
+        for omega, weight in zip(omegas, weights):
+            pi = 4.0 * ((b / (gaps + 1j * omega)) @ bh).real
+            scale = weight / (2.0 * np.pi)
+            dyson += scale * _eval_dyson_sh_ref(pi, k, v_lo)
+            log += scale * (_log_rpa_field_ref(pi, v_hi, 0.85, eta) - _log_rpa_field_ref(pi, v_lo, 0.85, eta))
+        energies.extend((dyson, log))
+    return np.array(energies)
+
+
+@pytest.mark.parametrize("eta", [0.0, 0.1], ids=["v8", "v9-eta0.1"])
+def test_nmr_full_preset_vs_mixed_finite_field(eta, monkeypatch):
+    """Mixed B,m derivative of reoptimized GKS + Dyson + Log, including both moving endpoints."""
+    for key in ("GIAO_F32", "CPHF_F32", "NMR_UK_THR", "NMR_MAG_OZ", "PGG_NMR_OZ"):
+        monkeypatch.setenv("LOUPDFT_" + key, "0")
+
+    # Nondegenerate gap extrema: the mixed derivative of min/max is well-defined.
+    # Test a heavy-atom diagonal and a nonzero proton off-diagonal (B first, dipole second).
+    mol = _make_mol("O 0 0 0.11; H 0 0.76 -0.47; H 0 -0.76 -0.47", basis="6-31g")
+    checks = [(0, 0, 0), (1, 1, 2)]
+    grids = (16, 3)  # converged grids alone can hide a missing endpoint chain rule
+    kw = dict(
+        grid_level=3, dyson_grid_level=1, nomega=grids[0], lr_compress=0.0, ozaki_slices=0,
+        single_switch=None, coarse_grid_level=None, use_thc=False, for_response=True,
+        conv_tol=1e-13, conv_tol_grad=1e-11,
+    )
+    with (TenXCV7.v9(mol, mr_eta=eta, **kw) if eta else TenXCV7.v8(mol, **kw)) as tx:
+        tx.run_scf_only()
+        assert tx.result.converged
+        response = dict(correlated=True, current_mgga=False, use_thc=False, ralda_mode=2, tol=1e-11)
+        analytic = {}
+        for n in grids:
+            tx.nomega = n
+            analytic[n] = giao_shielding(tx, **response, return_parts=True)
+        fixed = giao_shielding(tx, **response, include_quad_deriv=False)
+        assert max(abs(analytic[grids[-1]][0][c] - fixed[c]) for c in checks) > 1e-4
+
+        tx._sync_v72_xc(tx.fit_j)
+        try:
+            precomp = _prepare_complex_ff(tx, fixed_dyson=False)
+            zero = _preset_field_energies(tx, precomp, checks[0], 0.0, 0.0, eta, grids)
+            for i, n in enumerate(grids):
+                _, parts = analytic[n]
+                assert abs(zero[1 + 2*i] - parts["ec_dyson"]) < 1e-7
+                assert abs(zero[2 + 2*i] - parts["ec_mr_os"]) < 1e-10
+
+            for component in checks:
+                # Two centered stencils: use steps large enough to resolve the mixed
+                # energy on top of ~76 Ha and cancel O(h_B^2 + h_m^2) by Richardson.
+                hb = 2e-3
+                hm = 4e-4 if mol.atom_charge(component[0]) > 2 else 2e-3
+
+                def mixed(db, dm):
+                    def energy(bv, mv):
+                        return _preset_field_energies(tx, precomp, component, bv, mv, eta, grids)
+
+                    diff = (energy(db, dm) - energy(db, -dm)) - (energy(-db, dm) - energy(-db, -dm))
+                    return diff * (ALPHA**2 * 1e6 / (4.0 * db * dm))
+
+                ff = (4.0 * mixed(hb / 2, hm / 2) - mixed(hb, hm)) / 3.0
+                for i, n in enumerate(grids):
+                    sigma, parts = analytic[n]
+                    dyson, log = ff[1 + 2*i : 3 + 2*i]
+                    corr = dyson + log
+                    assert abs(corr) > 1e-4
+                    np.testing.assert_allclose(
+                        [parts["gks"][component], parts["corr"][component], sigma[component]],
+                        [ff[0], corr, ff[0] + corr], rtol=0.0, atol=1e-4,
+                        err_msg=f"{component}, eta={eta}, nomega={n}, GKS / corr / total (ppm)",
+                    )
         finally:
             tx.fit_j.set_v72_xc(0.0, 0.0, 0)

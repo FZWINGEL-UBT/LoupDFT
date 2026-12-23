@@ -21,6 +21,7 @@
 
 #include "core/gpu_api.hpp"
 #include "operators/xc_sr.hpp"
+#include "operators/xc_v9_coeff.hpp"
 
 namespace ldft::gto {
 
@@ -35,6 +36,7 @@ enum V72MrMode : int {
   kV72MrLegacy = 0,
   kV72MrRingDiff = 3,
   kV72MrLogRpa = 4,
+  kV9MrLogRpa = 5,  // beta=0.85, fixed erf cutoffs 0.45 and 2.60; quartic increment per unit mr_eta
 };
 
 // 2nd-order forward-mode jet {v, d1, d2} for exact analytical d^2/dn^2 of LR-UEG energy density.
@@ -944,6 +946,87 @@ LDFT_HD inline void ueg_mr_os_log_diff(double rs, double z, double omega_lo, dou
   dec_dz = dz_hi - dz_lo;
 }
 
+// Six cardinal quintic B-splines on a single unit interval. The derivative
+// is the first difference of the quartic basis (C. de Boor, JAT 6, 50 (1972)).
+LDFT_HD inline int v9_spline_basis(double x, int n, double* b, double* db) {
+  const int cell = x < n ? static_cast<int>(x) : n - 1;
+  const double t = x - cell;
+  b[0] = 1.0;
+  #pragma unroll
+  for (int d = 1; d <= 5; ++d) {
+    if (d == 5) {
+      db[0] = -b[0];
+      #pragma unroll
+      for (int j = 1; j < 5; ++j) db[j] = b[j - 1] - b[j];
+      db[5] = b[4];
+    }
+    b[d] = t * b[d - 1] / d;
+    #pragma unroll
+    for (int j = d - 1; j > 0; --j) {
+      b[j] = ((d - j + t) * b[j - 1] + (j + 1 - t) * b[j]) / d;
+    }
+    b[0] *= (1.0 - t) / d;
+  }
+  return cell;
+}
+
+// Per electron, per unit mr_eta: int [s^2 x^4/(1+s*x)^3]_lo^hi, s=0.425,
+// x=2*v*sqrt(Pi_a Pi_b) (v*Pi_total in RKS). See tools/v9_ueg.py for the
+// Lindhard quadrature and normalization. Interpolate the *difference*, with
+// the minority factor h=1-z^2 outside; h dw/dz = -z w/3 is nonsingular.
+// The compact coordinates cover all densities; no clipped fit boundaries.
+LDFT_HD inline void ueg_v9_increment(double rs, double z, double& e, double& drs, double& dz) {
+  e = drs = dz = 0.0;
+  if (fabs(z) >= 1.0) return;
+  const double a = sqrt(0.5 * rs);
+  const double r = a / (1.0 + a);
+  double br[6], db_r[6];
+  const int ir = v9_spline_basis(r * kV9Nr, kV9Nr, br, db_r);
+  const double h = (1.0 - z) * (1.0 + z);
+  if (z == 0.0) {
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+      const double c = kV9Ueg[0][ir + j];
+      e += c * br[j];
+      drs += c * db_r[j];
+    }
+  } else {
+    const double w = sqrt(cbrt(h));
+    double bw[6], db_w[6];
+    const int iw = v9_spline_basis(w * kV9Nw, kV9Nw, bw, db_w);
+    double dw = 0.0;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+      double f = 0.0, df = 0.0;
+      #pragma unroll
+      for (int j = 0; j < 6; ++j) {
+        const double c = kV9Ueg[1 + iw + i][ir + j];
+        f += c * br[j];
+        df += c * db_r[j];
+      }
+      e += bw[i] * f;
+      drs += bw[i] * df;
+      dw += db_w[i] * f;
+    }
+    dz = -z * (2.0 * e + (w * kV9Nw / 3.0) * dw);
+    e *= h;
+  }
+  drs *= h * kV9Nr * r * (1.0 - r) / (2.0 * rs);
+}
+
+// Retain v8's floor on its *base* complement. Applying it to the sum would
+// silently discard some of the signed v9 subtraction and move a kink with eta.
+// In the UEG, e_c^r2SCAN/n = eps_PW92, hence the change is -coupling * delta.
+LDFT_HD inline void v9_rematch(double rs, double z, double coupling, double pw, double dpw_dr, double dpw_dz,
+                               double& eta, double& deta_dr, double& deta_dz) {
+  double delta, dr, dz;
+  ueg_v9_increment(rs, z, delta, dr, dz);
+  const double ratio = delta / pw;
+  eta -= coupling * ratio;
+  deta_dr -= (coupling / pw) * (dr - ratio * dpw_dr);
+  deta_dz -= (coupling / pw) * (dz - ratio * dpw_dz);
+}
+
 // Unpolarized TenXC v7/v7.1/v7.2/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives:
 //   e_c^{SR-v7}(rho, sigma, tau; omega_lo, omega_hi, c_mr_os) = e_c^{r2SCAN}(rho, sigma, tau) * eta(rs; ...)
 // Mode dispatch (mr_mode_xc):
@@ -955,9 +1038,11 @@ LDFT_HD inline void ueg_mr_os_log_diff(double rs, double z, double omega_lo, dou
 //       (oh = |omega_hi|; eta = 1 - g_LR - c_mr_os * ec_mr_os_ring_diff(ol, oh) / ec_PW92).
 //   - mr_mode_xc == kV72MrLogRpa (4): v8 strictly-concave Log-RPA OS-MR with screening mr_beta > 0
 //       (oh = |omega_hi|; eta = 1 - g_LR - c_mr_os * ec_mr_os_log_diff(ol, oh, mr_beta) / ec_PW92).
+//   - kV9MrLogRpa (5): v8 plus the rematched quartic term, at the locked v9 cutoffs.
 LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, double omega_lo, double omega_hi,
                                        double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau,
-                                       int mr_mode_xc = kV72MrLegacy, double mr_beta = 1.0) {
+                                       int mr_mode_xc = kV72MrLegacy, double mr_beta = 1.0, double mr_eta = 0.0,
+                                       bool continue_alpha = false) {
   e = d_rho = d_sigma = d_tau = 0.0;
   if (rho <= 1e-20) return;
   constexpr double kRsC = 0.62035049089940001667;
@@ -967,13 +1052,13 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   const double smin = 4.0e-40 * kF * kF * rho * rho;
   const double sig_eff = (sigma < smin) ? smin : sigma;
   const double tau_w = sig_eff / (8.0 * rho);
-  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+  const double tau_eff = (!continue_alpha && tau < tau_w) ? tau_w : tau;
 
   double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
-  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
+  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt, continue_alpha);
   const bool is_ring_diff = (mr_mode_xc == kV72MrRingDiff);
-  const bool is_log_rpa = (mr_mode_xc == kV72MrLogRpa);
+  const bool is_log_rpa = (mr_mode_xc == kV72MrLogRpa || mr_mode_xc == kV9MrLogRpa);
   const bool is_ring = (!is_ring_diff && !is_log_rpa) && (omega_hi < 0.0);
   const double oh_eff = (is_ring || is_ring_diff || is_log_rpa) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_log_rpa ? (c_mr_os != 0.0 && oh_eff > omega_lo && mr_beta > 0.0)
@@ -1012,12 +1097,16 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
       const double dratio_drs = (dmr_drs * ec_pw - ec_mr * dec_pw) / (ec_pw * ec_pw);
       eta_raw -= mr_scale * ratio;
       deta_drs -= mr_scale * dratio_drs;
+      if (eta_raw <= 0.0) eta_raw = deta_drs = 0.0;
+      if (mr_mode_xc == kV9MrLogRpa) {
+        double dz = 0.0;
+        v9_rematch(rs, 0.0, mr_eta * mr_scale, ec_pw, dec_pw, 0.0, eta_raw, deta_drs, dz);
+      }
     }
   }
 
-  // eta_raw > 0 strictly across physical (rs, omega_lo, omega_hi, c_mr <= 1.0); guard extreme c_mr > 1.5 smoothly.
-  const double eta = (eta_raw > 0.0) ? eta_raw : 0.0;
-  const double deta_drho = (eta_raw > 0.0) ? (deta_drs * drs_drho) : 0.0;
+  const double eta = eta_raw;
+  const double deta_drho = deta_drs * drs_drho;
 
   e = ec * eta;
   d_rho = dr * eta + ec * deta_drho;
@@ -1026,12 +1115,12 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
 }
 
 // Spin-polarized TenXC v7/v7.1/v7.2/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
-// Supports mr_mode_xc == kV72MrLegacy (0), kV72MrRingDiff (3), and kV72MrLogRpa (4, with mr_beta > 0).
+// Same mode and complement conventions as the restricted kernel above.
 // Exact 1-electron self-correlation freedom (ec == 0 for |zeta|=1, tau == tau_W); matches RKS identically at ra == rb.
 LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, double tau, double omega_lo,
                                            double omega_hi, double c_mr_os, double& e, double& d_ra, double& d_rb,
                                            double& d_sigma, double& d_tau, int mr_mode_xc = kV72MrLegacy,
-                                           double mr_beta = 1.0) {
+                                           double mr_beta = 1.0, double mr_eta = 0.0) {
   e = d_ra = d_rb = d_sigma = d_tau = 0.0;
   const double rt = ra + rb;
   if (rt <= 1e-20) return;
@@ -1055,7 +1144,7 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   const double da_c = dn + (1.0 - z) * (dz / n);
   const double db_c = dn - (1.0 + z) * (dz / n);
   const bool is_ring_diff = (mr_mode_xc == kV72MrRingDiff);
-  const bool is_log_rpa = (mr_mode_xc == kV72MrLogRpa);
+  const bool is_log_rpa = (mr_mode_xc == kV72MrLogRpa || mr_mode_xc == kV9MrLogRpa);
   const bool is_ring = (!is_ring_diff && !is_log_rpa) && (omega_hi < 0.0);
   const double oh_eff = (is_ring || is_ring_diff || is_log_rpa) ? fabs(omega_hi) : omega_hi;
   const bool has_mr = is_log_rpa ? (c_mr_os != 0.0 && oh_eff > omega_lo && mr_beta > 0.0)
@@ -1099,14 +1188,17 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
       eta_raw -= mr_scale * ratio;
       deta_drs -= mr_scale * dratio_drs;
       deta_dz -= mr_scale * dratio_dz;
+      if (eta_raw <= 0.0) eta_raw = deta_drs = deta_dz = 0.0;
+      if (mr_mode_xc == kV9MrLogRpa && ra > 0.0 && rb > 0.0) {
+        v9_rematch(rs, z, mr_eta * mr_scale, ec_pw, dpw_drs, dpw_dz, eta_raw, deta_drs, deta_dz);
+      }
     }
   }
 
-  const double eta = (eta_raw > 0.0) ? eta_raw : 0.0;
-  const double deta_dn = (eta_raw > 0.0) ? (deta_drs * drs_dn) : 0.0;
-  const double deta_dz_eff = (eta_raw > 0.0) ? deta_dz : 0.0;
-  const double deta_da = deta_dn + (1.0 - z) * (deta_dz_eff / n);
-  const double deta_db = deta_dn - (1.0 + z) * (deta_dz_eff / n);
+  const double eta = eta_raw;
+  const double deta_dn = deta_drs * drs_dn;
+  const double deta_da = deta_dn + (1.0 - z) * (deta_dz / n);
+  const double deta_db = deta_dn - (1.0 + z) * (deta_dz / n);
 
   e = ec * eta;
   d_ra = da_c * eta + ec * deta_da;

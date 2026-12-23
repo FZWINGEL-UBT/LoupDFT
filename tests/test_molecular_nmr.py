@@ -218,6 +218,32 @@ def test_minao_reuses_atoms_not_geometry():
         np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
 
 
+def test_full_minao_preserves_labelled_atoms_and_reprojects_geometry():
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _minao_density
+
+    for distance in (0.85, 1.24):
+        mol = gto.M(atom=f"O 0 0 0; H1 0 .76 -.47; H2 0 -{distance} -.47",
+                    basis={"O": "cc-pvdz", "H1": "sto-3g", "H2": "def2-svp"}, verbose=0)
+        ref = scf.hf.init_guess_by_minao(mol)
+        dm = _minao_density(mol)
+        np.testing.assert_array_equal(dm.mo_occ, ref.mo_occ)
+        np.testing.assert_allclose(dm.mo_coeff, ref.mo_coeff, rtol=0, atol=1e-13)
+        np.testing.assert_allclose(dm, ref, rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("atom, basis, ecp", [
+    ("H 0 0 0; F 0 0 .94; ghost-H 1 0 0", "cc-pvdz", {}),
+    ("H 0 0 0; I 0 0 1.61", "def2-svp", {"I": "def2-svp"}),
+])
+def test_full_minao_general_projection_for_ghost_and_ecp(atom, basis, ecp):
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _minao_density
+
+    mol = gto.M(atom=atom, basis=basis, ecp=ecp, verbose=0)
+    np.testing.assert_allclose(_minao_density(mol), scf.hf.init_guess_by_minao(mol), rtol=0, atol=1e-13)
+
+
 def test_minao_retains_pyscf_overlap_cutoff():
     from pyscf import gto
     from loupdft.gto_scf import _project_minao

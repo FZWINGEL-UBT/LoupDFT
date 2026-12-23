@@ -18,6 +18,58 @@ namespace {
 
 constexpr int kTile = 32;
 
+#if !defined(LDFT_HIP)
+// Two warps per 16 x 16 tile, four outputs per lane. The short, unsplit FP64 dot products run in
+// ascending k order. Results normally match DGEMM exactly, but vendor reductions and epilogues
+// can use a different rounding order; bitwise equality is not guaranteed.
+template <bool TA, bool TB>
+__global__ void small_product(int m, int n, int k, double alpha, const double* a, i64 lda, const double* b,
+                              i64 ldb, double beta, double* c, i64 ldc) {
+  __shared__ double sa[8][17], sb[8][17];
+  const int ix = threadIdx.x % 8, iy = threadIdx.x / 8;
+  const int i0 = 16 * blockIdx.x, j0 = 16 * blockIdx.y;
+  double x00 = 0., x10 = 0., x01 = 0., x11 = 0.;
+  for (int base = 0; base < k; base += 8) {
+    // Read each panel along its unit stride, then put the contracted index first in shared memory.
+    double aa[2], bb[2];
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      const int lane = threadIdx.x + 64 * z;
+      const int i = i0 + (TA ? lane / 8 : lane % 16), ka = base + (TA ? lane % 8 : lane / 16);
+      const int j = j0 + (TB ? lane % 16 : lane / 8), kb = base + (TB ? lane / 16 : lane % 8);
+      aa[z] = i < m && ka < k ? a[TA ? ka + i * lda : i + ka * lda] : 0.;
+      bb[z] = j < n && kb < k ? b[TB ? j + kb * ldb : kb + j * ldb] : 0.;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      const int lane = threadIdx.x + 64 * z;
+      sa[TA ? lane % 8 : lane / 16][TA ? lane / 8 : lane % 16] = aa[z];
+      sb[TB ? lane / 16 : lane % 8][TB ? lane % 16 : lane / 8] = bb[z];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      const double a0 = sa[t][ix], a1 = sa[t][ix + 8], b0 = sb[t][iy], b1 = sb[t][iy + 8];
+      x00 += a0 * b0;
+      x10 += a1 * b0;
+      x01 += a0 * b1;
+      x11 += a1 * b1;
+    }
+  }
+  auto put = [&](int i, int j, double value) {
+    if (i < m && j < n) {
+      double& out = c[i + j * ldc];
+      out = beta == 0. ? alpha * value : alpha * value + beta * out;
+    }
+  };
+  put(i0 + ix, j0 + iy, x00);
+  put(i0 + ix + 8, j0 + iy, x10);
+  put(i0 + ix, j0 + iy + 8, x01);
+  put(i0 + ix + 8, j0 + iy + 8, x11);
+}
+#endif
+
 // e[r] with max_l |x(r, l)| < 2^e[r] (0 for a zero row); x(r, l) = src[r sr + l sl]. One thread per row (sr = 1:
 // neighbouring threads read neighbouring rows) or one warp per row (sl = 1).
 __global__ void row_exp_thread(const double* src, i64 sl, int nr, int nl, int* e) {
@@ -28,6 +80,27 @@ __global__ void row_exp_thread(const double* src, i64 sl, int nr, int nl, int* e
   int ex = 0;
   if (m > 0.0) frexp(m, &ex);
   e[r] = ex;
+}
+
+// A long contraction with few strided rows otherwise launches only one
+// thread per row. Keep four adjacent doubles together and split K 32 ways.
+__global__ void row_exp_segmented(const double* src, i64 sl, int nr, int nl, int* e) {
+  __shared__ double maxima[128];
+  const int t = threadIdx.x;
+  const int r = 4 * blockIdx.x + t % 4;
+  double m = 0.0;
+  if (r < nr)
+    for (int l = t / 4; l < nl; l += 32) m = fmax(m, fabs(src[r + l * sl]));
+  maxima[t] = m;
+  for (int stride = 64; stride >= 4; stride /= 2) {
+    __syncthreads();
+    if (t < stride) maxima[t] = fmax(maxima[t], maxima[t + stride]);
+  }
+  if (t < 4 && r < nr) {
+    int ex = 0;
+    if (maxima[t] > 0.0) frexp(maxima[t], &ex);
+    e[r] = ex;
+  }
 }
 
 __global__ void row_exp_warp(const double* src, i64 sr, int nr, int nl, int* e) {
@@ -44,6 +117,7 @@ __global__ void row_exp_warp(const double* src, i64 sr, int nr, int nl, int* e) 
 }
 
 // digits of x(r, l) 2^-e[r]: out[(blk(t) kp + l) + r s kp] for l < kp (zeros beyond nl), blk(t) = t or s - 1 - t
+template <int S>
 __global__ void slice_kernel(const double* src, i64 sr, i64 sl, int nr, int nl, int kp, const int* e, int s, int rev,
                              int8_t* out) {
   __shared__ double tile[kTile][kTile + 1];  // [r - r0][l - l0]
@@ -67,19 +141,43 @@ __global__ void slice_kernel(const double* src, i64 sr, i64 sl, int nr, int nl, 
   for (int y = ty; y < kTile; y += blockDim.y) {
     const int r = r0 + y, l = l0 + tx;
     if (r >= nr || l >= kp) continue;
-    double x = ldexp(tile[y][tx], -e[r]);
-    int8_t* o = out + static_cast<i64>(r) * s * kp + l;
-    for (int t = 0; t < s; ++t) {
-      x *= 128.0;
-      const int d = static_cast<int>(x);  // |x| < 128: |d| <= 127
-      x -= d;
-      o[static_cast<i64>(rev ? s - 1 - t : t) * kp] = static_cast<int8_t>(d);
+    const int ns = S ? S : s;
+    int8_t* o = out + (static_cast<i64>(r) * ns + (rev ? ns - 1 : 0)) * kp + l;
+    const i64 stride = rev ? -kp : kp;
+    const double v = tile[y][tx];
+    const auto raw = static_cast<uint64_t>(__double_as_longlong(v));
+    const int ex = (raw >> 52) & 2047;
+    const int scale = e[r];
+    // An infinite maximum can also leave finite entries outside the normalized
+    // range. Preserve the original device conversions for those entries and NaNs.
+    if (ex == 2047 || (ex && ex - 1023 >= scale)) {
+      double x = ldexp(v, -scale);
+      for (int t = 0; t < ns; ++t) {
+        x *= 128.0;
+        const int d = static_cast<int>(x);
+        x -= d;
+        o[t * stride] = static_cast<int8_t>(d);
+      }
+      continue;
+    }
+    // Successive signed truncations in base 128 are the digits of
+    // floor(abs(v) * 2^(7*ns-scale)), with the original sign on each digit.
+    // Binary64: v = +/- significand * 2^(max(ex,1)-1075); subnormals have
+    // no implicit bit. At most 63 bits survive. A shift right by 53+ is zero.
+    const uint64_t significand = (raw & ((1ULL << 52) - 1)) | (ex ? (1ULL << 52) : 0ULL);
+    const int shift = 7 * ns + max(ex, 1) - 1075 - scale;
+    const uint64_t digits = shift < 0 ? (significand >> min(63, -shift)) : (significand << shift);
+    for (int t = 0; t < ns; ++t) {
+      const int d = (digits >> (7 * (ns - 1 - t))) & 127;
+      o[t * stride] = static_cast<int8_t>(raw >> 63 ? -d : d);
     }
   }
 }
 
 void row_exponents(const Device& dev, const double* src, i64 sr, i64 sl, int nr, int nl, int* e) {
-  if (sr == 1) {
+  if (sr == 1 && nr <= 2048 && nl >= 256) {
+    row_exp_segmented<<<(nr + 3) / 4, 128, 0, dev.stream()>>>(src, sl, nr, nl, e);
+  } else if (sr == 1) {
     row_exp_thread<<<(nr + 127) / 128, 128, 0, dev.stream()>>>(src, sl, nr, nl, e);
   } else {
     LDFT_REQUIRE(sl == 1, "ozaki: one of the strides must be 1");
@@ -91,7 +189,10 @@ void row_exponents(const Device& dev, const double* src, i64 sr, i64 sl, int nr,
 void slices_of(const Device& dev, const double* src, i64 sr, i64 sl, int nr, int nl, int kp, const int* e, int s,
                bool rev, int8_t* out) {
   const dim3 grid((kp + kTile - 1) / kTile, (nr + kTile - 1) / kTile), block(kTile, 8);
-  slice_kernel<<<grid, block, 0, dev.stream()>>>(src, sr, sl, nr, nl, kp, e, s, rev ? 1 : 0, out);
+  if (s == 6) slice_kernel<6><<<grid, block, 0, dev.stream()>>>(src, sr, sl, nr, nl, kp, e, s, rev, out);
+  else if (s == 7) slice_kernel<7><<<grid, block, 0, dev.stream()>>>(src, sr, sl, nr, nl, kp, e, s, rev, out);
+  else if (s == 8) slice_kernel<8><<<grid, block, 0, dev.stream()>>>(src, sr, sl, nr, nl, kp, e, s, rev, out);
+  else slice_kernel<0><<<grid, block, 0, dev.stream()>>>(src, sr, sl, nr, nl, kp, e, s, rev, out);
   LDFT_CUDA(gpuGetLastError());
 }
 
@@ -113,11 +214,12 @@ bool ozaki_enabled(const Device& dev) {
 #endif
 }
 
-bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
-                 const double* b, int ldb, double beta, double* c, int ldc, int slices) {
+static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
+                          const double* b, int ldb, double beta, double* c, int ldc, int slices,
+                          OzakiRowGenerator generate, const void* context) {
 #if defined(LDFT_HIP)
   (void)dev, (void)op_a, (void)op_b, (void)m, (void)n, (void)k, (void)alpha, (void)a, (void)lda, (void)b, (void)ldb,
-      (void)beta, (void)c, (void)ldc, (void)slices;
+      (void)beta, (void)c, (void)ldc, (void)slices, (void)generate, (void)context;
   return false;
 #else
   const int s = slices;
@@ -156,9 +258,13 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
   const int32_t one = 1, zero = 0;
   for (i64 i0 = 0; i0 < m; i0 += mc) {
     const int mi = static_cast<int>(std::min<i64>(mc, m - i0));
-    const double* ai = a + i0 * a_sr;
-    row_exponents(dev, ai, a_sr, a_sl, mi, k, e);
-    slices_of(dev, ai, a_sr, a_sl, mi, k, kp, e, s, false, as);
+    if (generate) {
+      generate(dev, context, static_cast<int>(i0), mi, kp, s, as, e);
+    } else {
+      const double* ai = a + i0 * a_sr;
+      row_exponents(dev, ai, a_sr, a_sl, mi, k, e);
+      slices_of(dev, ai, a_sr, a_sl, mi, k, kp, e, s, false, as);
+    }
     const int mi4 = (mi + 15) / 16 * 16;  // padded rows (sums never read): cuBLAS 13.4 on sm_89 refuses some m % 16 != 0
     for (int d = 2; d <= s + 1; ++d) {
       const int kk = (d - 1) * kp;
@@ -204,9 +310,64 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
 #endif
 }
 
+bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
+                 const double* b, int ldb, double beta, double* c, int ldc, int slices) {
+  return ozaki_product(dev, op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, slices, nullptr, nullptr);
+}
+
+static int default_ozaki_slices() {
+  static const int slices = env_int("LOUPDFT_OZAKI_SLICES", 8);
+  return slices;
+}
+
+bool ozaki_generated_left(Device& dev, int m, int n, int k, OzakiRowGenerator generate, const void* context,
+                          const double* b, int ldb, double beta, double* c, int ldc, int slices) {
+  if (m < 16 || n < 16 || k < 16 || k > 12288 || static_cast<i64>(m) * n * k < (1LL << 24) ||
+      !ozaki_enabled(dev)) return false;
+  if (slices < 2 || slices > 9) slices = default_ozaki_slices();
+  return ozaki_product(dev, 'N', 'N', m, n, k, 1.0, nullptr, m, b, ldb, beta, c, ldc, slices, generate, context);
+}
+
+void gemm_small_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
+                    const double* b, int ldb, double beta, double* c, int ldc) {
+  if (m == 0 || n == 0) return;
+  if (k == 0 || alpha == 0.) {
+    if (beta != 1.) {
+      parallel_for(dev, static_cast<i64>(m) * n, [=] __device__(i64 q) {
+        double& out = c[q % m + q / m * ldc];
+        out = beta == 0. ? 0. : beta * out;
+      });
+    }
+    return;
+  }
+#if !defined(LDFT_HIP)
+  // Measured on weak-FP64 GPUs: a 64 x 32 vendor grid leaves SMs idle for a single auxiliary
+  // square (229 x 229: 32 CTAs vs 225). Keep the vendor's split-K path for long contractions
+  // and narrow outputs, where it can fill the device from the contracted dimension instead.
+  const bool supported = (op_a == 'N' && (op_b == 'N' || op_b == 'T')) || (op_a == 'T' && op_b == 'N');
+  if (supported && dev.fp64_ratio() >= 32 && m >= 16 && n >= 16 && k >= 16 && m <= 512 && n <= 512 && k <= 512 &&
+      k <= 2 * m && k <= 2 * n) {
+    int sms;
+    LDFT_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev.id()));
+    if (((m + 63) / 64) * ((n + 31) / 32) < sms) {
+      const dim3 grid((m + 15) / 16, (n + 15) / 16);
+      if (op_a == 'T')
+        small_product<true, false><<<grid, 64, 0, dev.stream()>>>(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+      else if (op_b == 'T')
+        small_product<false, true><<<grid, 64, 0, dev.stream()>>>(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+      else
+        small_product<false, false><<<grid, 64, 0, dev.stream()>>>(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+      LDFT_CUDA(gpuGetLastError());
+      return;
+    }
+  }
+#endif
+  gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
 void gemm_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
               const double* b, int ldb, double beta, double* c, int ldc) {
-  static const int slices = env_int("LOUPDFT_OZAKI_SLICES", 8);
+  const int slices = default_ozaki_slices();
   const double work = static_cast<double>(m) * n * k;
   if (work >= 16777216.0 && m >= 16 && n >= 16 && k >= 16 && ozaki_enabled(dev)) {
     // the int32 sums bound the contracted length: chunks of at most kmax, accumulated in C

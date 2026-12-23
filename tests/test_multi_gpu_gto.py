@@ -104,8 +104,11 @@ def test_explicit_ordinal_preserves_signed_metric(omega):
 
 
 def test_distributed_grid_response_and_unsupported_derivatives():
+    from pyscf import scf
+
     from loupdft._lib import LoupDFTError
     from loupdft.gto_grad import _atom_of, becke_radii_table
+    from loupdft.tenxc import imaginary_freq_quadrature
 
     mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="sto-3g")
     grid = dft.gen_grid.Grids(mol)
@@ -120,16 +123,23 @@ def test_distributed_grid_response_and_unsupported_derivatives():
             becke_radii_table(grid))
     for fit in (ref, mg):
         fit.set_grid(grid.coords[order], grid.weights[order], block=256)
-    e, g = ref.xc_grad(x, "pbe", .75, 1., *args)
-    em, gm = mg.xc_grad(x, "pbe", .75, 1., *args)
-    np.testing.assert_allclose(em, e, atol=1.e-11, rtol=0)
-    np.testing.assert_allclose(gm, g, atol=1.e-10, rtol=0)
-    with pytest.raises(LoupDFTError, match="LDA and PBE"):
-        mg.xc_grad(x, "r2scan", .75, 1., *args)
+    for kind in ("pbe", "r2scan"):
+        e, g = ref.xc_grad(x, kind, .75, 1., *args)
+        em, gm = mg.xc_grad(x, kind, .75, 1., *args)
+        np.testing.assert_allclose(em, e, atol=1.e-11, rtol=0)
+        np.testing.assert_allclose(gm, g, atol=1.e-10, rtol=0)
     with pytest.raises(LoupDFTError, match="single-GPU"):
         mg.grad_jk(x, .25)
-    with pytest.raises(LoupDFTError, match="single-GPU"):
-        mg.ri_drpa(x, x, -np.ones(3), np.ones(3), [.1], [1.])
+    # Compare distributed DF storage, not just response-node placement.
+    mf = scf.RHF(mol).run()
+    assert mf.converged
+    nocc = mol.nelectron // 2
+    eo, ev = mf.mo_energy[:nocc], mf.mo_energy[nocc:]
+    om, wt = imaginary_freq_quadrature(5, ev[0] - eo[-1], ev[-1] - eo[0])
+    rpa_args = mf.mo_coeff[:, :nocc], mf.mo_coeff[:, nocc:], eo, ev, om, wt
+    e_ref = ref.ri_drpa(*rpa_args)[0]
+    assert e_ref < 0
+    assert abs(mg.ri_drpa(*rpa_args)[0] - e_ref) < 1.e-11
     # A range-separated grid functional is independent of the full-Coulomb DF handle.
     for fit in (ref, mg):
         fit.set_xc_mode(1)
@@ -338,6 +348,22 @@ def test_distributed_grid_preserves_point_order_and_owners():
     _build_distributed_grid(grid)
     for name in ("coords", "weights", "atm_idx", "quadrature_weights"):
         np.testing.assert_array_equal(getattr(grid, name), getattr(ref, name))
+
+
+def test_symmetric_grid_keeps_pyscf_box_ties_byte_exact():
+    from loupdft.tenxc_v7 import _build_pyscf_grids
+
+    mol = gto.M(atom="H 0 0 -0.37; H 0 0 0.37", basis="sto-3g", verbose=0)
+    ref = dft.gen_grid.Grids(mol)
+    ref.level = 1
+    ref.build()
+    # Many distinct points near either nucleus share a box. An unstable
+    # permutation preserves quadrature but changes screening and reductions.
+    grid = _build_pyscf_grids(mol, ref.level)
+    for name in ("coords", "weights", "atm_idx", "quadrature_weights"):
+        actual, expected = getattr(grid, name), getattr(ref, name)
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape
+        assert actual.tobytes() == expected.tobytes()
 
 
 @pytest.mark.parametrize("gpus", [[0], G3])
@@ -802,6 +828,34 @@ def test_giao_resident_workflow(monkeypatch, gpus, method, fp32):
         np.testing.assert_allclose(parts[term], old[term], atol=2e-3, rtol=0)
     np.testing.assert_allclose(actual, expected, atol=2e-3, rtol=0)
     np.testing.assert_allclose(np.trace(actual - expected, axis1=1, axis2=2) / 3, 0, atol=1e-3)
+
+
+def test_mgpu_hybrid_mixed_probes_loop_model():
+    from loupdft.tenxc_v9_loops import LoopConfig
+    from loupdft.tenxc_v9_magnetic import MagneticModel, MagneticProbes
+
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS, basis="6-31g")
+    # Uneven partition of point and finite-width observations, including
+    # off-nuclear centres beyond the last atom and model source tensors.
+    probes = MagneticProbes(np.vstack((mol.atom_coords(), [.5, -.8, .3], [-.4, .1, 1.2])),
+                            [0., .3, 0., 1.2, 0.])
+    model = MagneticModel(compensated={"point": .03, "current": .08}, susceptibility={"anisotropy": .02})
+
+    def evaluate(gpus, ranks):
+        mf = NativeRKS(mol, gpus=gpus, xc="pbe0", k_method="df", grid_level=1, conv_tol_grad=1e-7)
+        mf.kernel()
+        assert mf.converged and len(mf.fit.gpus) == ranks
+        sigma, parts = giao_shielding(mf, probes=probes, loop=LoopConfig(), magnetic=model,
+                                      tol=1e-9, return_parts=True)
+        assert parts["hybrid"] and parts["timings"]["cphf_gpu"] and parts["timings"]["loop_triangles"] > 0
+        assert sigma.shape == (5, 3, 3) and np.isfinite(sigma).all()
+        assert np.linalg.norm(sigma - parts["magnetic"]["base"]) > 1e-4
+        return sigma, parts["dia"], parts["para"]
+
+    expected = evaluate([0], 1)
+    actual = evaluate(G2, 2)
+    for result, reference in zip(actual, expected):
+        np.testing.assert_allclose(result, reference, atol=2e-3, rtol=0)
 
 
 @pytest.mark.parametrize("gpus", [[0], G3])

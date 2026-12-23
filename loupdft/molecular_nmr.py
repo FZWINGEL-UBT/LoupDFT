@@ -466,10 +466,15 @@ def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
     return u, it, r
 
 
-def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_single=False):
+def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_single=False, *, inner_apply=None):
     """A u = rhs with single-precision K in the CG steps: the first solution's A u in double precision, the
     corrections' A du from their CG residuals (single precision, errors ~1e-7 |du|). all_single: the first
-    A u in single precision too (K errors ~1e-7 |K u|). fit may be a single DensityFit or a sequence of them."""
+    A u in single precision too (K errors ~1e-7 |K u|). fit may be a single DensityFit or a sequence of them.
+
+    With a distinct inner_apply, its recursive residual says nothing about A.
+    Check every correction with the original FP64 operator; restart exact PCG
+    from zero on stagnation, nonfinite corrections or exhaustion of the outer loop.
+    """
     fits = list(fit) if isinstance(fit, (list, tuple)) else [fit]
     bn = np.sqrt(np.einsum("xai,xai->x", rhs, rhs))
     nz = bn > 0
@@ -481,12 +486,18 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_sing
         for fk in fits:
             fk.set_k_single(True)
         try:
-            du, n, r_in = _pcg(apply_a, r, de, min(inner, 0.1), max_cycle, verbose)
+            du, n, r_in = _pcg(apply_a if inner_apply is None else inner_apply, r, de,
+                               min(inner, 0.1), max_cycle, verbose)
         finally:
             for fk in fits:
                 fk.set_k_single(False)
+        if inner_apply is not None and not np.isfinite(du).all():
+            break
         u, its = u + du, its + n
-        if outer == 0 or (not all_single and tol < 1e-9):
+        previous = res
+        if inner_apply is not None:
+            r = rhs - apply_a(u)
+        elif outer == 0 or (not all_single and tol < 1e-9):
             for fk in fits:
                 fk.set_k_single(all_single)
             try:
@@ -500,10 +511,13 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_sing
         if verbose:
             print(f"CPHF refinement {outer} residual {res:.2e}", flush=True)
         if res < tol:
+            return u, its
+        if inner_apply is not None and (not np.isfinite(res) or res >= 0.9 * previous):
             break
-    else:
-        import warnings
-        warnings.warn(f"CPHF refinement not converged (residual {res:.1e}, tol {tol:.0e})")
+    if inner_apply is not None:
+        return _pcg(apply_a, rhs, de, tol, max_cycle, verbose)[:2]
+    import warnings
+    warnings.warn(f"CPHF refinement not converged (residual {res:.1e}, tol {tol:.0e})")
     return u, its
 
 
@@ -754,14 +768,19 @@ def _solve_cphf_spin(mf, Co, Cv, eo, ev, rhs, left, hyb, occ_factor, native, use
 
 
 def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None,
-                   current_response=None):
+                   current_response=None, *, probes=None, magnetic=None, loop=None):
     """GIAO orbital NMR shielding tensors (natm, 3, 3) ppm of a converged closed-shell (RKS/RHF/NativeRKS/TenXC)
     or open-shell collinear unrestricted (UKS/UHF/NativeUKS/TenXC) mean field, with full meta-GGA, Dobson
     current-density (c-mGGA), range-separated hybrid (RSH), implicit-solvent, and embedding support.
 
     giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
     mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
-    current_response: bool or None (None follows mf.current_response, True for c-r2SCAN/c-r2SCAN0/TenXC)."""
+    current_response: bool or None (None follows mf.current_response, True for c-r2SCAN/c-r2SCAN0/TenXC).
+    probes: native MagneticProbes in bohr, replacing the default nuclear observation sites.
+    magnetic: optional MagneticModel on a closed-shell native response. With return_parts=True,
+    parts['magnetic'] contains the separate correction, base, features and linear design in ppm;
+    dia and para remain the uncorrected tensors. No additional response solves.
+    loop: optional LoopConfig to modify the native closed-shell device CPHF source and Hessian."""
     t_all = time.perf_counter()
     timings = {}
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
@@ -776,6 +795,14 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if mol.spin != 0 and not is_uks:
         raise NotImplementedError("GIAO shielding requires restricted (spin=0) or unrestricted (NativeUKS/UKS) mean fields")
     native = is_tenxc or (getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale"))
+    if probes is not None and not native:
+        raise ValueError("MagneticProbes require native GIAO contraction")
+    if (magnetic is not None or loop is not None) and (not native or is_tenxc or is_uks):
+        raise ValueError("magnetic and loop require a closed-shell NativeRKS response")
+    if magnetic is not None:
+        from .tenxc_v9_magnetic import MagneticProbes
+        targets = MagneticProbes.nuclei(mol) if probes is None else probes
+        probes, source_index = magnetic._probes(mol.atom_coords(), targets, return_parts)
     use_cosx = (not is_tenxc) and native and getattr(mf, "k_method", None) == "cosx"
     if use_cosx and mf.fit.auto_reason and mf._purpose != "nmr":
         raise ValueError("Automatic SCF memory rescue was not budgeted for GIAO; use shielding(device='native')")
@@ -856,10 +883,19 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             eo, ev = e[occ > 0], e[occ == 0]
         # Device CPHF + nuclear contraction forms D = 2 Co Co^T and requires a complete,
         # occupied-first orbital basis. Host CG also covers truncated spaces and verbose diagnostics.
-        if native and not is_tenxc and not use_current and hf_like and not verbose and mf.fit._in_core_df and ordered:
+        if loop is not None:
+            timings["loop_triangles"] = 0
+            if not loop.strength or no <= 1:
+                loop = None
+            else:
+                cphf_single = False
+        if (native and not is_tenxc and not use_current and (hf_like or loop is not None)
+                and (not verbose or loop is not None) and mf.fit._in_core_df and ordered):
             default = "1" if len(mf.fit.gpus) > 1 or getattr(mf, "resident_scf", False) else "0"
-            device_cg = (os.environ.get("LOUPDFT_GTO_GPU_CPHF", default) != "0"
+            device_cg = ((loop is not None or os.environ.get("LOUPDFT_GTO_GPU_CPHF", default) != "0")
                          and C.shape == (mol.nao, mol.nao) and 0 < no < mol.nao and np.all(occ[:no] == 2))
+        if loop is not None and not device_cg:
+            raise ValueError("loop requires in-core device CPHF with complete, occupied-first orbitals")
         form_on_device = (device_cg and not use_cosx and giao_2e == "df"
                           and solvent is None and embedding is None)
         dm_tot = None if form_on_device else xp.asarray(mf.make_rdm1())
@@ -1066,7 +1102,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             t0 = time.perf_counter()
         if device_cg:
             (dia, para), it = mf.fit._cphf(C, e, rhs, hyb, tol, max_cycle, cphf_single, use_cosx,
-                                           left=left, timings=timings)
+                                           left=left, timings=timings, probes=probes, loop=loop)
         else:
             d1, it = _solve_cphf_spin(mf, Co, Cv, eo, ev, rhs, left, hyb, 2.0, native, use_cosx,
                                       cphf_single, tol, max_cycle, verbose, xp, timings,
@@ -1083,7 +1119,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if not device_cg:
         t0 = time.perf_counter()
         if native:
-            dia, para = fit_j.giao_nuclei(dm_tot, d1)
+            dia, para = fit_j.giao_nuclei(dm_tot, d1, probes=probes)
         else:
             d1h = _host(d1)
             dia, h01 = atom_terms.result()
@@ -1096,11 +1132,19 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                         h01a = mol.intor("int1e_prinvxp", 3, hermi=2)
                         para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
         timings["assemble"] = time.perf_counter() - t0
-    timings["total"] = time.perf_counter() - t_all
     ppm = ALPHA ** 2 * 1e6
     out = (dia + para) * ppm
+    if magnetic is not None:
+        t0 = time.perf_counter()
+        out, observations = magnetic._apply(mol, targets, source_index, out, return_parts)
+        dia, para = dia[:len(out)], para[:len(out)]
+        timings["magnetic"] = time.perf_counter() - t0
+    timings["total"] = time.perf_counter() - t_all
     if return_parts:
-        return out, dict(dia=dia * ppm, para=para * ppm, timings=timings, hybrid=bool(hf_like))
+        parts = dict(dia=dia * ppm, para=para * ppm, timings=timings, hybrid=bool(hf_like))
+        if magnetic is not None:
+            parts["magnetic"] = observations
+        return out, parts
     return out
 
 
@@ -1297,7 +1341,7 @@ def _shielding_auxbasis(mol, auxbasis, overlap=None):
 
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
               charge=0, spin=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None,
-              solvent=None, embedding=None, temperature=None, dm0=None):
+              solvent=None, embedding=None, temperature=None, dm0=None, *, probes=None, magnetic=None, loop=None):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell or open-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange), or one
     name per atom for a locally dense basis;
@@ -1314,8 +1358,16 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     dm0 (native NativeRKS / NativeUKS only): initial density for the SCF, or a callable dm0(mol) returning one
     (or None) for the molecule built here, e.g. lambda mol: qmml.reorthonormalize_dm0(prev_mf, mol) to start from
     a previous MD frame's converged density (positions must then be Kabsch-aligned to that frame).
+    probes, magnetic, loop: native orbital shielding options as in giao_shielding. Probe coordinates
+    are in bohr, independent of the units for positions; custom sites replace natm by nprobe.
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
+
+    extended = probes is not None or magnetic is not None or loop is not None
+    if extended and (device != "native" or (spin and temperature is not None)):
+        raise ValueError("probes, magnetic and loop require native orbital shielding")
+    if spin and (magnetic is not None or loop is not None):
+        raise ValueError("magnetic and loop require spin=0")
 
     def load(name, el):
         try:
@@ -1365,6 +1417,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             "tenxc-v6-nocurrent",
         ):
             del s
+            if extended:
+                raise ValueError("Use NativeRKS for magnetic or loop, or TenXCV7.giao_shielding for v8 probes")
             if dm0 is not None:
                 raise ValueError("shielding: dm0 is supported for NativeRKS / NativeUKS functionals, not TenXC")
             from .tenxc import TenXC
@@ -1413,7 +1467,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         if mol.spin != 0 and temperature is not None:
             sigma = pnmr_shielding(mf, temperature=temperature)["sigma_total"]
         else:
-            sigma = giao_shielding(mf)
+            sigma = giao_shielding(mf, probes=probes, magnetic=magnetic, loop=loop)
         iso = np.trace(sigma, axis1=1, axis2=2) / 3
         return (sigma, iso, mf) if return_mf else (sigma, iso)
     if scf_options and "gpus" in scf_options:

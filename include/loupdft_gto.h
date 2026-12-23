@@ -91,6 +91,10 @@ int ldft_gto_arena_stats(ldft_gto* g, unsigned long long* used, unsigned long lo
 int ldft_gto_arena_reset_high_water(ldft_gto* g);
 /* Spectrally compressed build: W_r has shape naux_eff x naux (row-major, naux_eff <= naux). */
 int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
+// K-only, single-GPU, common auxiliary basis. j must outlive x. stats[10] (all FP64):
+// primary/retained/full residual ranks, discarded fraction, total and discarded trace,
+// discarded spectral norm, discarded Frobenius norm, retained packed bytes, derivative map bytes.
+int ldft_gto_build_exchange(ldft_gto* x, ldft_gto* j, double a, double cutoff, double tol, double* stats);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* Raw spherical auxiliary fit coefficients c_raw = M^-1 (P|D) (length naux_raw; uncompressed DF only). */
@@ -160,7 +164,8 @@ int ldft_gto_set_xc_mode(ldft_gto* g, int mode);
 /* Global direct LDF J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J. */
 int ldft_gto_set_j_mode(ldft_gto* g, int mode);
 /* Tests: C = op(A) op(B) + 0.5 C (host, column-major; ta, tb: transpose) by DGEMM (mode 0) or the INT8 Ozaki
- * scheme with `slices` slices (mode 1), or gemm_f64 (mode 2: the scheme where enabled, long contractions in chunks). */
+ * scheme with `slices` slices (mode 1), or gemm_f64 (mode 2: the scheme where enabled, long contractions in chunks).
+ * Modes 3/4 use gemm_small_f64, alpha = -1.25 and beta = 0.5/0 respectively. */
 int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const double* a, int lda, const double* b,
                        int ldb, double* c, int ldc, int mode, int slices);
 /* Caches B_P Y (y: nao x ncol) for ldft_gto_exchange_right; the first call fixes the capacity. */
@@ -292,6 +297,21 @@ int ldft_gto_core_giao(ldft_gto* g, int natm, const double* centres, const doubl
  * Row-major dm[nao,nao], d1[3,nao,nao]; out[natm,2,3,3] (dia/para, field, moment) in atomic units. */
 int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double zeta, const double* dm,
                          const double* d1, double* out);
+/* As above with independent point/Gaussian probes. zetas[nprobe] in Bohr^-2, zero for a point. */
+int ldft_gto_giao_probes(ldft_gto* g, int nprobe, const double* centres, const double* zetas, const double* dm,
+                         const double* d1, double* out);
+/* Host-only v9-M. Sites [n,3], probes [m,3] in bohr; zeta[m] as above. No GPU handle.
+ * Calibration: C[n,mu,B,nc], symmetric D[n,mu,B,nd] in au; ppm=1e6*alpha^2.
+ * out[m,B,mu,nc+nd] in ppm. Zero channels allow a NULL C or D. */
+int ldft_gto_magnetic_design(int n, const double* sites, int m, const double* probes, const double* zeta,
+                             double p, double q, double ppm, int nc, const double* c, int nd, const double* d,
+                             double* out);
+/* Production: weights[2,6] = compensated, susceptibility x (isotropic, charge, coordination,
+ * anisotropy, point, current); z[n] nuclear charges. point, high and low: total shielding
+ * [n,B,mu] in ppm at point, p and q, NULL if unused. out[m,B,mu] correction ppm, chi[3,3] au. */
+int ldft_gto_magnetic_readout(int n, const double* sites, const double* z, int m, const double* probes,
+                              const double* zeta, double p, double q, double ppm, const double* weights,
+                              const double* point, const double* high, const double* low, double* out, double* chi);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
  * Supports range-separated omega > 0 and spectrally compressed stored on-device DF. */
@@ -327,6 +347,16 @@ int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, cons
 /* Cached B Co from the same orbitals. For three column-major nocc x nocc rotations L,
  * return K[2 Co L Co^T] Co in three column-major nao x nocc blocks (FP64). */
 int ldft_gto_giao_occupied(ldft_gto* g, const double* co, int nocc, const double* rotation, double* out);
+/* Optional host collocation for the variational GIAO loop term. count triangles,
+ * one nonnegative Hartree weight per triangle, one-spin density_floor > 0 in bohr^-3.
+ * points[3*count,3] and AO centres[nao,3] row-major in bohr; real zero-field
+ * ao[3*count,nao] column-major. Each consecutive triple is in cyclic order. */
+typedef struct ldft_gto_loop {
+  int count;
+  double density_floor;
+  const double *weights, *points, *centres, *ao;
+} ldft_gto_loop;
+
 /* Three-field CPHF with the occupied right factor already cached. C is column-major with occupied
  * columns first, rhs and u are three column-major (nao-nocc) x nocc blocks. */
 int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
@@ -339,6 +369,11 @@ int ldft_gto_cphf_nuclei(ldft_gto* g, int nocc, const double* c, const double* e
                          double hybrid, double tol, int max_cycle, int single, int cosx, const double* left,
                          int natm, const double* centres, double zeta, double* out, int* iterations,
                          double* relative, double* timings);
+/* Same solve for independent probes as in ldft_gto_giao_probes, optional loop response. */
+int ldft_gto_cphf_probes(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                         double hybrid, double tol, int max_cycle, int single, int cosx, const double* left,
+                         int nprobe, const double* centres, const double* zetas, double* out, int* iterations,
+                         double* relative, double* timings, const ldft_gto_loop* loops);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and
@@ -387,6 +422,13 @@ int ldft_gto_mp2_nmr_response(ldft_gto* g, int naux, int noc, int nv, const doub
                               double* p1_oo, double* p1_vv, double* gam1);
 /* Single-pass exact FP64 GIAO exchange K^(1),x[M] (3 x nao x nao col-major, antisymmetric) for symmetric M. */
 int ldft_gto_giao_k_mat(ldft_gto* g, const double* dm, const double* centres, double* vk);
+/* Single-GPU stored DF with device B Co from ldft_gto_set_exchange_right. Column-major host
+ * blocks. m0 symmetric (nao x nao); out[0] = K[m0] Co (nao x nocc). For the three total field
+ * derivatives out[1:4], also supply m1 (3 skew blocks), co (same cached Co), co1 (3 moving
+ * occupied blocks) and centres (xyz per AO). Pass all four as NULL for ground only.
+ * Optional j1 (3 blocks, nao x nocc) receives just the explicit J^(1)[m0] Co on the same fit. */
+int ldft_gto_exchange_projected(ldft_gto* g, int nocc, const double* m0, const double* m1, const double* co,
+                                const double* co1, const double* centres, double* out, double* j1);
 /* AO-contracted GPU 3-index correlated NMR Lagrangian L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order). */
 int ldft_gto_gamma_lagrangian_nmr(ldft_gto* g, const double* co, int nocc, const double* co_act, int noc,
                                   const double* c_core, int ncore, const double* cv, int nv, const double* c1,
@@ -596,6 +638,16 @@ int ldft_gto_fxc_apply_v7(ldft_gto* g, double x_scale, double c_scale, double om
                           int proj_right, double* v);
 int ldft_gto_fxc_giao_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
                          double omega_c_hi, double c_mr_os, const double* dm_delta, double h, double* v);
+/* Optional single-device v8 real-Z inner action, after fxc_set_ref. All matrices column-major.
+ * co, dx, v: nao x occ. ready=0 if cache cannot fit; occ=0 releases it. Not a physical residual. */
+int ldft_gto_fxc_inner_v8(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                          double omega_c_hi, double c_mr_os, const double* co, int occ, int* ready);
+int ldft_gto_fxc_inner_apply_v8(ldft_gto* g, const double* dx, int occ, double* v);
+/* Symmetric dm: nao x nao. For magnetic=0 right=Co and v=A0 Co. Otherwise right=[Co, Co1x,y,z]
+ * and v=[A0 Co, A0 Co1x,y,z, A1x,y,z Co], blocks of nao x occ. ready=0 if scratch cannot fit. */
+int ldft_gto_fxc_project_v8(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                            double omega_c_hi, double c_mr_os, const double* dm, const double* right, int occ,
+                            int magnetic, double h, double* v, int* ready);
 int ldft_gto_xc_grad_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
                         double omega_c_hi, double c_mr_os, const double* x, int ncol, int natm, const double* atoms,
                         const int* ao_atom, const int* owner, const double* vol, const double* radii_a, double* grad,
@@ -706,6 +758,10 @@ int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
  * - ldft_gto_[thc_]v8_corr_uks additionally accept s_ao + sosex_mode (0=none, 1=vh_res_w2) and write out_e[6] = ec_sosex. */
 int ldft_gto_set_v72_xc(ldft_gto* g, double x_sr2_scale, double omega_x2, int mr_mode_xc);
 int ldft_gto_set_v8_xc(ldft_gto* g, double x_sr2_scale, double omega_x2, int mr_mode_xc, double mr_beta);
+/* TenXC v9, beta=0.85, omega_lo=0.45, omega_hi=2.60. Zero eta selects the v8 complement. */
+int ldft_gto_set_v9_xc(ldft_gto* g, double x_sr2_scale, double omega_x2, double mr_eta);
+/* Host point probe: out[8] = UEG increment per eta (Ha/electron), d_rs, d_z, SR energy per volume, d_a,d_b,d_sigma,d_tau. */
+int ldft_test_v9_ueg(double ra, double rb, double sigma, double tau, double mr_eta, double* out);
 int ldft_gto_v72_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                      const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
                      double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
@@ -773,6 +829,53 @@ int ldft_gto_v8_thc_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
                                  double* grad_df_ao, double* grad_df_aux, double* grad_thc_atoms, double* out_e,
                                  double* out_e_omega, double* out_de_dw);
 
+/* v9 post-SCF: the final argument is per-call eta, independent of SCF fit state.
+ * Nonzero eta requires log_rpa (mr_mode=4), |eta| < 9/32, beta in sigma2. */
+int ldft_gto_v9_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                     const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
+                     double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
+                     int ozaki_slices, int fxc_mode, double pgg_rho_cut, int mr_mode, double* out_e, double* out_t, double mr_eta);
+int ldft_gto_v9_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
+                         int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
+                         int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
+                         const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
+                         double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
+                         int fxc_mode, double pgg_rho_cut, int mr_mode, const double* s_ao, int sosex_mode,
+                         double* out_e, double* out_t, double mr_eta);
+int ldft_gto_thc_v9_corr(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
+                         const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
+                         const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
+                         const double* omegas, const double* weights, int nomega, int ozaki_slices, int fxc_mode,
+                         double pgg_rho_cut, int mr_mode, double* out_e, double* out_t, double mr_eta);
+int ldft_gto_thc_v9_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_full, int nocca_full, int ncore_a,
+                             const double* cv_a, int nvirta, const double* eps_oa_act, const double* eps_va,
+                             const double* co_b_full, int noccb_full, int ncore_b, const double* cv_b, int nvirtb,
+                             const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
+                             double omega_lo, double omega_hi, double sigma2, const double* omegas,
+                             const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
+                             int mr_mode, const double* s_ao, int sosex_mode, double* out_e, double* out_t, double mr_eta);
+int ldft_gto_v9_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                             const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
+                             const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
+                             const double* omegas, const double* weights, int nomega, double omega_lo, double omega_hi,
+                             double c_mr_os, double sigma2, int fxc_mode, double pgg_rho_cut, int ralda_mode,
+                             int include_dyson, int include_mros, int need_mag, int ozaki_slices, int mr_mode,
+                             double* p0_oo, double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1,
+                             double* m_v_lo, double* m_v_hi, double* m_k_aux, double* out_e, double* out_e_omega,
+                             double* out_de_dw, double mr_eta);
+int ldft_gto_v9_thc_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
+                                 const double* cv, int nvirt, const double* eo_act, const double* ev,
+                                 const double* c1_full, const double* f1_oo_act, const double* f1_vv,
+                                 const double* points, int npoints, const double* omegas, const double* weights,
+                                 int nomega, double omega_lo, double omega_hi, double c_mr_os, double sigma2,
+                                 int fxc_mode, double pgg_rho_cut, int ralda_mode, int include_dyson, int include_mros,
+                                 int need_mag, int ozaki_slices, int mr_mode, const int* thc_owner,
+                                 const double* thc_vol, int natm, const double* atoms, const int* ao_atom,
+                                 double* p0_oo, double* p0_vv, double* l0_ai, double* l0_ic, double* x_oo_act,
+                                 double* y_ov, double* y_vv, double* p1_oo, double* p1_vv, double* l1_ai,
+                                 double* l1_ic, double* m_v_lo, double* m_v_hi, double* m_k_aux, double* l_j_aux,
+                                 double* grad_df_ao, double* grad_df_aux, double* grad_thc_atoms, double* out_e,
+                                 double* out_e_omega, double* out_de_dw, double mr_eta);
 #ifdef __cplusplus
 }
 #endif

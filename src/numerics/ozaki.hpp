@@ -8,6 +8,7 @@
 // to max_l |A_il| max_l |B_lj| (the error is relative to those, not to |C_ij|). On cards with a weak
 // double-precision unit (RTX 4000 Ada: 0.4 TF/s FP64, 211 TOP/s INT8) this runs several times faster than DGEMM.
 #pragma once
+#include <cstdint>
 #include "core/device.hpp"
 #include "core/types.hpp"
 
@@ -22,8 +23,23 @@ bool ozaki_enabled(const Device& dev);
 void gemm_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
               const double* b, int ldb, double beta, double* c, int ldc);
 
+// Native FP64 product, same arguments as gemm_f64. Use after any Ozaki policy decision:
+// small underfilled CUDA products use a finer tile; other shapes and HIP use vendor DGEMM.
+void gemm_small_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
+                    const double* b, int ldb, double beta, double* c, int ldc);
+
 // The scheme alone (false: not done, e.g. no room or ROCm). slices: 2 .. 9.
 bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
                  const double* b, int ldb, double beta, double* c, int ldc, int slices = 8);
+
+// Left operand generated on device: for rows [row0,row0+rows), emit exponent e[r] and
+// digit t of column l at digits[(r*slices+t)*kp+l], zero-padded to kp. Here r is local.
+using OzakiRowGenerator = void (*)(Device&, const void*, int row0, int rows, int kp, int slices,
+                                   std::int8_t* digits, int* e);
+
+// C = generated_A @ B + beta C. For a single contracted panel only; returns false
+// without writing C when the usual Ozaki dispatch or workspace conditions aren't met.
+bool ozaki_generated_left(Device& dev, int m, int n, int k, OzakiRowGenerator generate, const void* context,
+                          const double* b, int ldb, double beta, double* c, int ldc, int slices);
 
 }  // namespace ldft

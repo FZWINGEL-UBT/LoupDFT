@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -149,13 +150,14 @@ static_assert(3 * ((kMaxLPair + 3) / 2 + 1) <= 32);
 
 // One warp walks a stripe of the shell triangle for one nucleus. Lanes build
 // (axis,root) tables in parallel, then consume (Cartesian pair,root) products.
-__global__ void magnetic_kernel(GtoDf::DevBasis orb, const double* rys, const double* centres, double zeta,
-                                const double* density, int pitch, double* partial) {
+__global__ void magnetic_kernel(GtoDf::DevBasis orb, const double* rys, const double* centres, double uniform_zeta,
+                                const double* zetas, const double* density, int pitch, double* partial) {
   extern __shared__ double shared[];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int stripe = kWarps * blockIdx.x + warp, stripes = kWarps * gridDim.x;
   const int atom = blockIdx.y;
   const double* c = centres + 3 * atom;
+  const double zeta = zetas ? zetas[atom] : uniform_zeta;
   double* rw = shared + warp * pitch;
   const i64 nc = orb.ncart, nn = nc * nc;
   const i64 pairs = i64(orb.nshell) * (orb.nshell + 1) / 2;
@@ -506,15 +508,17 @@ void NuclearShielding::contract(Device& dev, const GtoDf::DevBasis& orb, const d
   const int stripes = kWarps * blocks;
   double* partial = ar.alloc<double>(kComponents * batch * stripes);
   double* result = ar.alloc<double>(kComponents * batch);
-  double* xyz = ar.alloc<double>(3 * batch);
+  double* xyz = ar.alloc<double>((zetas ? 4 : 3) * batch);
+  double* widths = zetas ? xyz + 3 * batch : nullptr;
   for (int a = begin; a < end; a += batch) {
     const int count = std::min(batch, end - a);
     dev.upload(xyz, centres + 3 * a, 3 * count * sizeof(double));
+    if (widths) dev.upload(widths, zetas + a, count * sizeof(double));
     // The synchronous upload already waits for the density. Only the owner
     // of atom zero records the boundary, even when some ranks have no atoms.
     if (a == 0 && contraction_start) *contraction_start = std::chrono::steady_clock::now();
     magnetic_kernel<<<dim3(blocks, count), 32 * kWarps, kWarps * pitch * sizeof(double), dev.stream()>>>(
-        orb, rys, xyz, zeta, cart, pitch, partial);
+        orb, rys, xyz, zeta, widths, cart, pitch, partial);
     LDFT_CUDA(gpuGetLastError());
     reduce_rows(dev, kComponents * count, stripes,
                 [=] __device__(i64 row, i64 col) { return partial[row * stripes + col]; }, result);
@@ -528,6 +532,169 @@ void GtoDf::giao_nuclei(const NuclearShielding& task, double* d_mat) {
 
 void GtoLdf::giao_nuclei(const NuclearShielding& task, double* d_mat) {
   task.contract(dev_, orb_, rys_, d_mat, 0, task.natm);
+}
+
+namespace {
+
+// curl(mu x r/r^3) convolved with G_a = Hessian(erf(sqrt(a) r)/r) + 4 pi G_a I.
+// The distributional contact gives T_a(0)=8 pi G_a(0) I/3. Store u I + v r r^T.
+// For a remote compensated pair subtract the common dipole analytically, not in FP64.
+constexpr double kInvSqrtPi = 0.56418958354775628695;
+struct Field { double u, v; };
+
+Field dipole(double a, double rr, bool tail) {
+  const double t = a * rr, w = 4 * kInvSqrtPi * a * std::sqrt(a);
+  if (t < 1.e-3) {
+    return {w * (2./3 + t * (-4./5 + t * (3./7 + t * (-4./27 + t * 5./132)))),
+            w * a * (2./5 + t * (-2./7 + t * (1./9 - t/33)))};
+  }
+  const double s = std::sqrt(t), e = std::exp(-t);
+  const double g = w * e;
+  const double f = ((tail ? -std::erfc(s) : std::erf(s)) - 2 * kInvSqrtPi * s * e) / (rr * std::sqrt(rr));
+  return {g - f, (3 * f - g) / rr};
+}
+
+double effective(double a, double zeta) {
+  if (zeta == 0) return a;
+  const double lo = std::min(a, zeta);
+  return lo / (1 + lo / std::max(a, zeta));
+}
+
+// Broad probes or close exponents: integrate dT/da instead of subtracting
+// near-equal fields. Two Gauss points have O((da/a)^4) relative truncation.
+Field narrow_difference(double a, double da, double rr) {
+  Field result{};
+  for (int sign : {-1, 1}) {
+    const double x = a + da * (.5 + sign * .28867513459481288225);
+    const double w = 2 * kInvSqrtPi * da * std::sqrt(x) * std::exp(-x * rr);
+    result.u += w * (1 - x * rr);
+    result.v += w * x;
+  }
+  return result;
+}
+
+void add_field(double* out, int stride, const double* map, int count, const double* r, Field field) {
+  for (int x = 0; x < 3; ++x) {
+    const double* col = map + x * count;
+    for (int j = 0; j < count; ++j) {
+      const double dot = field.v * (r[0] * col[j] + r[1] * col[3 * count + j] + r[2] * col[6 * count + j]);
+      for (int y = 0; y < 3; ++y)
+        out[(3 * x + y) * stride + j] += field.u * col[3 * y * count + j] + r[y] * dot;
+    }
+  }
+}
+
+}  // namespace
+
+void magnetic_contract(int n, const double* sites, int m, const double* probes, const double* zeta,
+                       double p, double q, double ppm, int nc, const double* c, int nd, const double* d,
+                       double* out, bool combine) {
+  LDFT_REQUIRE(n > 0 && m > 0 && sites && probes && zeta && out && p > q && q > 0 && std::isfinite(p),
+               "invalid magnetic contraction sites or widths");
+  LDFT_REQUIRE(nc >= 0 && nd >= 0 && (!nc || c) && (!nd || d) && (!combine || (nc <= 1 && nd <= 1)),
+               "invalid magnetic map dimensions");
+  const int stride = combine ? 1 : nc + nd;
+  std::fill_n(out, 9LL * m * stride, 0.);
+  if (!nc && !nd) return;
+  for (int i = 0; i < m; ++i) {
+    const double z = zeta[i];
+    LDFT_REQUIRE(z >= 0 && std::isfinite(z), "invalid observation exponent");
+    const double aq = effective(q, z), ap = nc ? effective(p, z) : 0.;
+    const double da = z == 0 ? p - q : (p - q) * (ap / p) * (aq / q);
+    const bool narrow = nc && da < 1.e-4 * aq;
+    double* dest = out + 9LL * i * stride;
+    for (int a = 0; a < n; ++a) {
+      double r[3], rr = 0;
+      for (int k = 0; k < 3; ++k) {
+        r[k] = probes[3 * i + k] - sites[3 * a + k];
+        rr += r[k] * r[k];
+      }
+      const bool tail = nc && !narrow && aq * rr > 1.;
+      Field low{};
+      if (nd || !narrow) low = dipole(aq, rr, tail);
+      if (nc) {
+        Field diff;
+        if (narrow) diff = narrow_difference(aq, da, rr);
+        else {
+          const Field high = dipole(ap, rr, tail);
+          diff = {high.u - low.u, high.v - low.v};
+        }
+        add_field(dest, stride, c + 9LL * a * nc, nc, r, diff);
+      }
+      if (nd) {
+        if (tail) {
+          const double inv3 = 1 / (rr * std::sqrt(rr));
+          low.u -= inv3;
+          low.v += 3 * inv3 / rr;
+        }
+        add_field(dest + (combine ? 0 : nc), stride, d + 9LL * a * nd, nd, r, low);
+      }
+    }
+    for (int k = 0; k < 9 * stride; ++k) dest[k] *= ppm;
+  }
+}
+
+void magnetic_readout(int n, const double* sites, const double* z, int m, const double* probes,
+                      const double* zeta, double p, double q, double ppm, const double* weights,
+                      const double* point, const double* high, const double* low, double* out, double* chi) {
+  LDFT_REQUIRE(n > 0 && sites && z && weights && chi && p > q && q > 0 && std::isfinite(p),
+               "invalid magnetic readout inputs");
+  bool active[2] = {};
+  for (int k = 0; k < 12; ++k) {
+    LDFT_REQUIRE(std::isfinite(weights[k]), "nonfinite magnetic coefficient");
+    if (weights[k]) active[k / 6] = true;
+  }
+  const bool angular = weights[3] || weights[9];
+  const bool environment = angular || weights[2] || weights[8];
+  const bool use_point = weights[4] || weights[10], current = weights[5] || weights[11];
+  LDFT_REQUIRE((!use_point || point) && (!current || (high && low)), "missing magnetic source observations");
+  // Factor p^(3/2)-q^(3/2) before rounding. Normalize maps to unit on-site response.
+  const double sp = std::sqrt(p), sq = std::sqrt(q);
+  const double scale = ppm * (8./3 * kInvSqrtPi) * (p - q) * ((p + sp * sq + q) / (sp + sq));
+  LDFT_REQUIRE(!(use_point || current) || (scale > 0 && std::isfinite(scale)), "invalid magnetic normalization");
+  std::vector<double> c(active[0] ? 9LL * n : 0), d(active[1] ? 9LL * n : 0);
+  std::fill_n(chi, 9, 0.);
+  for (int i = 0; i < n; ++i) {
+    double coord = 0., quad[9] = {};
+    if (environment) {
+      for (int j = 0; j < n; ++j) {
+        if (i == j) continue;
+        double r[3], rr = 0.;
+        for (int k = 0; k < 3; ++k) {
+          r[k] = (sites[3 * i + k] - sites[3 * j + k]) / 3;
+          rr += r[k] * r[k];
+        }
+        const double w = std::exp(-rr) * (z[j] / (1 + z[j]));
+        coord += w;
+        if (angular)
+          for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x) quad[3 * y + x] += w * r[y] * r[x];
+      }
+      const double trace = (quad[0] + quad[4] + quad[8]) / 3;
+      for (int k = 0; k < 9; k += 4) quad[k] -= trace;
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+      if (!active[mode]) continue;
+      const double* w = weights + 6 * mode;
+      double* map = (mode ? d.data() : c.data()) + 9LL * i;
+      const double iso = w[0] + w[1] * (z[i] / (1 + z[i])) + w[2] * (coord / (1 + coord));
+      for (int k = 0; k < 9; ++k) {
+        const int row = 9 * i + (k % 3) * 3 + k / 3;  // [B,mu] -> [mu,B]
+        double v = (k % 4 == 0 ? iso : 0.) + w[3] * (quad[k] / (1 + coord));
+        if (w[4]) v += w[4] * (point[row] / scale);
+        if (w[5]) v += w[5] * ((high[row] - low[row]) / scale);
+        LDFT_REQUIRE(std::isfinite(v), "nonfinite magnetic response map");
+        map[k] = v;
+      }
+      if (mode) {
+        for (int y = 0; y < 3; ++y)
+          for (int x = 0; x < y; ++x)
+            map[3 * y + x] = map[3 * x + y] = .5 * (map[3 * x + y] + map[3 * y + x]);
+        for (int k = 0; k < 9; ++k) chi[k] -= map[k];
+      }
+    }
+  }
+  magnetic_contract(n, sites, m, probes, zeta, p, q, ppm, active[0], c.data(), active[1], d.data(), out, true);
 }
 
 }  // namespace ldft::gto

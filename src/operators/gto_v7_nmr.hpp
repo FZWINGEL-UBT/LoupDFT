@@ -29,6 +29,7 @@ struct V7NmrOpts {
   double omega_lo = 0.45;
   double omega_hi = 2.60;
   double c_mr_os = 0.65;
+  double mr_eta = 0.0;  // v9 Log-RPA deformation; zero uses the unmodified v8 path.
   double sigma2 = 4.0;  // > 0: 28-node contour sigma^2-Laplace OS-MP2_diff weighted by c_mr_os;
                         // < 0: zero-sigma^2 MR-OS-Ring dRPA(alpha*V_mr, Pi) - 2*dRPA(0.5*alpha*V_mr, Pi), alpha=-sigma2
   int fxc_mode = kDysonIsoPgg;

@@ -465,9 +465,13 @@ LDFT_HD inline void xcg_sr_lda_c(double rho, double mu, double beyond_drpa_scale
 // Guard with a relative tolerance (1e-9) so physical 1-orbital densities (where tau == tau_W
 // identically by Cauchy-Schwarz, but FP64 roundoff can produce tau = tau_W * (1 - 1e-16)) remain on
 // the physical right-derivative branch matching LibXC/PySCF instead of corrupting V_vv by ~160 mHa.
+// For response stencils only, an indefinite density perturbation can cross tau_W even
+// at infinitesimal step (one occupied orbital). Use the generated r2SCAN switches'
+// C2 continuation to negative alpha, including their tau derivatives, on both sides.
 LDFT_HD inline void r2scan_clipped_derivatives(double rho, double sigma, double sig_eff, double tau,
-                                               double tau_w, double& dr, double& ds, double& dt) {
-  if (tau < tau_w * (1.0 - 1e-9)) {
+                                               double tau_w, double& dr, double& ds, double& dt,
+                                               bool continue_alpha = false) {
+  if (!continue_alpha && tau < tau_w * (1.0 - 1e-9)) {
     dr -= dt * tau_w / rho;
     ds += dt / (8.0 * rho);
     dt = 0.0;
@@ -531,7 +535,8 @@ LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double
 // (3) strictly positive GEA2 c2(nu) > 0 for all nu >= 0, (4) Lieb-Oxford bound F_x <= 1.174,
 // and (5) eliminates the -2.67 kcal/mol 1-electron H-atom over-stabilization of the PBE-HJS ratio.
 LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, double mu,
-                                         double& e, double& d_rho, double& d_sigma, double& d_tau) {
+                                         double& e, double& d_rho, double& d_sigma, double& d_tau,
+                                         bool continue_alpha = false) {
   e = d_rho = d_sigma = d_tau = 0.0;
   if (rho <= 1e-20) return;
   constexpr double kKfC = 3.0936677262801359310;      // (3 pi^2)^(1/3)
@@ -543,11 +548,11 @@ LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, d
   const double smin = 1e-40 * denom_s2;
   const double sig_eff = (sigma < smin) ? smin : sigma;
   const double tau_w = sig_eff / (8.0 * rho);
-  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+  const double tau_eff = (!continue_alpha && tau < tau_w) ? tau_w : tau;
 
   double ex = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_x(rho, sig_eff, tau_eff, ex, dr, ds, dt);
-  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
+  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt, continue_alpha);
   if (mu <= 0.0 || ex >= 0.0) {
     e = ex;
     d_rho = dr;

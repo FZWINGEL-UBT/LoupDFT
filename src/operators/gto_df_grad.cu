@@ -37,6 +37,7 @@
 #include "core/phase_timer.hpp"
 #include "numerics/ozaki.hpp"
 #include "operators/gto_df.hpp"
+#include "operators/gto_fit.cuh"
 
 namespace ldft::gto {
 namespace {
@@ -694,8 +695,7 @@ void GtoDf::grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "grad_corr");
-  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
-  const i64 nn = static_cast<i64>(ns) * ns;
+  const int ns = orb_.nsph, nau = aux_.nsph;
   dev_.zero(h_ao, 3LL * ns * sizeof(double));
   dev_.zero(h_aux, 3LL * nau * sizeof(double));
 
@@ -740,16 +740,58 @@ void GtoDf::grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int
   contract_metric_ip(dev_, orb_, aux_, rys_, omega_, lam, h_aux);
   pt.mark("metric");
 
-  // 3) Three-centre derivative contraction over auxiliary shell blocks:
-  //    tilde_Gamma^s_{p0:p1} = Gamma^s @ W_col[p0:p1, :]^T (streamed per block, zero full raw Gamma buffer),
-  //    G^{corr}_{mn,Q} = sum_s (C^s_o tilde_Gamma^s_Q C^{sT}_v + T).
+  const i64 sbc_max = static_cast<i64>(ns) * std::max(nocs[0], nocs[1]);
+  const i64 nov_max = std::max(novs[0], novs[1]);
+  grad_3c_contract(omega_, 2 * sbc_max + nov_max, h_ao, h_aux,
+                   [&](int p0, int pb, double* gam, double* work) {
+    double* graw = work;
+    double* v1 = work + nov_max * pb;
+    double* v2 = v1 + sbc_max * pb;
+    bool first = true;
+    for (int sp = 0; sp < 2; ++sp) {
+      const int noc = nocs[sp], nv = nvs[sp];
+      if (noc <= 0 || nv <= 0) continue;
+      const i64 nov = novs[sp], sbc = static_cast<i64>(ns) * noc;
+      // tilde_Gamma = Gamma @ W_col[p0:p1, :]^T (streamed by auxiliary shell block).
+      gemm(dev_, 'N', 'T', static_cast<int>(nov), pb, nau, 1.0, g0s[sp], static_cast<int>(nov), w_ + p0, nau, 0.0,
+           graw, static_cast<int>(nov));
+      gemm(dev_, 'N', 'N', ns, noc * pb, nv, 1.0, cvs[sp], ns, graw, nv, 0.0, v1, ns);
+      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+        const i64 o = i % noc, n = (i / noc) % ns, p = i / sbc;
+        v2[i] = v1[n + ns * (o + noc * p)];
+      });
+      gemm(dev_, 'N', 'N', ns, ns * pb, noc, 1.0, cos[sp], ns, v2, noc, first ? 0.0 : 1.0, gam, ns);
+      first = false;
+    }
+    symmetrize_3c_slices(dev_, ns, pb, 1.0, gam);
+  });
+}
+
+void GtoDf::grad_exchange_contract(const double* gamma, const double* lam, double omega, double* ho, double* ha) {
+  contract_metric_ip(dev_, orb_, aux_, rys_, omega, lam, ha);
+  const int ns = nao(), np = npair_;
+  const int* index = row_index_;
+  const i64 nn = i64(ns) * ns;
+  grad_3c_contract(omega, 0, ho, ha, [&](int p0, int pb, double* gam, double*) {
+    parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
+      const int m = i % ns, n = (i / ns) % ns;
+      const int row = fit_row(index, pair_index(m, n, ns));
+      gam[i] = row < 0 ? 0 : gamma[row + np * (p0 + i / nn)] * (m == n ? 1 : 0.7071067811865475244);
+    });
+  });
+}
+
+template <class F>
+void GtoDf::grad_3c_contract(double omega_, i64 work_per_aux, double* h_ao, double* h_aux, F&& assemble) {
+  auto& ar = dev_.arena();
+  PhaseTimer pt(dev_, "grad_3c");
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
+  const i64 nn = static_cast<i64>(ns) * ns;
   {
     ArenaScope s3c(ar);
-    const i64 sbc_max = static_cast<i64>(ns) * std::max(nocs[0], nocs[1]);
-    const i64 nov_max = std::max(novs[0], novs[1]);
     const std::size_t room = ar.capacity() - ar.used();
     const double per_c =
-        8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.0 * sbc_max + nov_max + 3.0 * ns) +
+        8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + work_per_aux + 3.0 * ns) +
         sizeof(Triple) * static_cast<double>(pairs_.size());
     const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
     const i64 sxc = static_cast<i64>(nco) * nco, sblk = sxc * cmax;
@@ -758,9 +800,7 @@ void GtoDf::grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int
     double* z = ar.alloc<double>(nn * cmax);
     double* sd = ar.alloc<double>(3 * nn * cmax);
     double* gam = ar.alloc<double>(nn * cmax);
-    double* graw = ar.alloc<double>(nov_max * cmax);
-    double* v1 = ar.alloc<double>(sbc_max * cmax);
-    double* v2 = ar.alloc<double>(sbc_max * cmax);
+    double* work = work_per_aux ? ar.alloc<double>(work_per_aux * cmax) : nullptr;
     double* hb = ar.alloc<double>(3LL * ns * cmax);
     TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLIp, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
@@ -793,29 +833,7 @@ void GtoDf::grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int
         sph_axis(dev_, aux_, p0, pb, c0, nn, 1, z, sd + dd * nn * cmax);
       }
       pt.mark("to_sph");
-      bool first = true;
-      for (int sp = 0; sp < 2; ++sp) {
-        const int noc = nocs[sp], nv = nvs[sp];
-        if (noc <= 0 || nv <= 0) continue;
-        const i64 nov = novs[sp], sbc = static_cast<i64>(ns) * noc;
-        // graw[ia + nov * p] = sum_P g0s[sp][ia + nov * P] * W_col[p0 + p, P]
-        gemm(dev_, 'N', 'T', static_cast<int>(nov), pb, nau, 1.0, g0s[sp], static_cast<int>(nov), w_ + p0, nau, 0.0,
-             graw, static_cast<int>(nov));
-        // graw viewed as col-major (nv x (noc * pb)): entry [a + nv*(i + noc*p)]
-        gemm(dev_, 'N', 'N', ns, noc * pb, nv, 1.0, cvs[sp], ns, graw, nv, 0.0, v1, ns);
-        // Transpose v1[n + ns*(i + noc*p)] -> v2[i + noc*(n + ns*p)]
-        const double* vv = v1;
-        double* vq = v2;
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-          const i64 o = i % noc, n = (i / noc) % ns, p = i / sbc;
-          vq[i] = vv[n + ns * (o + noc * p)];
-        });
-        // gam[m + ns*n + nn*p] += sum_i C_o[m, i] * v2[i, n, p]
-        gemm(dev_, 'N', 'N', ns, ns * pb, noc, 1.0, cos[sp], ns, v2, noc, first ? 0.0 : 1.0, gam, ns);
-        first = false;
-      }
-      // G^{corr}_{mn,Q} = A_{mn,Q} + A_{nm,Q} (scale = 1.0; factor of 2 matches dE_corr/dB = 2 Gamma)
-      symmetrize_3c_slices(dev_, ns, pb, 1.0, gam);
+      assemble(p0, pb, gam, work);
       pt.mark("gamma");
       contract_3c_block(dev_, ns, nau, p0, pb, cmax, gam, sd, hb, h_ao, h_aux);
       pt.mark("contract");

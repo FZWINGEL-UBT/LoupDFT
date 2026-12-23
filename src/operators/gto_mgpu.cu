@@ -1268,8 +1268,9 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
   const int ns = orb_h_.nsph, nau = aux_h_.nsph, g = ngpu();
   const i64 nn = static_cast<i64>(ns) * ns, np = ranks_[0]->nrow;
   const bool do_j = (vj != nullptr);
-  const bool do_k = (vk != nullptr && co != nullptr && nocc > 0);
-  LDFT_REQUIRE(!hybrid || (do_j && do_k), "gto mgpu: combined GIAO field requires both J and K outputs");
+  // Projected fields need K internally but return only the combined result in vj.
+  const bool do_k = (vk || hybrid.has_value()) && co && nocc > 0;
+  LDFT_REQUIRE(!hybrid || (do_j && do_k), "gto mgpu: projected GIAO field requires occupied orbitals and an output");
   if (!do_j && !do_k) return;
   if (do_k) LDFT_REQUIRE(nocc > 0 && nocc <= ns, "gto mgpu: invalid occupied column count");
   if (naux_eff_ == 0 && !c_ext_far) {

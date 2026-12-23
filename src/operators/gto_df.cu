@@ -915,18 +915,15 @@ std::pair<int, int> TripleBlocks::expand_bchunk(Device& dev, int norb, int s0, i
   return {total, small};
 }
 
-bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
-                      double omega, double* out, double* w, double lindep, double* device_w) {
+void fill_auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
+                           double omega, double* z, bool lower) {
   auto& ar = dev.arena();
-  ArenaScope sc(ar);
   const int nc = aux.ncart, ns = aux.nsph, na = aux.nshell, first = orb.nshell;
   // potrf consumes the row-major lower triangle. Both Cartesian-to-
   // spherical axes are shell local: retain whole diagonal shell blocks
   // and integrate off-diagonal blocks only in the original lower order.
-  const bool lower = !out && device_w;
   const i64 nn = i64(ns) * ns, nt = lower ? cart_pairs(na) : i64(na) * na;
   LDFT_REQUIRE(nt <= std::numeric_limits<int>::max(), "gto: too many metric pairs");
-  double* z = device_w ? device_w : ar.alloc<double>(nn);
   {
     ArenaScope work(ar);
     Triple* tr = ar.alloc<Triple>(nt);
@@ -955,6 +952,16 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
       z[i] = acc;
     });
   }
+}
+
+bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
+                      double omega, double* out, double* w, double lindep, double* device_w) {
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+  const int ns = aux.nsph;
+  const i64 nn = i64(ns) * ns;
+  double* z = device_w ? device_w : ar.alloc<double>(nn);
+  fill_auxiliary_metric(dev, orb, aux, rys, omega, z, !out && device_w);
   if (out) dev.download(out, z, nn * sizeof(double));
   if (!w && !device_w) return false;
 
@@ -1076,6 +1083,16 @@ void GtoDf::raw_pass(i64 workspace, F&& fn) {
     orb_to_sph(dev_, orb_, x, t, z, cb);
     sph_axis(dev_, aux_, p0, pb, c0, nn, 1, z, x);
     fn(p0, pb, static_cast<const double*>(x), z + nn * cb);
+  });
+}
+
+void GtoDf::pack_exchange_raw(double* out) {
+  ArenaScope sc(dev_.arena());
+  const auto rows = fit_rows(orb_h_, pairs_, orb_.ncart, aux_.nsph);
+  npair_ = rows.empty() ? npair() : static_cast<int>(rows.size());
+  const int* active = upload_fit_rows(dev_, nao(), rows, row_index_);
+  cartesian_blocks("exchange_raw", 0, [&](int p0, int pb, int c0, int, const double* x, double*) {
+    pack_3c(dev_, orb_, aux_, p0, pb, c0, x, out + i64(p0) * npair_, active, npair_);
   });
 }
 
@@ -1655,6 +1672,7 @@ void GtoDf::aux_j_from_coeffs(const double* c_raw, const double* c_w, double* j)
 }
 
 void GtoDf::coulomb(const double* d, double* j) {
+  LDFT_REQUIRE(!combined_exchange(), "gto: weighted exchange is K-only; use the Coulomb fit for J");
   ArenaScope sc(dev_.arena());
   if (direct_) {
     double* craw = dev_.arena().alloc<double>(aux_.nsph);
@@ -2195,6 +2213,20 @@ void GiaoPanel::add(int p0, int pb, int c0, const double* cart, i64 component_st
 
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                     double* vk, bool reuse_right, std::optional<double> hybrid, const double* c_ext_far) {
+  LDFT_REQUIRE(!combined_exchange() || (!vj && vk && !reuse_right && !hybrid),
+               "gto: combined exchange is K-only; use the Coulomb fit for J");
+  giao_jk_pass(co, nocc, d, centres, vj, vk, reuse_right, hybrid, c_ext_far, w_, omega_);
+  if (!combined_exchange()) return;
+  ArenaScope sc(dev_.arena());
+  const i64 size = 3LL * nao() * nao();
+  double* full = dev_.arena().alloc<double>(size);
+  giao_jk_pass(co, nocc, nullptr, centres, nullptr, full, false, std::nullopt, nullptr, wj_, 0.0);
+  parallel_for(dev_, size, [=] __device__(i64 i) { vk[i] += full[i]; });
+}
+
+void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
+                         double* vk, bool reuse_right, std::optional<double> hybrid, const double* c_ext_far,
+                         const double* w_, double omega_) {
   LDFT_REQUIRE(!reuse_right || (exchange_in_core() && naux_eff_ == aux_.nsph && by_ && by_cols_ == nocc &&
                                 nocc > 0 && nocc <= orb_.nsph),
                "gto: GIAO reuse requires uncompressed in-core DF and cached B Co with nocc columns");
@@ -2409,30 +2441,29 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
 
 void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
                            double* g_out) {
+  if (nL <= 0 || nR <= 0 || naux_eff_ == 0) return;
+  dev_.zero(g_out, 3LL * naux_eff_ * nL * nR * sizeof(double));
+  giao_mo_pass(cl, nL, cr, nR, centres, g_out, w_, omega_);
+  if (combined_exchange()) giao_mo_pass(cl, nL, cr, nR, centres, g_out, wj_, 0.0);
+}
+
+template <class F>
+void GtoDf::giao_panels(const std::vector<double>& centres, double omega_, i64 workspace, F&& fn) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
-  PhaseTimer pt(dev_, "giao_mo_tensor");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
-  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
+  const int nco = orb_.ncart, ns = orb_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
-  const i64 nlr = static_cast<i64>(nL) * nR;
-  const i64 out_x = static_cast<i64>(neff) * nlr;
-  if (out_x > 0) dev_.zero(g_out, 3 * out_x * sizeof(double));
-  if (nL <= 0 || nR <= 0 || neff == 0) return;
-  LDFT_REQUIRE(!direct_, "gto: giao_mo_tensor requires stored DF (not direct mode)");
-  LDFT_REQUIRE(w_ != nullptr, "gto: giao_mo_tensor requires built fitting matrix W");
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_p = 8.0 * (3.0 * nn + static_cast<double>(nL) * ns + 2.0 * static_cast<double>(nlr));
+  const double per_p = 8.0 * (3.0 * nn + workspace);
   const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
   const bool chunked = (plan.bchunks.size() > 1);
   double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
   double* fields = ar.alloc<double>(3 * nn * plan.pmax);
-  double* t1 = ar.alloc<double>(static_cast<i64>(nL) * ns * plan.pmax);
-  double* t2 = ar.alloc<double>(nlr * plan.pmax);
-  double* t2p = ar.alloc<double>(nlr * plan.pmax);
+  double* scratch = ar.alloc<double>(workspace * plan.pmax);
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip, omega_);
   int max_bc_pairs = triples.np;
@@ -2446,29 +2477,6 @@ void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, c
   const bool need_zero_x = omega_ < 0.0 ||
       (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2));
   const bool aux_cart = (aux_.nsph == aux_.ncart);
-  auto contract_sub = [&](int p_sub0, int qb) {
-    for (int xx = 0; xx < 3; ++xx) {
-      const i64 offset = static_cast<i64>(xx) * nn * qb;
-      // t1[l + nu * nL + p * (nL * ns)] = sum_mu cl[mu, l] * (+g_x[mu, nu, p])
-      gemm(dev_, 'T', 'N', nL, ns * qb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
-      // t2[l + r * nL + p * nlr] = sum_nu t1[l, nu, p] * cr[nu, r]
-      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, static_cast<i64>(nL) * ns, cr, ns, 0, 0.0, t2, nL, nlr, qb);
-      // t2p[(r + l * nR) + p * nlr] = t2[l + r * nL + p * nlr]
-      const double* s2 = t2;
-      double* d2 = t2p;
-      parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {
-        const i64 p = idx / nlr;
-        const i64 lr = idx % nlr;
-        const i64 r_i = lr % nR;
-        const i64 l_i = lr / nR;
-        d2[idx] = s2[l_i + r_i * nL + p * nlr];
-      });
-      // g_out_x[R + neff * (r + l * nR)] += sum_p W[R, p_sub0 + p] * t2p[(r + l * nR) + p * nlr]
-      // w_ stores W^T column-major (nau x neff), so (w_ + p_sub0)^T is W[:, p_sub0:p_sub0+qb] (neff x qb, lda = nau).
-      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p, static_cast<int>(nlr), 1.0,
-           g_out + static_cast<i64>(xx) * out_x, neff);
-    }
-  };
   int s0 = 0, p0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -2491,10 +2499,10 @@ void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, c
                    nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
         const int qb = std::min(plan.pmax, pb - q0);
-        // giao_fields computes -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x; negated in contract_sub.
+        // giao_fields computes -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x; fn handles the sign.
         giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
                     0, ns, 0, bc.sxc, true);
-        contract_sub(p0 + q0, qb);
+        fn(p0 + q0, qb, fields, scratch);
       }
     } else {
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
@@ -2510,12 +2518,38 @@ void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, c
                       bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
         }
         mirror_giao_fields(dev_, ns, qb, fields, false);
-        contract_sub(p0 + q0, qb);
+        fn(p0 + q0, qb, fields, scratch);
       }
     }
     s0 = s1;
     p0 += pb;
   }
+}
+
+void GtoDf::giao_mo_pass(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
+                         double* g_out, const double* w_, double omega_) {
+  PhaseTimer pt(dev_, "giao_mo_tensor");
+  const int ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
+  const i64 nn = static_cast<i64>(ns) * ns, nl = static_cast<i64>(nL) * ns;
+  const i64 nlr = static_cast<i64>(nL) * nR, out_x = static_cast<i64>(neff) * nlr;
+  LDFT_REQUIRE(!direct_, "gto: giao_mo_tensor requires stored DF (not direct mode)");
+  LDFT_REQUIRE(w_ != nullptr, "gto: giao_mo_tensor requires built fitting matrix W");
+  giao_panels(centres, omega_, nl + 2 * nlr, [&](int p_sub0, int qb, const double* fields, double* t1) {
+    double* t2 = t1 + nl * qb;
+    double* t2p = t2 + nlr * qb;
+    for (int xx = 0; xx < 3; ++xx) {
+      const i64 offset = static_cast<i64>(xx) * nn * qb;
+      gemm(dev_, 'T', 'N', nL, ns * qb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
+      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, nl, cr, ns, 0, 0.0, t2, nL, nlr, qb);
+      parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {
+        const i64 p = idx / nlr, lr = idx % nlr;
+        t2p[idx] = t2[lr / nR + (lr % nR) * nL + p * nlr];
+      });
+      // w_ stores W^T column-major (nau x neff); output R + neff * (r + nR * l).
+      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p, static_cast<int>(nlr), 1.0,
+           g_out + static_cast<i64>(xx) * out_x, neff);
+    }
+  });
 }
 
 // ---- copy-stream pipeline for the host B Y cache ----
@@ -2833,7 +2867,177 @@ void nmr_df_gemm(Device& dev, bool use_direct, char ta, char tb, int m, int n, i
 }
 }  // namespace
 
+// Correlated GIAO orbital gradient (Gauss, JCP 99, 3629 (1993)). For real symmetric
+// B_P, M0 and imaginary coefficients G_P, M1, project BEFORE multiplying by M:
+//   D_P = B_P Co (cached), Q_P = M0 D_P, Y0 = sum_P B_P Q_P,
+//   Yx = sum_P G_P Q_P + B_P [M1_x D_P + M0 (G_P Co + B_P Co1_x)].
+// No diagonalization or square AO exchange, and no derivative of a real, field-independent
+// auxiliary metric. Both London legs must use the SAME rectangular map as the stored B.
+void GtoDf::exchange_projected(const double* m0, const double* m1, const double* co, const double* co1,
+                               const std::vector<double>& centres, double* out, double* j1) {
+  const bool mag = m1 != nullptr;
+  const int n = nao(), occ = by_cols_, nr = naux_raw(), np = naux();
+  const i64 nn = i64(n) * n, no = i64(n) * occ;
+  LDFT_REQUIRE(by_ && occ > 0 && !direct_ && !work_host_ && !by_host_,
+               "gto: projected exchange requires stored DF with cached device B Co");
+  LDFT_REQUIRE(!mag || (co && co1 && w_), "gto: missing projected London inputs");
+  LDFT_REQUIRE(!j1 || (mag && !combined_exchange()), "gto: projected J requires a Coulomb fit and field inputs");
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  dev_.zero(out, (mag ? 4 : 1) * no * sizeof(double));
+  if (np == 0) {
+    if (j1) dev_.zero(j1, 3 * no * sizeof(double));
+    return;
+  }
+  double* cfit = j1 ? ar.alloc<double>(nr) : nullptr;
+  if (j1) {
+    ArenaScope tmp(ar);
+    double* cw = ar.alloc<double>(np);
+    fit_coeffs(m0, cw);
+    gemm(dev_, 'N', 'N', nr, 1, np, 1., w_, nr, cw, np, 0., cfit, nr);
+  }
+  ScopedDfEmu emu(dev_);
+  const bool direct = emu.active;
+  const int branches = combined_exchange() ? 2 : 1;
+  const double* maps[] = {w_, wj_};  // column-major W^T, nr x np
+  const i64 room = static_cast<i64>(ar.capacity() - ar.used());
+  // Keep the entire occupied space where possible. If the post-SCF arena is capped,
+  // tile occupied columns, not AO columns. The London stream needs no n^2 * nr buffer.
+  const i64 per_occ = sizeof(double) * i64(n) * (np + (3 * branches + 1LL) * nr);
+  const i64 reserve = std::min<i64>(room / 2, 256LL << 20);
+  int tile = mag ? static_cast<int>(std::min<i64>(occ, (room - reserve) / per_occ)) : occ;
+  if (const char* e = std::getenv("LOUPDFT_GTO_OCHUNK")) tile = std::min(tile, std::atoi(e));
+  tile = std::max(1, tile);
+  for (int i0 = 0; i0 < occ; i0 += tile) {
+    ArenaScope scope(ar);
+    const int o = std::min(tile, occ - i0), s = n * o;
+    const i64 off = i64(i0) * n;
+    double* y = out + off;
+    // The persistent cache is blocked [mu,p,i] within each pblk_ slab.
+    auto cached = [&](int p0, int pb) { return by_ + no * p0 + off * pb; };
+    double* q = mag ? ar.alloc<double>(i64(s) * np) : nullptr;
+    double* go = mag ? ar.alloc<double>(3LL * s * nr * branches) : nullptr;
+    if (mag) {
+      ArenaScope london(ar);
+      {
+        ArenaScope tmp(ar);
+        double* z = ar.alloc<double>(i64(s) * pblk_);
+        for (int p0 = 0; p0 < np; p0 += pblk_) {
+          const int pb = std::min(pblk_, np - p0);
+          nmr_df_gemm(dev_, direct, 'N', 'N', n, o * pb, n, 1., m0, n, cached(p0, pb), n, 0., z, n);
+          parallel_for(dev_, i64(s) * pb, [=] __device__(i64 j) {
+            q[i64(s) * p0 + j] = z[j % n + i64(n) * (j / s + ((j / n) % o) * pb)];
+          });
+        }
+      }
+      double* qr = ar.alloc<double>(i64(s) * nr);
+      for (int b = 0; b < branches; ++b) {
+        nmr_df_gemm(dev_, direct, 'N', 'T', s, nr, np, 1., q, s, maps[b], nr, 0., qr, s);
+        double* gb = go + 3LL * s * nr * b;
+        giao_panels(centres, b ? 0.0 : omega_, 3LL * s, [&](int r0, int rb, const double* fields, double* z) {
+          const int rows = n * rb;
+          // fields = -G. Its transpose gives +G Co for all fields in one GEMM.
+          nmr_df_gemm(dev_, direct, 'T', 'N', 3 * rows, o, n, 1., fields, n, co + off, n, 0., z, 3 * rows);
+          parallel_for(dev_, 3LL * s * rb, [=] __device__(i64 j) {
+            const i64 r = j / (3LL * s), x = (j / s) % 3, i = (j / n) % o;
+            gb[3LL * s * r0 + j] = z[j % n + r * n + (x + 3 * i) * rows];
+          });
+          // Raw London times W^T Q: single raw integral traversal for both legs.
+          parallel_for(dev_, i64(s) * rb, [=] __device__(i64 j) {
+            z[j] = qr[j % n + (j / rows) * n + (r0 + (j / n) % rb) * s];
+          });
+          for (int x = 0; x < 3; ++x)
+            nmr_df_gemm(dev_, direct, 'N', 'N', n, o, rows, -1., fields + x * nn * rb, n, z, rows, 1.,
+                        y + (x + 1) * no, n);
+        });
+      }
+      // J^(1)[M0] Co = sum_R (G_R Co) cfit_R. The other density leg is
+      // zero by skew symmetry. Contract all three directions without a second
+      // Coulomb integral pass. The ground J[M0] Co1 remains in the caller.
+      if (j1) {
+        if (o == occ) {
+          gemm(dev_, 'N', 'N', 3 * s, 1, nr, 1., go, 3 * s, cfit, nr, 0., j1, 3 * s);
+        } else {
+          for (int x = 0; x < 3; ++x)
+            gemm(dev_, 'N', 'N', s, 1, nr, 1., go + x * s, 3 * s, cfit, nr, 0., j1 + off + x * no, s);
+        }
+      }
+    }
+
+    // One B unpack shared by Y0, all three densities and moving right orbitals.
+    // Unpack stores U[(mu,p),nu] = B_P(mu,nu); U^T sums over P as B is symmetric.
+    const i64 per_p = (nn + (mag ? 10LL : 2LL) * s) * sizeof(double);
+    const i64 free = static_cast<i64>(ar.capacity() - ar.used());
+    const int step = static_cast<int>(std::clamp<i64>(free / (2 * per_p), 1, pblk_));
+    double* u = ar.alloc<double>(nn * step);
+    double* z = ar.alloc<double>((mag ? 4LL : 1LL) * s * step);
+    double* e = mag ? ar.alloc<double>(3LL * s * step) : nullptr;
+    double* tmp = ar.alloc<double>((mag ? 3LL : 1LL) * s * step);
+    for (int base = 0; base < np; base += pblk_) {
+      const int count = std::min(pblk_, np - base);
+      for (int p0 = base; p0 < base + count; p0 += step) {
+        const int pb = std::min(step, base + count - p0), rows = n * pb;
+        const i64 size = i64(s) * pb;
+        const double* d = cached(base, count) + i64(p0 - base) * n;
+        unpack(p0, pb, u);
+        if (mag) {
+          // Whiten raw G Co for all directions together; for combined exchange both
+          // maps contribute to the SAME factor (including all kept residual modes).
+          for (int b = 0; b < branches; ++b)
+            nmr_df_gemm(dev_, direct, 'N', 'N', 3 * s, pb, nr, 1., go + 3LL * s * nr * b, 3 * s,
+                        maps[b] + i64(p0) * nr, nr, b ? 1. : 0., tmp, 3 * s);
+          if (o == occ) {
+            nmr_df_gemm(dev_, direct, 'N', 'N', rows, 3 * o, n, 1., u, rows, co1, n, 0., e, rows);
+          } else {
+            for (int x = 0; x < 3; ++x)
+              nmr_df_gemm(dev_, direct, 'N', 'N', rows, o, n, 1., u, rows, co1 + off + x * no, n, 0.,
+                          e + x * size, rows);
+          }
+          parallel_for(dev_, size, [=] __device__(i64 j) {
+            const i64 p = (j / n) % pb, k = j % n + n * (j / rows);
+            z[j] = q[k + (p0 + p) * s];
+            for (int x = 0; x < 3; ++x) e[j + x * size] += tmp[k + (x + 3 * p) * s];
+          });
+          nmr_df_gemm(dev_, direct, 'N', 'N', n, 3 * o * pb, n, 1., m0, n, e, n, 0., z + size, n);
+        }
+        if (pb != count) {
+          // A sub-block of the cached B Co has a larger stride between occupied columns.
+          parallel_for(dev_, size, [=] __device__(i64 j) {
+            tmp[j] = d[j % rows + i64(n) * count * (j / rows)];
+          });
+          d = tmp;
+        }
+        if (!mag) {
+          nmr_df_gemm(dev_, direct, 'N', 'N', n, o * pb, n, 1., m0, n, d, n, 0., z, n);
+        } else {
+          for (int x = 0; x < 3; ++x)
+            nmr_df_gemm(dev_, direct, 'N', 'N', n, o * pb, n, 1., m1 + x * nn, n, d, n, 1.,
+                        z + (x + 1) * size, n);
+        }
+        const int sets = mag ? 4 : 1;
+        if (o == occ) {
+          nmr_df_gemm(dev_, direct, 'T', 'N', n, sets * o, rows, 1., u, rows, z, rows, 1., y, n);
+        } else {
+          for (int x = 0; x < sets; ++x)
+            nmr_df_gemm(dev_, direct, 'T', 'N', n, o, rows, 1., u, rows, z + x * size, rows, 1., y + x * no, n);
+        }
+      }
+    }
+  }
+}
+
 void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, double* vk) {
+  giao_k_mat_pass(dm, centres, vk, w_, omega_);
+  if (!combined_exchange()) return;
+  ArenaScope sc(dev_.arena());
+  const i64 size = 3LL * nao() * nao();
+  double* full = dev_.arena().alloc<double>(size);
+  giao_k_mat_pass(dm, centres, full, wj_, 0.0);
+  parallel_for(dev_, size, [=] __device__(i64 i) { vk[i] += full[i]; });
+}
+
+void GtoDf::giao_k_mat_pass(const double* dm, const std::vector<double>& centres, double* vk, const double* w_,
+                            double omega_) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "giao_k_mat");

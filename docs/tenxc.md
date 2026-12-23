@@ -33,24 +33,33 @@ Because Tier-1 self-consistent SCF uses the exact target exchange operator $a_{\
    Scales spin-polarized $\mathrm{r}^2\mathrm{SCAN}$ correlation by a strictly positive, smooth $C^\infty$ 3D-UEG attenuation factor calibrated directly to Paziani–Moroni–Gori-Giorgi–Bachelet (2006) LR-UEG QMC and exact real-frequency Lindhard spectral integrals (`0.0298 mHa/el` RMSE; C++/Python parity `2.43e-16`; exact PW92 UEG sum rule and exact 1-electron zero $\tau = \tau_W, |\zeta| = 1 \implies e_c^{\mathrm{SR}} = 0$).
 
 2. **Long-Range Particle–Hole Dyson Correlation with `Iso-PGG` Kernel (`gto_dyson_rpa.cu`):**
-   Coupling-constant-integrated particle–hole Dyson correlation with the non-empirical Petersilka–Gossmann–Gross (1996) iso-orbital exchange kernel
+   The closed-shell kernel before density fitting uses the exchange hole of [Petersilka, Gossmann & Gross, *Phys. Rev. Lett.* **76**, 1212 (1996)](https://doi.org/10.1103/PhysRevLett.76.1212), with TenXC's range separation and iso-orbital weights. For the occupied **one-spin** density matrix $\gamma_s(\mathbf r,\mathbf r')=\sum_{i\in\mathrm{occ}}\phi_i(\mathbf r)\phi_i^*(\mathbf r')$ and $\rho_s(\mathbf r)=\gamma_s(\mathbf r,\mathbf r)$,
 
    $$
-   f_x^{\text{Iso-PGG}}(\mathbf{r}, \mathbf{r}') = -w_{\mathrm{iso}}(\mathbf{r})\,w_{\mathrm{iso}}(\mathbf{r}')\,\frac{v_{\mathrm{LR}}(|\mathbf{r}-\mathbf{r}'|)}{\sqrt{\rho(\mathbf{r})\rho(\mathbf{r}')}}.
+   f_x^{\text{Iso-PGG}}(\mathbf r,\mathbf r') =
+   -\frac{1}{2}v_{\mathrm{LR}}(|\mathbf r-\mathbf r'|)
+   w_{\mathrm{eff}}(\mathbf r)w_{\mathrm{eff}}(\mathbf r')
+   \frac{|\gamma_s(\mathbf r,\mathbf r')|^2}{\rho_s(\mathbf r)\rho_s(\mathbf r')}.
    $$
+
+   The last factor is the squared normalized orbital overlap between the two points. For multiple occupied orbitals, $w_{\mathrm{eff}}=w_{\mathrm{iso}}\rho_s^2/(\rho_s^2+\rho_{\mathrm{cut}}^2)$ includes the vacuum switch (`pgg_rho_cut`). For a single doubly occupied orbital the overlap factor is unity and the implementation uses $f_x=-v_{\mathrm{LR}}/2$ directly, without vacuum damping.
 
    The Olsen–Thygesen (2012) rALDA positivity floor is enforced **strictly inside the neutral dressed matrix** $X(i\omega) = \Pi_0^{1/2}(i\omega) K \Pi_0^{1/2}(i\omega)$ (never clipping raw $K$), preserving exact 1-electron self-correlation freedom ($< 10^{-12}\ \mathrm{Ha}$ on $\mathrm{H}$ and stretched $\mathrm{H}_2^+$), the exact 2-electron singlet theorem ($f_x^{\mathrm{PGG}} = -\frac{1}{2}v_{\mathrm{LR}}$), and exact $100\ \text{Å}$ size consistency.
 
 3. **Zero-$\sigma^2$ Resummed Opposite-Spin `Log-RPA` Mid-Range Correlation (`mr_mode="log_rpa"`):**
-   Evaluates the difference of two resummed opposite-spin ring correlations at $\omega_{\mathrm{hi}}$ and $\omega_{\mathrm{lo}}$ with zero denominator-shift parameter ($\sigma^2 = 0$), reusing the exact same $\Pi_0(i\omega)$ polarizabilities already formed for Dyson:
+   For closed shells, let $\mu_k(V,i\omega)$ be the eigenvalues of $V^{1/2}(\Pi_\alpha+\Pi_\beta)V^{1/2}$ at imaginary frequency. Each spin supplies half the total polarizability. TenXC applies a scaled trace log (for the underlying direct RPA, see Furche, *J. Chem. Phys.* **129**, 114105 (2008); for range separation, [Toulouse et al., *Phys. Rev. Lett.* **102**, 096404 (2009)](https://doi.org/10.1103/PhysRevLett.102.096404)):
 
    $$
-   E_c^{\text{MR-LogRPA}}(\beta) = \frac{1}{\beta^2}\left[R_{\mathrm{OS}}\!\left(\beta\,V_{\mathrm{hi}}\right) - R_{\mathrm{OS}}\!\left(\beta\,V_{\mathrm{lo}}\right)\right],
-   \qquad
-   R_{\mathrm{OS}}(W) = \frac{1}{2\pi}\int_0^\infty d\omega\;\mathrm{Tr}\!\left[\ln(1 + \Pi_\alpha W + \Pi_\beta W) - \ln(1 + \Pi_\alpha W) - \ln(1 + \Pi_\beta W)\right].
+   \begin{aligned}
+   E_c^{\text{MR-LogRPA}}(\beta)
+   &= \frac{1}{2\pi}\int_0^\infty d\omega\sum_k
+      \left[g_\beta(\mu_k(V_{\mathrm{hi}},i\omega))-g_\beta(\mu_k(V_{\mathrm{lo}},i\omega))\right],\\
+   g_\beta(\mu)&=\frac{2}{\beta^2}\left[\ln(1+\beta\mu/2)-\beta\mu/2\right]
+     =-\frac{\mu^2}{4}+\frac{\beta\mu^3}{12}+O(\mu^4).
+   \end{aligned}
    $$
 
-   Retains the exact $2 v_{\mathrm{lo}} v_{\mathrm{mr}}$ cross-term at second order while introducing all-order opposite-spin screening — eliminating both unresummed MP2 small-gap divergences and the 28-node Laplace loop.
+   The quadratic term retains the $2v_{\mathrm{lo}}v_{\mathrm{mr}}$ cross-term. Subtracting separate same-spin trace logs from a total-spin trace log would already differ at cubic order. For open shells, replace $\mu_k/2$ in the logarithm and linear subtraction by the square roots of the eigenvalues of $M_\alpha^{1/2}M_\beta M_\alpha^{1/2}$, where $M_s=V^{1/2}\Pi_s V^{1/2}$.
 
 4. **Unitarily-Invariant Open-Shell Virtual-Hole LR-AC-SOSEX (`unpaired_sosex="vh_res_w2"`):**
    For open-shell UKS systems ($N_\alpha \neq N_\beta$), adds an exact unitarily-invariant transposed exchange-ring correlation channel $\sum_{k,l}\mathrm{Tr}[A_{kl} B_{kl}]$ acting strictly on the unpaired manifold (`0` on closed-shell RKS, `0` on 1-electron systems, verified exact $100\ \text{Å}$ size-consistent across all 5 dimer classes including ferromagnetic $\mathrm{CH}_3^\uparrow\cdots\mathrm{CH}_3^\uparrow$ and $\mathrm{O}_2\cdots\mathrm{O}_2$).
@@ -152,6 +161,151 @@ with TenXCV7.v8(mol, lr_compress=0.0, for_response=True) as tx:
 ```
 
 For high-symmetry open-shell 3d transition-metal complexes, use `TenXCV7.v8_tm(mol)` with a semilocal warm-start density (`tx.kernel(dm0=dm_pbe)`) to avoid excited-$d$ DIIS traps.
+
+### Experimental molecular options (v9, opt-in)
+
+**The released preset and default settings remain v8.** The options below are independent experiments, not calibrated replacements. Use the correlated driver to change the energy functional or exchange fit. Use native PBE0 to try the response-only models. Both return orbital shieldings in ppm, indexed by **site, uniform-field axis, dipole axis**.
+
+#### Correlated screening and exchange
+
+`TenXCV7.v9` requires an explicit `mr_eta` with $|\eta|<9/32$. At $\beta=0.85$, $(\omega_{\rm lo},\omega_{\rm hi})=(0.45,2.60)$ bohr$^{-1}$ and $s=\beta/2$, it adds $\eta s^2\mu^4/(1+s\mu)^3$ to $g_\beta(\mu)$ above and subtracts the matching uniform-gas increment in short-range correlation. The quadratic and cubic terms are unchanged. `mr_eta=0` recovers v8; `0.1` below is illustrative.
+
+```python
+from pyscf import gto
+from loupdft.tenxc_v7 import TenXCV7
+
+mol = gto.M(atom="H 0 0 0; F 0 0 0.917", basis="pcSseg-2", verbose=0)
+with TenXCV7.v9(mol, mr_eta=0.1, exchange_residual_tol=0.0,
+                lr_compress=0.0, for_response=True, use_thc=False) as tx:
+    tx.run_scf_only()
+    if not tx.result.converged:
+        raise RuntimeError("SCF did not converge")
+    sigma = tx.giao_shielding(use_thc=False, ralda_mode=2, tol=1e-9)
+    print(sigma, tx.exchange_stats)
+```
+
+`exchange_residual_tol=None` keeps the separate exchange fits. `0.0` uses the combined fit with the full residual; $0<t\le1$ permits discarding at most fraction $t$ of the residual AO-pair Gram trace, **not** a shielding error in ppm. Inspect `residual_rank`, `residual_full_rank` and `discarded_fraction` in `tx.exchange_stats`. Use a resident single-GPU dense fit, full-rank Coulomb metric and `lr_compress=0.0` for an unpruned comparison. Correlated GIAO requires a closed shell. Pass `probes=` as below to change its observation sites, not `loop=` or `magnetic=`.
+
+#### Native orbital response and probes
+
+`shielding` takes molecular positions in **Å**. `MagneticProbes` replaces the observation sites without moving the atoms: centres are in **bohr**; `zeta=0` is a point, positive values are Gaussian exponents in **bohr⁻²**. Omit `probes` for the nuclei. This example samples the oxygen twice and one displaced point.
+
+```python
+from loupdft.molecular_nmr import shielding
+from loupdft.tenxc_v9_loops import LoopConfig
+from loupdft.tenxc_v9_magnetic import MagneticModel, MagneticProbes
+
+probes = MagneticProbes([[0, 0, 0], [0, 0, 0], [0, 0, 1]], zeta=[0, 0.3, 0])
+sigma, iso = shielding(
+    ["O", "H", "H"], [[0, 0, 0], [0, 0.757, 0.587], [0, -0.757, 0.587]],
+    xc="pbe0", basis="pcSseg-2", device="native", spin=0, probes=probes,
+    loop=LoopConfig(strength=1.0, radii=(0.6, 1.2), cutoff=5.0),
+    magnetic=MagneticModel(p=1.5, q=0.3, compensated={"current": 0.01}),
+)
+print(iso)
+```
+
+- Omit both models for native PBE0. `loop` changes the GIAO response equations, not the zero-field SCF. It penalizes $[\operatorname{Im}(\gamma_{12}\gamma_{23}\gamma_{31})]^2$ on local triangles with density normalization ([Bargmann, 1964](https://doi.org/10.1063/1.1704188)). Radii and cutoff are in bohr; nonnegative `strength` bounds the weight per atom in Ha. It requires in-core hybrid device CPHF with complete, occupied-first orbitals.
+- `magnetic` uses the resulting **total** response. `current` uses the normalized difference at two Gaussian widths ($p>q>0$), not the paramagnetic part alone. `compensated` leaves uniform magnetizability unchanged; `susceptibility` can change it. Both dictionaries default to empty. Coefficients here are examples, not fitted weights. For a converged `NativeRKS` object, `molecular_nmr.giao_shielding(mf, magnetic=model, return_parts=True)` returns `(sigma, parts)` with the base, correction and design in `parts["magnetic"]`. See [Wolinski, Hinton & Pulay (1990)](https://doi.org/10.1021/ja00179a005) for GIAOs and [Jinger et al. (2021)](https://doi.org/10.1021/acs.jpca.0c10884) for current-derived shieldings.
+
+#### External NS372 calibration and evaluation
+
+Use the original [Schattenberg & Kaupp NS372 workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002) ([paper](https://doi.org/10.1021/acs.jctc.1c00919)). The authors' data are **not bundled or covered by the code license**. Follow [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): use noncommercially, retain attribution and indicate changes. Download [ct1c00919_si_002.xlsx](https://ndownloader.figshare.com/files/31533570) separately, without resaving it. Keep inputs, reports and fitted coefficients outside the repository.
+
+From the repository root on a Linux GPU workstation with the native library available, `tenxc_v9_eval.py` runs a **two-method comparison** or the **eight-molecule pilot** below. `--test all` is exclusive to NS372 and rejects both `--train` and `--fit`. On WSL run this evaluator only through `tools/gpu.sh` with `--accuracy-only`, never `--timing`. The separate loop sweep below requires a Linux workstation.
+
+```bash
+export LOUPDFT_NS372_XLSX="$HOME/ct1c00919_si_002.xlsx"
+python3 tools/tenxc_v9_eval.py --panel ns372 --test all --arms pbe0 v8 \
+    --out "$HOME/ns372-unfitted.json"
+
+python3 tools/tenxc_v9_eval.py --panel ns372 \
+    --train BH3 POH3 CH3SH CH3OH NH2F CF2 --test HCP FNO HCOOH Oxirane BF BF3 OCS H2S \
+    --arms pbe0 v8 loop m md point screen weighted loop-md screen-weighted \
+    --basis pcSseg-2 --auxbasis def2-universal-jkfit --tol 1e-9 \
+    --eta 0.1 --residual-tol 1e-5 --loop-strength 1 --out "$HOME/v9.json"
+```
+
+The importer uses S23 geometries and S2 column F absolute GIAO-CCSD(T)/pcSseg-3 shieldings. Following S13, exclude ¹⁷O in O₃, ¹⁹F in F₃⁻ and **only ¹¹B** in BH (retain ¹H). Average equivalent atoms first. Each of the 372 retained sites in 117 molecules gets one vote. S13 relative MAE averages $100|\sigma-\sigma_{\rm ref}|/(\max\sigma_{\rm ref}-\min\sigma_{\rm ref})$ over sites, using the **full retained range for each isotope**, even on a subset. This differs from averaging isotope MAEs or dividing by each site's shielding.
+
+`point`, `m`, `md` and `loop-md` require training or a saved fit. Fit only on NS372 (at least two molecules and five sites), with no shared names, formulas or families across train and test. Main-16, Heavy-14, aromatics and their reference compounds are reserved. Replace `--train ...` with `--fit "$HOME/v9.json"` to reuse a frozen fit on named cases and write a different output file. `m` fits compensated point, current and coordination terms; `md` refits these plus point and current susceptibility terms. `point` omits both current terms from `md`; `loop-md` applies the `md` fit to the loop response. The fits use PBE0 residuals without offsets (relative ridge penalty `0.001`).
+
+#### Full NS372: unfitted density-matrix loops
+
+Use a Linux NVIDIA workstation (not WSL) with PySCF, NumPy and `nvidia-smi`.
+Set `LOUPDFT_LIB` to the matching `libloupdft.so` and `LOUPDFT_SOURCE_REVISION` to its source revision.
+Use the same build for both runs. Keep `OUT` private and outside the checkout; **do not publish the workbook or raw records**.
+
+```bash
+umask 077
+SI="$HOME/ct1c00919_si_002.xlsx"  # original supporting information linked above
+OUT="$HOME/ns372-sweep"
+REV="${LOUPDFT_SOURCE_REVISION:?set the source revision}"
+python3 tools/tenxc_v9_sweep.py --lane native --source "$SI" --revision "$REV" --out "$OUT" &&
+python3 tools/tenxc_v9_sweep.py --lane v8 --source "$SI" --revision "$REV" --out "$OUT" &&
+python3 tools/tenxc_v9_score.py --source "$SI" --root "$OUT" --out "$OUT/summary.json"
+```
+
+The sweep sets FP64 GPU response (`tol=1e-9`), grid level 3 and `def2-universal-jkfit`.
+All three methods use the same gas-phase geometries and `pcSseg-2` against CCSD(T)/`pcSseg-3`.
+Native PBE0 and the loops share the zero-field SCF, not the response solve.
+The fixed loop uses strength 1 Ha, radii 0.6 and 1.2 bohr, cutoff 5 bohr, density floor 0.01 and 12 azimuths, without `magnetic`.
+The scorer requires both complete runs and reproduces the authors' PBE0/`pcSseg-3` S13 score (3.2272%).
+
+| Method (117 molecules, 372 sites) | S13 relative MAE (%) | Heavy MAE (ppm) | ¹H MAE (ppm) |
+| :--- | ---: | ---: | ---: |
+| Native PBE0 | 3.0664 | 25.286 | 0.14959 |
+| PBE0 + fixed loop | 2.8087 | 24.370 | 0.13883 |
+| **`v8`** | **0.9132** | **6.452** | **0.09162** |
+
+The fixed loop reduced absolute error at **314/372 sites**. Its S13 change from PBE0 was **−0.2577 percentage points**
+(95% interval −0.3616 to −0.1687; 10,000 paired bootstrap draws of whole molecules).
+The 14 ¹¹B sites accounted for 63.1% of the gain. Excluding all boron-containing molecules left a reduction of 0.0830 points (328 sites).
+The largest site change from 12 to 24 azimuths was 0.0321 ppm (CH₃⁺ carbon).
+
+- **Radius and strength.** At strength 1, single radii of 0.6, 1.2 and 1.8 bohr scored 2.7592%, 3.0433% and 3.0638%. With both default radii, the response showed saturation: quadrupling strength from 1 to 4 and again to 16 multiplied the RMS correction in S13 units by 3.46 and 2.64, respectively. Scores worsened to 2.8420% and 3.4509%.
+- **Limit of mixing.** Even choosing a convex mixture separately for each site with knowledge of its target gives a minimum of 1.7903%. This bound applies only to mixtures of the tested PBE0 and 12 loop predictions.
+- **Exploratory selection.** Floor 0.003 scored best on the full panel (2.7273%), not an independent estimate. Grouping families that share a molecular formula gave 41 folds. Selecting PBE0 or one of the 12 loops on the other folds scored **2.8463%** on pooled held-out sites. Only the borane fold selected strength 4 instead of floor 0.003.
+- **Full-solve time.** On an idle RTX A4000 the fixed loop took 1.14075×/1.14166× the matched FP64-response PBE0 time for BF₃ and 1.19437×/1.18632× for furan (ABBA/BAAB). These two measurements are not full-panel timings.
+
+#### Eight-molecule NS372 pilot
+
+**Keep v8.** On the eight test molecules above (23 sites: 18 heavy, five ¹H), screening improved proton MAE but not the overall score. The fitted magnetic corrections made proton errors much larger. These are **subset results, not full NS372 scores**. All ten methods used matched gas-phase geometries and `pcSseg-2`; the fitted variants used the same six separate training molecules (18 sites) with coefficients frozen before evaluation.
+
+| Method | S13 relative MAE (%) | Heavy MAE (ppm) | ¹H MAE (ppm) |
+| :--- | ---: | ---: | ---: |
+| Native PBE0 | 4.478676 | 37.03053 | 0.09183 |
+| `loop` | 4.022861 | 35.36299 | 0.08760 |
+| `point` | 22.543504 | 22.81821 | 14.96769 |
+| `m` | 19.599313 | 26.44977 | 12.90044 |
+| `md` | 23.870317 | 22.62888 | 15.75430 |
+| `loop-md` | 23.424436 | 21.12632 | 15.73450 |
+| **`v8`** | **1.253235** | **9.61650** | 0.05249 |
+| `screen` | 1.281116 | 9.74103 | 0.04413 |
+| `weighted` | 1.253235 | 9.61650 | 0.05249 |
+| `screen-weighted` | 1.281116 | 9.74103 | 0.04413 |
+
+The authors' published PBE0/**pcSseg-3** control (S6–S12, column BH) scores **4.540464%** on the same sites. `screen` minus v8 was **+0.02788 percentage points** (exploratory 95% interval −0.09075 to +0.13664; 10,000 paired bootstrap draws of whole molecules). With `--residual-tol 1e-5`, `weighted` retained 866/1,419 residual directions (2,784/3,337 total exchange directions, summed across molecules). Its largest site change from v8 was 0.000122 ppm in H₂S, not a general error bound.
+
+Spatial checks (`--spatial --test HCP FNO OCS H2S` with the frozen fit) compare tensors to **v8, not coupled-cluster labels**. At 16 off-nucleus point probes the RMS Frobenius discrepancies for `loop`, `m` and `md` were respectively 1.00, 1.48 and 38.75 times PBE0's discrepancy. A compensated Gaussian difference has zero net moment: it cannot repair a missing long-range dipolar field. Adding susceptibility permits that field but did not make this fit transferable.
+
+#### Hydrogen fluoride timing, not a throughput estimate
+
+For **Main-16 HF** (0.9168 Å, 50 AOs), use `--panel main16 --source /path/to/nmr_ccsdt_pcsseg2.json --test HF --arms pbe0 v8 --timing v8 --seconds 3` with a separate `--out` path. The external Main-16 reference JSON is required; this is not the NS372 geometry selection. Replace `v8` in both flags for each candidate, using the subset settings above and `--fit "$HOME/v9.json"` for `point` and `md`.
+
+A = native PBE0, B = candidate. Times are **milliseconds per full tensor**, including molecule setup, fresh fits and SCF, after warm-up in one process. For each order, the table gives medians of the two-call means per method and the median of paired B/A ratios. Each order ran at least three seconds (six blocks for the first three rows, two otherwise). The RTX 4000 Ada was shared (2,310 MHz, one other job reaching 78% SM utilization). The first three comparisons **reverse with order**; none demonstrates a speedup.
+
+| B | ABBA: A / B (ms) | ABBA B/A | BAAB: A / B (ms) | BAAB B/A |
+| :--- | ---: | ---: | ---: | ---: |
+| `point` | 128 / 146 | 1.16 | 128 / 126 | 0.99 |
+| `md` | 129 / 140 | 1.10 | 148 / 128 | 0.86 |
+| `loop` | 120 / 132 | 1.09 | 139 / 137 | 0.97 |
+| `v8` | 140 / 878 | 6.33 | 123 / 905 | 7.38 |
+| `screen` | 144 / 859 | 5.97 | 119 / 911 | 7.85 |
+| `weighted` | 144 / 878 | 6.14 | 132 / 925 | 7.13 |
+| `screen-weighted` | 132 / 939 | 7.16 | 122 / 856 | 7.10 |
+
+A separate v8 diagnostic (dense RI, 16 frequencies, frozen core) spent 45 ms on setup, 51 ms on SCF and 849 ms on response: 58 ms magnetic CPHF, 480 ms correlation response and 193/117 ms real/magnetic Z solves. Reducing HF's residual rank to 53/76 did **not** save memory: `weighted` needed 1.51 MB of exchange factors plus 0.97 MB for a separate Coulomb (J) fit, **2.48 MB vs 1.74 MB** for the baseline. These are factor sizes, not peak GPU memory.
 
 ### Periodic Energy, Band Gap, Forces & Stress
 

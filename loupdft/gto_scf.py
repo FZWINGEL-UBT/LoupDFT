@@ -36,7 +36,13 @@ def _build_distributed_grid(grid, ranks=0):
     """
     from pyscf.dft import gen_grid
 
-    if not hasattr(grid, "_select_grids"):  # older PySCF owns the permutation inside build()
+    # Only replace the default PySCF host ordering. Subclasses and custom
+    # partition builders can own their permutation, padding and extra arrays.
+    if not hasattr(grid, "_select_grids") or (not ranks and (
+            type(grid) is not gen_grid.Grids or grid.atom_grid or
+            any(name in vars(grid) for name in (
+                "build", "gen_atomic_grids", "get_partition", "_select_grids", "_add_padding",
+                "radi_method", "prune", "atomic_radii", "radii_adjust", "becke_scheme")))):
         grid.build()
         return
     mol = grid.mol
@@ -121,7 +127,7 @@ def _make_auxmol(mol, name):
 
 
 @lru_cache(maxsize=96)
-def _minao_atom(symbol):
+def _minao_atom(symbol, *, trailing=False):
     """Only immutable, element-specific ANO data; never cache a molecule or a projection."""
     from pyscf import gto
     from pyscf.scf import atom_hf
@@ -132,7 +138,8 @@ def _minao_atom(symbol):
     shells, weights = [], []
     for l in range(4):
         filled, frac = atom_hf.frac_occ(symbol, l)
-        n = filled + int(frac > 0)
+        # The full PySCF projection includes one more column even for closed shells.
+        n = filled + int(trailing or frac > 0)
         if not n:
             continue
         if l >= len(ano) or ano[l][0] != l or len(ano[l][1]) <= n:
@@ -142,12 +149,8 @@ def _minao_atom(symbol):
     return tuple(shells), tuple(weights)
 
 
-def _project_minao(mol, overlap=None):
-    """Return occupied MINAO factors, or None to use PySCF's general projection."""
-    from pyscf import gto
-    from pyscf.scf import hf
-    from scipy.linalg import cho_factor, cho_solve
-
+def _minao_basis(mol, *, trailing=False):
+    """Cache by element, but key the temporary molecule by full labels (e.g. H1, H2)."""
     # Leave ECP norm restoration, ghosts and super-heavy atoms to PySCF.
     charges = mol.atom_charges()
     if mol.has_ecp() or mol.cart or np.any((charges < 1) | (charges > 96)):
@@ -158,11 +161,46 @@ def _project_minao(mol, overlap=None):
         label = mol.atom_symbol(i)
         if label in basis:
             continue
-        atom = _minao_atom(mol.atom_pure_symbol(i))
+        atom = _minao_atom(mol.atom_pure_symbol(i), trailing=trailing)
         if atom is None:
             return None
         basis[label], occ[label] = atom
-    weights = np.concatenate([occ[mol.atom_symbol(i)] for i in range(mol.natm)])
+    return basis, np.concatenate([occ[mol.atom_symbol(i)] for i in range(mol.natm)])
+
+
+def _minao_density(mol):
+    """PySCF's full MINAO density, reusing only immutable atomic ANO tables."""
+    from pyscf import gto, lib
+    from pyscf.scf import addons, hf
+
+    # A local ANO file takes precedence over PySCF's packaged basis. Never
+    # substitute library data for custom molecules or nuclear models.
+    if (type(mol) is not gto.Mole or os.path.isfile("ano")
+            or np.any(mol._atm[:, gto.mole.NUC_MOD_OF] != gto.mole.NUC_POINT)):
+        return hf.init_guess_by_minao(mol)
+    data = _minao_basis(mol, trailing=True)
+    if data is None:
+        return hf.init_guess_by_minao(mol)
+    basis, occ = data
+    atoms = gto.Mole()
+    atoms._atm, atoms._bas, atoms._env = atoms.make_env(mol._atom, basis, [])
+    atoms._built = True
+    # Preserve PySCF scf.hf.init_guess_by_minao's projection, overlap cutoff
+    # and contraction order, including zero-occupation columns.
+    mo = addons.project_mo_nr2nr(atoms, np.eye(atoms.nao), mol)
+    return lib.tag_array(lib.dot(mo * occ, mo.conj().T), mo_coeff=mo, mo_occ=occ)
+
+
+def _project_minao(mol, overlap=None):
+    """Return occupied MINAO factors, or None to use PySCF's general projection."""
+    from pyscf import gto
+    from pyscf.scf import hf
+    from scipy.linalg import cho_factor, cho_solve
+
+    data = _minao_basis(mol)
+    if data is None:
+        return None
+    basis, weights = data
     if not 0 < weights.size < mol.nao:
         return None
 
@@ -363,10 +401,7 @@ class NativeRKS:
                 return _build_distributed_grid(self.coarse_grids, max(1, len(self.gpus)))
             for grid in (self.grids, self.coarse_grids):
                 if grid is not None:
-                    if overlap:
-                        _build_distributed_grid(grid)
-                    else:
-                        grid.build()
+                    _build_distributed_grid(grid)
 
         s_job = None
 

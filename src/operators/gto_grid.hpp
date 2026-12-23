@@ -14,6 +14,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
 #include <utility>
 #include <vector>
@@ -67,6 +68,7 @@ struct GtoXc {
   double omega_x2 = 0.0;
   int mr_mode_xc = 0;
   double mr_beta = 1.0;
+  double mr_eta = 0.0;  // 5 = TenXC v9 Log-RPA with rematched quartic increment
 };
 
 // Host-only spatial split. Order maps sorted positions to the caller's indices.
@@ -155,6 +157,13 @@ class GtoGrid {
   // Fused single-pass GPU central-FD dV_xc^(1),x/dD [dm_delta] (3 x nao x nao antisymmetric, overwritten)
   // reusing cached fxc_rg0_ and phi_cache_ for symmetric AO matrix dm_delta (device nao x nao).
   void fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v);
+  // Dense RKS v8 response. Host inputs/outputs, each orbital block column-major.
+  // Cache is scoped to one real Z solve and invalidated by the next fxc_set_ref.
+  bool fxc_inner_configure(const GtoXc& xc, const double* co, int occ);
+  void fxc_inner_apply(const double* dx, int occ, double* v);
+  // A0 Co alone, or [A0 Co, A0 Co1_(x,y,z), A1_(x,y,z) Co] from the same FD pair.
+  // False means insufficient scratch: the caller must use the full AO operators.
+  bool fxc_project(const GtoXc& xc, const double* dm, const double* right, int occ, bool magnetic, double h, double* v);
   // Spin-polarized cached ground-state density (ra, ga, ta, rb, gb, tb: 10 doubles/pt) for fused UKS f_xc
   // linear response (D_0a = Xa0 Xa0^T, D_0b = Xb0 Xb0^T; nb0 == 0 allowed).
   void fxc_set_ref_uks(const double* xa0, int na0, const double* xb0, int nb0);
@@ -240,6 +249,8 @@ class GtoGrid {
   double* wt_c_ = nullptr;   // lazy npoints (RKS Dobson current weight w * v_tau / rho), gpuMalloc
   double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc
   double* wt_cb_ = nullptr;  // lazy npoints (UKS beta Dobson current weight), gpuMalloc
+  struct FxcInner;
+  std::unique_ptr<FxcInner> fxc_inner_;
   double* fxc_rg0_ = nullptr;  // lazy 5 * npoints reference (rho_0, grad rho_0, tau_0) for fused fxc_apply/fxc_giao
   double* fxc_rg0_uks_ = nullptr;  // lazy 10 * npoints reference (ra, ga, ta, rb, gb, tb) for UKS fxc_apply/giao
   Shell* shells_ = nullptr;

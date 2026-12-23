@@ -226,6 +226,14 @@ def _bind_v7_api(c_lib):
         ),
     }
 
+    # Each v9 kernel extends the corresponding ABI with a final per-call eta.
+    for name in (
+        "ldft_gto_v72_corr", "ldft_gto_thc_v72_corr", "ldft_gto_v8_corr_uks", "ldft_gto_thc_v8_corr_uks",
+        "ldft_gto_v8_nmr_response", "ldft_gto_v8_thc_response_rks",
+    ):
+        args, ret = optional_sigs[name]
+        optional_sigs[name.replace("v72", "v9").replace("v8", "v9")] = (args + [cd], ret)
+
     for name, (argtypes, restype) in required_sigs.items():
         if name not in bound:
             fn = getattr(c_lib, name)
@@ -243,6 +251,17 @@ def _bind_v7_api(c_lib):
     return c_lib
 
 
+def _screened_api(c_lib, name: str, mr_eta: float):
+    """Use v9 for nonzero eta only. Never fall through to an unscreened library."""
+    if mr_eta == 0.0:
+        return getattr(c_lib, name, None)
+    symbol = name.replace("v72", "v9").replace("v8", "v9")
+    fn = getattr(c_lib, symbol, None)
+    if fn is None:
+        raise NotImplementedError(f"{symbol} is not compiled in this libloupdft.so")
+    return lambda *args: fn(*args, float(mr_eta))
+
+
 def _check_v7(rc: int, c_lib, where: str) -> None:
     if rc != 0:
         msg = c_lib.ldft_last_error()
@@ -254,9 +273,11 @@ def _build_pyscf_grids(mol, level: int):
     """Build and return full PySCF Becke Grids object (preserving atm_idx & quadrature_weights)."""
     from pyscf import dft
 
+    from .gto_scf import _build_distributed_grid
+
     grids = dft.gen_grid.Grids(mol)
     grids.level = int(level)
-    grids.build(with_non0tab=False)
+    _build_distributed_grid(grids)
     return grids
 
 
@@ -538,6 +559,7 @@ def _v7_corr_rks(
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
+    mr_eta: float = 0.0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -549,8 +571,8 @@ def _v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_v72_corr", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY or mr_eta != 0.0:
+        fn = _screened_api(c_lib, "ldft_gto_v72_corr", mr_eta)
         if fn is None:
             raise NotImplementedError("ldft_gto_v72_corr is not compiled in this libloupdft.so")
         rc = fn(
@@ -630,6 +652,7 @@ def _v7_corr_uks(
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
     s_ao: np.ndarray | None = None,
     sosex_mode: int = 0,
+    mr_eta: float = 0.0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -645,8 +668,8 @@ def _v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(7, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(sosex_mode) != 0:
-        fn = getattr(c_lib, "ldft_gto_v8_corr_uks", None)
+    if int(sosex_mode) != 0 or mr_eta != 0.0:
+        fn = _screened_api(c_lib, "ldft_gto_v8_corr_uks", mr_eta)
         if fn is None:
             raise NotImplementedError("ldft_gto_v8_corr_uks is not compiled in this libloupdft.so")
         s_f = None if s_ao is None else np.asfortranarray(s_ao, dtype=np.float64)
@@ -774,6 +797,7 @@ def _thc_v7_corr_rks(
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
+    mr_eta: float = 0.0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     co_f = np.asfortranarray(co_full, dtype=np.float64)
@@ -785,8 +809,8 @@ def _thc_v7_corr_rks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(6, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(mr_mode_int) != _V72_MR_MODE_LEGACY:
-        fn = getattr(c_lib, "ldft_gto_thc_v72_corr", None)
+    if int(mr_mode_int) != _V72_MR_MODE_LEGACY or mr_eta != 0.0:
+        fn = _screened_api(c_lib, "ldft_gto_thc_v72_corr", mr_eta)
         if fn is None:
             raise NotImplementedError("ldft_gto_thc_v72_corr is not compiled in this libloupdft.so")
         rc = fn(
@@ -872,6 +896,7 @@ def _thc_v7_corr_uks(
     mr_mode_int: int = _V72_MR_MODE_LEGACY,
     s_ao: np.ndarray | None = None,
     sosex_mode: int = 0,
+    mr_eta: float = 0.0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
     coa_f = np.asfortranarray(co_a_full, dtype=np.float64)
@@ -887,8 +912,8 @@ def _thc_v7_corr_uks(
     wt = np.ascontiguousarray(weights, dtype=np.float64)
     out_e = np.zeros(7, dtype=np.float64)
     out_t = np.zeros(4, dtype=np.float64)
-    if int(sosex_mode) != 0:
-        fn = getattr(c_lib, "ldft_gto_thc_v8_corr_uks", None)
+    if int(sosex_mode) != 0 or mr_eta != 0.0:
+        fn = _screened_api(c_lib, "ldft_gto_thc_v8_corr_uks", mr_eta)
         if fn is None:
             raise NotImplementedError("ldft_gto_thc_v8_corr_uks is not compiled in this libloupdft.so")
         s_f = None if s_ao is None else np.asfortranarray(s_ao, dtype=np.float64)
@@ -1082,6 +1107,7 @@ class TenXCV7:
         mr_mode: str = "diff",
         alpha_mr_ring: float = 1.0,
         mr_beta: float = 1.0,
+        mr_eta: float = 0.0,
         unpaired_sosex: str | bool | int = "none",
         fxc_mode: str | int = "iso_pgg",
         pgg_rho_cut: float = 1e-6,
@@ -1093,6 +1119,7 @@ class TenXCV7:
         nomega: int = 16,
         frozen_core: bool = True,
         lr_compress: float = 1e-6,
+        exchange_residual_tol: float | None = None,
         conv_tol: float = 1e-8,
         conv_tol_grad: float | None = None,
         max_cycle: int = 80,
@@ -1122,6 +1149,7 @@ class TenXCV7:
         if not np.isfinite(self.alpha_mr_ring) or self.alpha_mr_ring < 0.0:
             raise ValueError(f"alpha_mr_ring must be finite and >= 0.0, got {alpha_mr_ring!r}")
         self.mr_beta = float(mr_beta)
+        self.mr_eta = float(mr_eta)
         _sosex_id = _resolve_sosex_mode(unpaired_sosex)
         self.unpaired_sosex = "vh_res_w2" if _sosex_id == 1 else "none"
         self.delta_srx = float(delta_srx)
@@ -1135,7 +1163,6 @@ class TenXCV7:
             raise ValueError(f"srx_fit_mode must be 'direct' or 'dense', got {srx_fit_mode!r}")
         self.srx_fit_mode = srx_mode
         self._validate_sigma2_consistency()
-        self._validate_mr_beta_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
         self.auxbasis = auxbasis
@@ -1144,8 +1171,18 @@ class TenXCV7:
         self.coarse_switch = float(coarse_switch)
         self.dyson_grid_level = int(dyson_grid_level)
         self.nomega = int(nomega)
+        self._validate_mr_beta_consistency()
         self.frozen_core = bool(frozen_core)
         self.lr_compress = float(lr_compress)
+        # None: legacy split fits. Zero: retain every residual mode. Positive:
+        # relative discarded AO-pair trace budget, NOT an energy or ppm tolerance.
+        self.exchange_stats = None
+        self.exchange_residual_tol = None if exchange_residual_tol is None else float(exchange_residual_tol)
+        if self.exchange_residual_tol is not None:
+            if not 0.0 <= self.exchange_residual_tol <= 1.0:
+                raise ValueError("exchange_residual_tol must lie in [0, 1]")
+            if not (0.0 < self.a_sr < 1.0 and self.omega_x > 0 and self.lr_compress >= 0):
+                raise ValueError("combined exchange requires 0 < a_sr < 1, omega_x > 0 and lr_compress >= 0")
         self.conv_tol = float(conv_tol)
         if conv_tol_grad is None:
             self.conv_tol_grad = min(1e-5, max(1e-8, 0.5 * float(np.sqrt(self.conv_tol))))
@@ -1327,6 +1364,16 @@ class TenXCV7:
         return cls(mol, **defaults)
 
     @classmethod
+    def v9(cls, mol, *, mr_eta: float, **kwargs) -> TenXCV7:
+        """Experimental screened v8 with matched UEG complement; eta=0 recovers v8.
+
+        The positive bound 9/32 guarantees strict concavity. We also impose
+        its negative mirror as an experimental range, not a curvature limit.
+        Nonzero eta is matched only at beta=.85 and cutoffs (.45, 2.60).
+        """
+        return cls.v8(mol, mr_eta=mr_eta, **kwargs)
+
+    @classmethod
     def v8_tm(cls, mol, **kwargs) -> TenXCV7:
         """Preset for TenXC v8-TM (3d transition-metal specialist: canonical mr_beta=1.00 Log-RPA OS-MR + 1A-i).
 
@@ -1365,6 +1412,20 @@ class TenXCV7:
 
     def _validate_mr_beta_consistency(self) -> None:
         """Guard universal Log-RPA mr_beta > 0 so SCF xc_sr_v7 and post-SCF/response kernels never diverge."""
+        if not abs(self.mr_eta) < 9.0 / 32.0:
+            raise ValueError("mr_eta must be finite and satisfy |mr_eta| < 9/32")
+        if self.mr_eta != 0.0:
+            if self.nomega <= 0 or self.sigma2 != 0.0:
+                raise ValueError("nonzero mr_eta requires nomega > 0 and sigma2=0")
+            if self.fxc_mode not in (-1, 0, 1):
+                raise ValueError("nonzero mr_eta does not support legacy one-point LR-UEG kernels")
+        if self.mr_eta != 0.0 and (
+            not self._mr_log_rpa_active or not np.isfinite(self.c_mr_os)
+            or (self.mr_beta, self.omega_lo, self.omega_hi) != (0.85, 0.45, 2.60)
+        ):
+            raise ValueError(
+                "nonzero mr_eta requires active mr_mode='log_rpa', mr_beta=0.85, omega_lo=0.45, omega_hi=2.60"
+            )
         if self.mr_mode == "log_rpa":
             if not np.isfinite(self.mr_beta) or self.mr_beta <= 0.0:
                 raise ValueError(f"TenXCV7 mr_mode='log_rpa' requires finite mr_beta > 0.0, got {self.mr_beta!r}")
@@ -1373,6 +1434,11 @@ class TenXCV7:
     def sosex_mode(self) -> int:
         """Resolved C-API integer enum for unpaired_sosex (re-validated dynamically on post-init mutation)."""
         return _resolve_sosex_mode(self.unpaired_sosex)
+
+    @property
+    def _k_j_scale(self) -> float:
+        """Only the split representation contracts K on the Hartree fit."""
+        return self.a_sr if self.exchange_residual_tol is None else 0.0
 
     @property
     def _two_scale_active(self) -> bool:
@@ -1410,7 +1476,9 @@ class TenXCV7:
             return
         dx = self.delta_srx if self._two_scale_active else 0.0
         omf = self.omega_f if self._two_scale_active else 0.0
-        if self._mr_log_rpa_active:
+        if self._mr_log_rpa_active and self.mr_eta != 0.0:
+            target.set_v9_xc(dx, omf, self.mr_eta)
+        elif self._mr_log_rpa_active:
             target.set_v8_xc(dx, omf, _V72_MR_MODE_LOG_RPA, self.mr_beta)
         elif self._mr_ring_diff_active:
             target.set_v72_xc(dx, omf, _V72_MR_MODE_RING_DIFF)
@@ -1658,6 +1726,15 @@ class TenXCV7:
             )
         self._fit_xf_response_ready = bool(want_resp)
 
+    def _make_fit_auxmol(self):
+        from pyscf import df as pyscf_df
+        from .gto_scf import _make_auxmol
+
+        auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
+        if self.for_response and not self.mol.has_ecp() and np.all(self.mol.atom_charges() > 0):
+            return _make_auxmol(self.mol, auxb)
+        return pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
+
     def _ensure_fit_xf(self, *, for_response: bool = True) -> None:
         """Lazily build two-scale `fit_xf` when needed (no-op when delta_srx == 0)."""
         if not self._two_scale_active:
@@ -1665,10 +1742,7 @@ class TenXCV7:
         if self.fit_xf is not None and (not for_response or self._fit_xf_response_ready):
             return
         if self.auxmol_j is None:
-            from pyscf import df as pyscf_df
-
-            auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
-            self.auxmol_j = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
+            self.auxmol_j = self._make_fit_auxmol()
         self._build_fit_xf(for_response=for_response)
 
     def _release_fit_x(self, *, drain_pool: bool = True) -> None:
@@ -1697,7 +1771,10 @@ class TenXCV7:
         t0 = time.perf_counter()
         aux_j = int(self.auxmol_j.nao)
         aux_x = int(self.auxmol_x.nao)
-        if self._naux_eff_x <= 0 or (self.lr_compress > 0.0 and self._wfit_x_cache is None):
+        if self.exchange_residual_tol is not None:
+            # Native LR eigensolve; retain the complete common auxiliary shell space.
+            self._naux_eff_x = aux_x
+        elif self._naux_eff_x <= 0 or (self.lr_compress > 0.0 and self._wfit_x_cache is None):
             if self.lr_compress > 0.0:
                 if m_x_pre is not None and m_x_pre.shape == (aux_x, aux_x):
                     m_x = m_x_pre
@@ -1796,13 +1873,20 @@ class TenXCV7:
         else:
             resp_scr = 0
         stage_x = 2 * rcol_x * pblk_x
+        if self.exchange_residual_tol is not None:
+            # Primary plus worst-case residual, two London maps, LR eigensystem,
+            # two SPD chart solves, Gram eigenvectors and a streamed rotation panel.
+            pair_bytes = 2 * rcol_x * aux + row_map_x
+            maps = 8 * (5 * aux**2 + 2 * aux)
+            setup = max(build_scr, 8 * (10 * aux**2 + rcol_x // 8) + (128 << 20))
+            work = maps + max(setup, k_scr + 2 * by_bytes, resp_scr + 2 * cubic) + (64 << 20)
+            return pair_bytes + work, pair_bytes, work, 0, unpack_x_mb
         work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
         b_gpu_x = ((rcol_x // 2) * naux_eff_x + row_map_x + stage_x + 3 * rcol_x) if use_f32_x else b_eff_x
         return b_gpu_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
 
     def _build_fit_j(self, *, for_response: bool = False) -> None:
         """Build right-sized Coulomb DensityFit `fit_j` via the unified J/X/grid/RI/tiled-RI/THC planner."""
-        from .gto import _dense_plan_with_unpack, _host_available_bytes
 
         if self.fit_j is not None:
             try:
@@ -1814,6 +1898,34 @@ class TenXCV7:
             self._fit_j_response_ready = False
 
         self._prepare_planner_cache()
+        # A transient GTO device returns its arena on close. Keep its idle handles
+        # only if the unmodified plan fits in currently free memory, including X.
+        if (for_response and not self.unrestricted and self.mr_mode == "log_rpa"
+                and self.lr_compress == 0 and self.exchange_residual_tol is None
+                and self.auxmol_j is self.auxmol_x and not self._two_scale_active
+                and self.solvent is None and self.embedding is None
+                and not any(k in os.environ for k in (
+                    "LOUPDFT_DEVICE_POOL", "LOUPDFT_GTO_GPUS", "LOUPDFT_GTO_HOST_B",
+                    "LOUPDFT_GTO_HOST_WORK", "LOUPDFT_GTO_B_DEVICE_GIB", "LOUPDFT_GTO_DIRECT",
+                    "LOUPDFT_GTO_UNPACK_MB", "LOUPDFT_GTO_STAGE", "LOUPDFT_GTO_STORE_B_F32",
+                    "LOUPDFT_GTO_AOCACHE_GIB", "LOUPDFT_GTO_AOCACHE", "LOUPDFT_GTO_B32CACHE",
+                    "LOUPDFT_V7_RI_TILED", "LOUPDFT_V7_DECOUPLE_CORR_ARENA"))
+                and self._allocate_fit_j(for_response=True, resident_only=True)):
+            return
+
+        # Reclaim uncollected handles and pooled devices *before* selecting a
+        # capped, host-spilled or alternate correlation plan under pressure.
+        import gc
+        from ._lib import release_cached_devices
+
+        gc.collect()
+        release_cached_devices()
+        self._allocate_fit_j(for_response=for_response, resident_only=False)
+
+    def _allocate_fit_j(self, *, for_response: bool, resident_only: bool) -> bool:
+        """Return False before any allocation if the resident-only plan lacks headroom."""
+        from .gto import _dense_plan_single, _dense_plan_with_unpack, _host_available_bytes
+
         n = int(self.mol.nao)
         aux_j = int(self.auxmol_j.nao)
         occ = max(1, max(self.mol.nelec) if self.unrestricted else self.mol.nelectron // 2)
@@ -1821,12 +1933,6 @@ class TenXCV7:
         rcol_j = 8 * int(self._np_res_j) if self._np_res_j is not None else col
         row_map_j = (4 * (n * (n + 1) // 2) + 4 * (rcol_j // 8) + 4096) if rcol_j < col else 0
 
-        # Reclaim idle pooled arenas before planning so free_b/room_b reflect true available VRAM.
-        import gc
-        from ._lib import release_cached_devices
-
-        gc.collect()
-        release_cached_devices()
         free_b, total_b, room_b = _gpu_room_bytes(-1)
 
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
@@ -1943,6 +2049,8 @@ class TenXCV7:
             giao_peak_b = max(2 * cubic_j + u_bytes + (256 << 20), giao_shell_scr_j)
             nmr_thc_auto = int(os.environ.get("LOUPDFT_NMR_THC_AUTO_NAO", "380") or "380")
             use_thc_resp = (self.use_thc == "on") or (self.use_thc == "auto" and n >= nmr_thc_auto)
+            if resident_only and use_thc_resp:
+                return False
             if use_thc_resp:
                 # Theta-only build_mag Theorem-3 level=3 THC NMR avoids 16*nbuf dense B0/B1/gam0/gam1 storage.
                 # Actual level=3 nmu is ~9.5-10.2*nao (e.g. 5118 for nao=505 Cr(CO)6); Part A & Part B do not overlap.
@@ -1962,6 +2070,8 @@ class TenXCV7:
             # The closed-shell response functions take an arena of their own from free memory when this one is too
             # small (PostScfArenaGuard): reserving their peak here as well would only take that memory away.
             if self.mol.spin == 0 and os.environ.get("LOUPDFT_V7_DECOUPLE_CORR_ARENA", "1") != "0":
+                if resident_only and nmr_peak_b > 4 << 30:
+                    return False
                 nmr_peak_b = min(nmr_peak_b, 4 << 30)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
@@ -1992,6 +2102,25 @@ class TenXCV7:
         )
         eff_corr_scr_j = 0 if decouple_corr else corr_scr_j
         work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, eff_corr_scr_j, resp_scr_j) + (64 << 20)
+
+        if resident_only:
+            if (not room_b or host_room is None or host_room < 0
+                    or corr_scr_j != ri_incore_scr or resp_scr_j < resp_raw):
+                return False
+            # Explicit arena sizes and DensityFit's independent placement checks
+            # must both allow the full uncompressed, device-resident pair.
+            x_bytes, _, _, _, x_mb = self._estimate_fit_x_resident_bytes(room_b, for_response=True)
+            def dense_bytes(grid, unpack):
+                return _dense_plan_single(n, aux_j, occ, room_b, host_room, "0", "0", "0", None,
+                                          grid, unpack, res_col=rcol_j).arena
+
+            j_need = max(b_j_est + work_j_tight, dense_bytes(grid_b, u_cap))
+            x_need = max(x_bytes, dense_bytes(0, x_mb << 20))
+            # Response AO cache and two external FP32 exchange caches, with
+            # the same 80% response ceiling as above, after the device reserve.
+            external = (512 << 20) + 8 * n * n * aux_j
+            if j_need + x_need + external > int(0.80 * room_b):
+                return False
 
         with _scoped_env(env_j):
             mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto").strip().lower() or "auto"
@@ -2044,6 +2173,7 @@ class TenXCV7:
         self._fit_j_response_ready = want_resp
         self._fit_j_corr_decoupled = bool(decouple_corr)
         self._on_grid = None
+        return True
 
     def _build_fit_x(self, *, for_response: bool = False) -> None:
         """Build right-sized long-range exchange DensityFit `fit_x` reusing cached W_x and screened pairs."""
@@ -2082,7 +2212,11 @@ class TenXCV7:
         use_f32_x = self._want_fit_x_f32(naux_eff_x, aux, b_eff, for_response=use_response)
         fits_resident = (free_b <= 0) or (resident_x <= min(int(0.88 * free_b), room_b + (512 << 20)))
 
-        if fits_resident and not user_b_ctrl:
+        if self.exchange_residual_tol is not None:
+            if not fits_resident or not self.fit_j._in_core_df:
+                raise MemoryError("combined exchange requires resident J and K fits; no host spill or split fallback")
+            arena_x = resident_x
+        elif fits_resident and not user_b_ctrl:
             env_x["LOUPDFT_GTO_HOST_B"] = "0"
             if use_f32_x:
                 env_x["LOUPDFT_GTO_STORE_B_F32"] = "1"
@@ -2120,13 +2254,20 @@ class TenXCV7:
                 fit_method="dense",
                 omega=self.omega_x,
                 grid_gib=0.0,
-                compress=self.lr_compress,
+                compress=self.lr_compress if self.exchange_residual_tol is None else 0.0,
+                _exchange=None if self.exchange_residual_tol is None else (
+                    self.fit_j, self.a_sr, self.exchange_residual_tol, max(self.lr_compress, 1e-9)),
                 _require_stored=True,
                 _need_cubic=bool(use_response),
                 _unpack_mb=self._unpack_x_mb,
                 _wfit_pre=self._wfit_x_cache,
                 _np_res=self._np_res_x,
             )
+        self.exchange_stats = self.fit_x.exchange_stats
+        if self.exchange_stats is not None:
+            arena = self.fit_x.arena_stats()
+            self.exchange_stats.update(setup_high_water_bytes=arena["high_water"],
+                                       resident_bytes=arena["used"], arena_bytes=arena["capacity"])
         self._fit_x_arena_bytes = int(arena_gib_x * _GIB)
         self._fit_x_response_ready = bool(use_response)
 
@@ -2134,12 +2275,9 @@ class TenXCV7:
         """Lazily (re)build `fit_x` (and ensure response headroom on `fit_j` when needed for grad/NMR)."""
         m_x_pre = None
         if self.auxmol_x is None:
-            from pyscf import df as pyscf_df
-
             if self.auxmol_j is None:
-                auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
-                self.auxmol_j = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
-            if self.lr_compress > 0.0:
+                self.auxmol_j = self._make_fit_auxmol()
+            if self.lr_compress > 0.0 and self.exchange_residual_tol is None:
                 self.auxmol_x, m_x_pre = prune_auxmol_lr(
                     self.auxmol_j, self.omega_x, thr=self.lr_compress, return_metric=True
                 )
@@ -2167,17 +2305,14 @@ class TenXCV7:
             self._on_grid = g
 
     def build(self):
-        from pyscf import df as pyscf_df
-
         t0 = time.perf_counter()
         self.close()
         self._build_timings = {}
 
         t_a0 = time.perf_counter()
-        auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
-        auxmol = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
+        auxmol = self._make_fit_auxmol()
         self.auxmol_j = auxmol
-        if self.lr_compress > 0.0:
+        if self.lr_compress > 0.0 and self.exchange_residual_tol is None:
             auxmol_x, m_x_pre = prune_auxmol_lr(auxmol, self.omega_x, thr=self.lr_compress, return_metric=True)
         else:
             auxmol_x, m_x_pre = auxmol, None
@@ -2487,14 +2622,15 @@ class TenXCV7:
             fit.set_k_single(False)
         return ka, kb
 
-    def _fock_rks(self, co: np.ndarray) -> tuple[np.ndarray, float, float, np.ndarray]:
+    def _fock_rks(self, co: np.ndarray, *, delta_v_only: bool = False) -> tuple[np.ndarray, float, float, np.ndarray]:
         """Build RKS Fock matrix, total SCF energy, E_xc, and AO density for occupied orbitals co (nao, nocc)."""
         prof = self._scf_profile
         self._last_k_delta_step = 0.0
         dm = 2.0 * (co @ co.T)
         # In split host-spill mode, defer J so it rides on K_j's single PCIe pass over host B_j.
+        k_j = self._k_j_scale
         split_j = (
-            self.a_sr != 0.0
+            k_j != 0.0
             and not self.fit_j.direct
             and int(self.fit_j.b_device_cols) < int(self.fit_j.naux)
         )
@@ -2504,7 +2640,7 @@ class TenXCV7:
             self.fit_j.defer_j(dm)
             prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
             t_kj0 = time.perf_counter()
-            k_eff += self.a_sr * self._k_rks_of(self.fit_j, co, "j")
+            k_eff += k_j * self._k_rks_of(self.fit_j, co, "j")
             prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
             t_j1 = time.perf_counter()
             j_mat = self.fit_j.take_j()
@@ -2513,13 +2649,13 @@ class TenXCV7:
             t_j0 = time.perf_counter()
             j_mat = self.fit_j.get_j(dm)
             prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
-            if self.a_sr != 0.0:
+            if k_j != 0.0:
                 t_kj0 = time.perf_counter()
-                k_eff += self.a_sr * self._k_rks_of(self.fit_j, co, "j")
+                k_eff += k_j * self._k_rks_of(self.fit_j, co, "j")
                 prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
-        if 1.0 - self.a_sr != 0.0:
+        if 1.0 - k_j != 0.0:
             t_kx0 = time.perf_counter()
-            k_eff += (1.0 - self.a_sr) * self._k_rks_of(self.fit_x, co, "x")
+            k_eff += (1.0 - k_j) * self._k_rks_of(self.fit_x, co, "x")
             prof["t_k_x"] = prof.get("t_k_x", 0.0) + (time.perf_counter() - t_kx0)
         if self._two_scale_active:
             t_kxf0 = time.perf_counter()
@@ -2532,6 +2668,10 @@ class TenXCV7:
         v_arg: np.ndarray | tuple[np.ndarray, np.ndarray] = x_rks
         if self._vref_pending:
             vref_mode = 1
+        elif self._vref is not None and delta_v_only:
+            # Mode 2 projects the full occupied factor in FP64. Only the AO
+            # product of the potential difference uses single precision.
+            vref_mode = 2
         elif self._vref is not None and x_rks.shape == self._vref[1].shape:
             cr = self._vref[1]
             w_p, _, vt_p = np.linalg.svd(x_rks.T @ self._ovlp @ cr)
@@ -2555,10 +2695,10 @@ class TenXCV7:
             self.fit_j.set_xc_mode(0)
             self.fit_j.set_v72_xc(0.0, 0.0, 0)
         if vref_mode == 1:
-            self._vref = (vxc.copy(), x_rks.copy())
+            self._vref = (vxc, None if delta_v_only else x_rks)
             self._vref_pending = False
-        elif vref_mode == 3:
-            vxc = self._vref[0] + vxc
+        elif vref_mode in (2, 3):
+            vxc += self._vref[0]
         prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
         e_emb, e_solv, v_env = _environment_energy_vmat(self.embedding, self.solvent, dm, is_final=False)
@@ -2588,8 +2728,9 @@ class TenXCV7:
         dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
         dmt = dma + dmb
 
+        k_j = self._k_j_scale
         split_j = (
-            self.a_sr != 0.0
+            k_j != 0.0
             and (na > 0 or nb > 0)
             and not self.fit_j.direct
             and int(self.fit_j.b_device_cols) < int(self.fit_j.naux)
@@ -2602,8 +2743,8 @@ class TenXCV7:
             prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
             t_kj0 = time.perf_counter()
             kaj, kbj = self._k_uks_pair(self.fit_j, "j", coa, cob)
-            ka_eff += self.a_sr * kaj
-            kb_eff += self.a_sr * kbj
+            ka_eff += k_j * kaj
+            kb_eff += k_j * kbj
             prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
             t_j1 = time.perf_counter()
             j_mat = self.fit_j.take_j()
@@ -2612,17 +2753,17 @@ class TenXCV7:
             t_j0 = time.perf_counter()
             j_mat = self.fit_j.get_j(dmt)
             prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
-            if self.a_sr != 0.0:
+            if k_j != 0.0:
                 t_kj0 = time.perf_counter()
                 kaj, kbj = self._k_uks_pair(self.fit_j, "j", coa, cob)
-                ka_eff += self.a_sr * kaj
-                kb_eff += self.a_sr * kbj
+                ka_eff += k_j * kaj
+                kb_eff += k_j * kbj
                 prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
-        if 1.0 - self.a_sr != 0.0:
+        if 1.0 - k_j != 0.0:
             t_kx0 = time.perf_counter()
             kax, kbx = self._k_uks_pair(self.fit_x, "x", coa, cob)
-            ka_eff += (1.0 - self.a_sr) * kax
-            kb_eff += (1.0 - self.a_sr) * kbx
+            ka_eff += (1.0 - k_j) * kax
+            kb_eff += (1.0 - k_j) * kbx
             prof["t_k_x"] = prof.get("t_k_x", 0.0) + (time.perf_counter() - t_kx0)
         if self._two_scale_active:
             t_kxf0 = time.perf_counter()
@@ -2727,7 +2868,12 @@ class TenXCV7:
         nao = self.mol.nao
         nocc = self.mol.nelectron // 2
         if dm0 is None:
-            dm0_mat = pyscf_scf.hf.init_guess_by_minao(self.mol)
+            if self.for_response:
+                from .gto_scf import _minao_density
+
+                dm0_mat = _minao_density(self.mol)
+            else:
+                dm0_mat = pyscf_scf.hf.init_guess_by_minao(self.mol)
         else:
             dm0_arr = np.asarray(dm0, dtype=np.float64)
             if dm0_arr.ndim == 3 and dm0_arr.shape[0] == 2:
@@ -2742,6 +2888,11 @@ class TenXCV7:
         self._kref_j_age = self._kref_x_age = self._kref_xf_age = 0
 
         single = self.single_switch is not None
+        use_inc_ref = self.conv_tol >= 1.0e-9 and self.conv_tol_grad >= 1.0e-6
+        # Tight Log-RPA response needs FP64 energies and a final FP64 Fock.
+        # Between these, reuse just the XC potential, never the K or density
+        # changes. single_switch=None disables this along with early mixed SCF.
+        delta_v_only = single and not use_inc_ref and self.for_response and self.mr_mode == "log_rpa"
         self._use_grid(self._coarse_grids if self._coarse_grids is not None else self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
@@ -2818,7 +2969,7 @@ class TenXCV7:
                     else:
                         self._scf_profile["n_iter_inc"] += 1
 
-                    f, e_scf, e_xc, dm = self._fock_rks(co)
+                    f, e_scf, e_xc, dm = self._fock_rks(co, delta_v_only=delta_v_only)
                     t_d0 = time.perf_counter()
                     fds = f @ (dm @ self._ovlp)
                     err = fds - fds.T
@@ -2883,8 +3034,17 @@ class TenXCV7:
                     )
                     if single and on_fine:
                         prev_fp32_gmax = min(prev_fp32_gmax, gmax)
+                    # Keep DIIS and the FP64 energy across a mode-2 update.
+                    # Retire the reference near convergence or after four
+                    # updates; never certify convergence on the delta Fock.
+                    if delta_v_only and self._vref is not None and (
+                        gmax < 5.0 * self.conv_tol_grad or self._scf_profile["n_iter_inc"] >= 4
+                        or it >= self.max_cycle - 2
+                    ):
+                        self._vref = None
                     to_exact = (
-                        (not single)
+                        (not delta_v_only)
+                        and (not single)
                         and on_fine
                         and (not ref_build_now)
                         and (not tight_delta_ok)
@@ -2892,7 +3052,7 @@ class TenXCV7:
                         and (gmax < exact_thr)
                     )
 
-                    if diis_shifted > 0 and exact_now:
+                    if diis_shifted > 0 and (exact_now or (delta_v_only and not single and on_fine)):
                         n_pure = len(diis_f) - diis_shifted
                         if n_pure >= 2 or (n_pure >= 1 and gmax > 0.90 * prev_fp64_gmax):
                             diis_f = diis_f[diis_shifted:]
@@ -2935,13 +3095,10 @@ class TenXCV7:
                             self.fit_x.set_k_single(False)
                             if self.fit_xf is not None:
                                 self.fit_xf.set_k_single(False)
-                            # Build the first FP64 iteration as a reusable exact reference at standard
-                            # tolerances so tiny final polish steps (max|dC| <= 5e-4) avoid a second 9s
-                            # FP64 rebuild. Ultra-tight tolerances (<1e-9 Ha / <1e-6 grad) stay pure FP64.
-                            use_inc_ref = (self.conv_tol >= 1.0e-9) and (self.conv_tol_grad >= 1.0e-6)
-                            self._vref_pending = use_inc_ref
-                            self._kref_j_pending = use_inc_ref and (self.a_sr != 0.0)
-                            self._kref_x_pending = use_inc_ref and ((1.0 - self.a_sr) != 0.0)
+                            # Only standard tolerances permit midpoint K and density updates.
+                            self._vref_pending = use_inc_ref or delta_v_only
+                            self._kref_j_pending = use_inc_ref and (self._k_j_scale != 0.0)
+                            self._kref_x_pending = use_inc_ref and (self._k_j_scale != 1.0)
                             self._kref_xf_pending = use_inc_ref and self._two_scale_active
                             if gmax > max(2.0e-4, exact_thr):
                                 keep_subspace = False
@@ -2963,7 +3120,7 @@ class TenXCV7:
                             prev_fp64_gmax = np.inf
                         e_prev = None
                     else:
-                        e_prev = e_scf if (exact_now or ref_build_now or tight_delta_ok) else None
+                        e_prev = e_scf if (exact_now or ref_build_now or tight_delta_ok or (delta_v_only and not single)) else None
             finally:
                 self.fit_j.set_k_single(False)
                 self.fit_x.set_k_single(False)
@@ -3560,6 +3717,7 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                mr_eta=self.mr_eta,
                             )
                             thc_info = thc_j.info_ex()
                     else:
@@ -3582,6 +3740,7 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                mr_eta=self.mr_eta,
                             )
                 else:
                     corr = dict(empty_corr)
@@ -3640,6 +3799,7 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                mr_eta=self.mr_eta,
                                 s_ao=self._ovlp if self.sosex_mode != 0 else None,
                                 sosex_mode=self.sosex_mode,
                             )
@@ -3669,6 +3829,7 @@ class TenXCV7:
                                 fxc_mode=self.fxc_mode,
                                 pgg_rho_cut=self.pgg_rho_cut,
                                 mr_mode_int=self._v72_mr_mode_int,
+                                mr_eta=self.mr_eta,
                                 s_ao=self._ovlp if self.sosex_mode != 0 else None,
                                 sosex_mode=self.sosex_mode,
                             )

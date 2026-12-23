@@ -164,6 +164,10 @@ class GtoDf {
   bool build_cholesky(double* out, double lindep);
   // W is naux_eff x naux_raw, row-major on the host. Rectangular for spectral compression.
   void build(const double* w, int naux_eff);
+  // TenXC: two raw kernels, one packed exchange factor. The Coulomb handle stays independent.
+  void build_exchange(GtoDf& j, double a, double cutoff, double tol, double* stats);
+  bool combined_exchange() const { return exchange_j_ != nullptr; }
+  void grad_exchange(const double* x, int ncol, const double* pc, double* ho, double* ha);
   void coulomb(const double* d, double* j);
   // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
   // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
@@ -211,6 +215,11 @@ class GtoDf {
   // convention as giao_jk) for an arbitrary real symmetric AO matrix M (device nao x nao), without eigendecomposition.
   // Supports omega >= 0 and spectrally compressed stored dense DF.
   void giao_k_mat(const double* dm, const std::vector<double>& centres, double* vk);
+  // K[M] Co and (optionally) its three total field derivatives. Same Co as set_exchange_right;
+  // no assumption of a positive or low-rank M. Device arrays, column-major blocks, output overwritten.
+  // Optional j1 receives the explicit London derivative J^(1)[M0] Co only (no orbital motion).
+  void exchange_projected(const double* m0, const double* m1, const double* co, const double* co1,
+                          const std::vector<double>& centres, double* out, double* j1);
   // AO-contracted GPU 3-index correlated NMR Lagrangian contractions L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order)
   // without forming the O(naux * nv^2) virtual-virtual B_{P,ab} tensor (Gauss, JCP 99, 3629 (1993); Loibl & Schutz,
   // JCP 137, 084107 (2012)). All matrix pointers are device buffers (co/co_act/c_core/cv/c1 col-major; gam0/gam1
@@ -305,16 +314,33 @@ class GtoDf {
   // t[m + p nao + o nao pb] -> a[m + o nao + (p0 + p) nao oc]
   void perm_block(const double* t, double* a, int p0, int pb, int oc);
 
+  // nvcc requires enclosing methods of extended device lambdas to be public.
+  void grad_exchange_contract(const double* gam, const double* lam, double omega, double* ho, double* ha);
+  void giao_jk_pass(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
+                    double* vk, bool reuse_right, std::optional<double> hybrid, const double* c_ext_far,
+                    const double* w, double omega);
+  void giao_k_mat_pass(const double* dm, const std::vector<double>& centres, double* vk, const double* w,
+                       double omega);
+  void giao_mo_pass(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
+                    double* g_out, const double* w, double omega);
+
  private:
 
   Device& dev_;
   HostBasis orb_h_, aux_h_;
   double omega_ = 0.0;
   DevBasis orb_, aux_;
-  int naux_eff_ = 0;       // effective auxiliary columns in B (<= aux_.nsph when spectrally compressed)
+  int naux_eff_ = 0;       // packed columns; primary + kept residual for weighted exchange
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T
   bool w_lower_ = false;  // W lower triangular (Cholesky L^-1)
+  GtoDf* exchange_j_ = nullptr;
+  double exchange_a_ = 0;
+  int lr_rank_ = 0;
+  double *wj_ = nullptr, *lr_vectors_ = nullptr, *lr_values_ = nullptr, *res_values_ = nullptr;
+  void pack_exchange_raw(double* out);
+  template <class F>
+  void grad_3c_contract(double omega, i64 work_per_aux, double* h_ao, double* h_aux, F&& assemble);
   double* rys_ = nullptr;
   int ndev_req_ = -1;      // set_b_device_cols
   int nd_ = 0;             // auxiliary columns of B on the device (b_), the rest in bh_
@@ -367,6 +393,9 @@ class GtoDf {
   // Direct mode needs full spherical panels rather than packed triangles.
   template <class F>
   void raw_pass(i64 workspace, F&& fn);
+  // fn(p0, pb, fields, scratch); fields are three raw AO London panels with the native minus sign.
+  template <class F>
+  void giao_panels(const std::vector<double>& centres, double omega, i64 workspace, F&& fn);
   // a (rows x naux, column-major, ld rows) <- a W^T (wt) or a W, in place (row chunks)
   void mul_w(double* a, i64 rows, bool wt);
   // a[m + o nao + P nao oc] = (B_P co)_mo for co nao x oc
@@ -385,6 +414,8 @@ class GtoDf {
 
 // Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.
 GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h, bool dense = true);
+void fill_auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
+                           double omega, double* z, bool lower);
 // Compute (P|Q); optionally return its inverse Cholesky factor to the host or directly into device storage.
 bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
                       double omega, double* out, double* w, double lindep, double* device_w = nullptr);

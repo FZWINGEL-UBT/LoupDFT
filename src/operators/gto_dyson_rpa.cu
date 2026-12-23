@@ -686,6 +686,90 @@ struct ErfDivRLut {
   }
 };
 
+__device__ inline double pgg_radial_lut(double u, double omega, const double* lut) {
+  const double uf = u * (ErfDivRLut::kM64 / ErfDivRLut::kU64);
+  const int bi = min(static_cast<int>(uf), ErfDivRLut::kM64 - 1);
+  const double t = 2.0 * (uf - bi) - 1.0;
+  const double* c = lut + bi * 7;
+  return omega * ((((((c[6] * t + c[5]) * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]);
+}
+
+struct PggStrip {
+  int i0, ni, j0, nj, n, no;
+  double omega, scale;
+  const double *x, *y, *z, *w, *p, *lut;
+
+  __device__ double kernel(int gi, int gj, double gamma) const {
+    const double g2 = gamma * gamma, cap = w[gi] * w[gj];
+    const double ww = g2 < cap ? g2 : cap;
+    if (ww <= 1e-15) return 0.0;
+    const double dx = x[gi] - x[gj], dy = y[gi] - y[gj], dz = z[gi] - z[gj];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double u = omega * omega * r2;
+    const double v = u >= ErfDivRLut::kU64 ? rsqrt(r2) : pgg_radial_lut(u, omega, lut);
+    const double sym = gj < i0 + ni ? 0.5 : 1.0;
+    return (-scale * sym * ww) * v;
+  }
+
+  __device__ double eval(int i, int j) const {
+    if (j >= nj) return 0.0;
+    const int gi = i0 + i, gj = j0 + j;
+    double gamma = 0.0;
+    for (int m = 0; m < no; ++m) {
+      const double* col = p + static_cast<i64>(m) * n;
+      gamma += col[gi] * col[gj];
+    }
+    return kernel(gi, gj, gamma);
+  }
+};
+
+constexpr int kPggStrip = 2048;
+// Largest validated widths, not register limits. The forward dot streams
+// occupations; stay below 48, where gamma itself can use an Ozaki product.
+constexpr int kPggValidatedOcc = 41;
+static_assert(kPggValidatedOcc < 48);
+
+// One CTA generates one full row. Keep its values live across the maximum reduction:
+// no gamma/weighted-kernel round trip and no second evaluation for the Ozaki digits.
+__global__ LDFT_HIP_BOUNDS(256) void pgg_pack_strip(PggStrip a, int base, int kp, int slices, int8_t* out, int* e) {
+  constexpr int count = kPggStrip / 256;
+  __shared__ double maxima[8];
+  const int row = blockIdx.x, t = threadIdx.x;
+  double vals[count], top = 0.0;
+#pragma unroll
+  for (int k = 0; k < count; ++k) {
+    vals[k] = a.eval(row + base, t + k * 256);
+    top = fmax(top, fabs(vals[k]));
+  }
+  for (int s = 16; s; s /= 2) top = fmax(top, shfl_xor32(top, s));
+  if (t % 32 == 0) maxima[t / 32] = top;
+  __syncthreads();
+  double mx = maxima[t % 8];
+  for (int s = 4; s; s /= 2) mx = fmax(mx, shfl_xor32(mx, s));
+  int exponent = 0;
+  if (mx > 0.0) frexp(mx, &exponent);
+  if (!t) e[row] = exponent;
+#pragma unroll
+  for (int k = 0; k < count; ++k) {
+    const int col = t + k * 256;
+    if (col >= kp) break;
+    // At most 9 * 7 bits and strictly below 2^(7*slices). Truncating once
+    // and extracting base-128 digits is identical to successive truncations.
+    const auto bits = static_cast<uint64_t>(ldexp(fabs(vals[k]), 7 * slices - exponent));
+    int8_t* dst = out + static_cast<i64>(row) * kp * slices + col;
+    for (int q = 0; q < slices; ++q) {
+      const int digit = (bits >> (7 * (slices - 1 - q))) & 127;
+      dst[q * kp] = vals[k] < 0.0 ? -digit : digit;
+    }
+  }
+}
+
+void pgg_generate_strip(Device& dev, const void* ctx, int row, int rows, int kp, int slices, int8_t* out, int* e) {
+  const auto& a = *static_cast<const PggStrip*>(ctx);
+  pgg_pack_strip<<<rows, 256, 0, dev.stream()>>>(a, row, kp, slices, out, e);
+  LDFT_CUDA(gpuGetLastError());
+}
+
 // Build symmetric nonlocal PGG auxiliary matrix directly in the projected basis d_proj (nr x n_sub):
 //   A_sub = d_proj^T @ A_raw @ d_proj,  where A = (w * chi) @ d_proj (n_act x n_sub, col-major).
 // Stacked optimizations:
@@ -1316,9 +1400,9 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
   const float lut_scale_f = static_cast<float>(ErfDivRLut::kM32 / ErfDivRLut::kU32);
   const float u_far_f = static_cast<float>(ErfDivRLut::kU32);
   const float scale_f = static_cast<float>(scale);
-  const double omega2_d = omega_lo * omega_lo;
-  const double lut_scale_d = static_cast<double>(ErfDivRLut::kM64) / ErfDivRLut::kU64;
-  const double u_far_d = ErfDivRLut::kU64;
+  auto pgg_strip = [&](int i0, int ni, int j0, int nj) {
+    return PggStrip{i0, ni, j0, nj, n_act, nocc_full, omega_lo, scale, d_px_d, d_py_d, d_pz_d, wiso_p, d_phi_d, d_lut_d};
+  };
 
   // Shared helper: compute d_ker (ni x nj_strip) in-place into d_gam_f / d_gam_d.
   auto eval_ker_strip = [&](int i0, int ni, int j0, int nj_strip, float* d_gam_f, double* d_gam_d) {
@@ -1378,36 +1462,9 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
         d_gam_f[idx] = (-scale_f * sym * ww_W) * v_lr;
       });
     } else if (!use_f32_grid && !algebraic_sub) {
+      const auto a = pgg_strip(i0, ni, j0, nj_strip);
       parallel_for(dev, n_elem, [=] __device__(i64 idx) {
-        const int li = static_cast<int>(idx % ni);
-        const int lj = static_cast<int>(idx / ni);
-        const int gi = i0 + li;
-        const int gj = j0 + lj;
-        const double gval = d_gam_d[idx];
-        const double ww_max = wiso_p[gi] * wiso_p[gj];
-        const double g2 = gval * gval;
-        const double ww_W = (g2 < ww_max) ? g2 : ww_max;
-        if (ww_W <= 1e-15) {
-          d_gam_d[idx] = 0.0;
-          return;
-        }
-        const double dx = d_px_d[gi] - d_px_d[gj];
-        const double dy = d_py_d[gi] - d_py_d[gj];
-        const double dz = d_pz_d[gi] - d_pz_d[gj];
-        const double r2 = dx * dx + dy * dy + dz * dz;
-        const double u = omega2_d * r2;
-        double v_lr;
-        if (u >= u_far_d) {
-          v_lr = rsqrt(r2);
-        } else {
-          const double uf = u * lut_scale_d;
-          const int bi = min(static_cast<int>(uf), ErfDivRLut::kM64 - 1);
-          const double t = 2.0 * (uf - static_cast<double>(bi)) - 1.0;
-          const double* c = d_lut_d + bi * 7;
-          v_lr = omega_lo * ((((((c[6] * t + c[5]) * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]);
-        }
-        const double sym = (gj < i_end) ? 0.5 : 1.0;
-        d_gam_d[idx] = (-scale * sym * ww_W) * v_lr;
+        d_gam_d[idx] = a.kernel(i0 + idx % ni, j0 + idx / ni, d_gam_d[idx]);
       });
     } else {
       // Exact algebraic_sub path (1-orbital systems nocc_full == 1).
@@ -1426,17 +1483,8 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
         const double dy = pts_p[4LL * gi + 1] - pts_p[4LL * gj + 1];
         const double dz = pts_p[4LL * gi + 2] - pts_p[4LL * gj + 2];
         const double r2 = dx * dx + dy * dy + dz * dz;
-        const double u = omega2_d * r2;
-        double v_lr;
-        if (u >= u_far_d) {
-          v_lr = rsqrt(r2);
-        } else {
-          const double uf = u * lut_scale_d;
-          const int bi = min(static_cast<int>(uf), ErfDivRLut::kM64 - 1);
-          const double t = 2.0 * (uf - static_cast<double>(bi)) - 1.0;
-          const double* c = d_lut_d + bi * 7;
-          v_lr = omega_lo * ((((((c[6] * t + c[5]) * t + c[4]) * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]);
-        }
+        const double u = omega_lo * omega_lo * r2;
+        const double v_lr = u >= ErfDivRLut::kU64 ? rsqrt(r2) : pgg_radial_lut(u, omega_lo, d_lut_d);
         if (use_f32_grid) d_gam_f[idx] = static_cast<float>(coef * v_lr);
         else d_gam_d[idx] = coef * v_lr;
       });
@@ -1834,7 +1882,8 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
       }
     }
     const std::vector<char> skip_pair = build_skip_table(blk);
-    const int max_strip = use_f32_grid ? 4096 : 2048;
+    const int max_strip = use_f32_grid ? 4096 : kPggStrip;
+    const bool small_fp64 = !use_f32_grid && !algebraic_sub && nocc_full > 1 && nocc_full <= kPggValidatedOcc;
     float* d_gam_f = use_f32_grid ? dev.arena().alloc<float>(static_cast<i64>(blk) * max_strip) : nullptr;
     double* d_gam_d = !use_f32_grid ? dev.arena().alloc<double>(static_cast<i64>(blk) * max_strip) : nullptr;
     float* d_row_acc_f = use_f32_grid ? dev.arena().alloc<float>(static_cast<i64>(blk) * n_sub) : nullptr;
@@ -1865,7 +1914,19 @@ void build_pgg_and_loc_aux(Device& dev, const GtoDf::DevBasis& aux, const int* d
             ++tj;
           }
 
-          eval_ker_strip(i0, ni, j0, nj_strip, d_gam_f, d_gam_d);
+          if (small_fp64) {
+            const auto a = pgg_strip(i0, ni, j0, nj_strip);
+            if (ozaki_generated_left(dev, ni, n_sub, nj_strip, pgg_generate_strip, &a, a_sj_d + (j0 - gj_base),
+                                     n_sj, row_has_work ? 1.0 : 0.0, d_row_acc_d, ni, ozaki_slices)) {
+              row_has_work = true;
+              continue;
+            }
+            parallel_for(dev, static_cast<i64>(ni) * nj_strip, [=] __device__(i64 idx) {
+              d_gam_d[idx] = a.eval(static_cast<int>(idx) % ni, static_cast<int>(idx) / ni);
+            });
+          } else {
+            eval_ker_strip(i0, ni, j0, nj_strip, d_gam_f, d_gam_d);
+          }
 
           if (use_f32_grid) {
             const float beta_f = row_has_work ? 1.0f : 0.0f;
@@ -4122,6 +4183,30 @@ void eval_mros_ring_diff_batch_uks(Device& dev, int n, int bm, const double* d_p
 // TenXC v8: Strictly-Concave Cross-Spin Log-RPA OS-MR & Virtual-Hole LR-AC-SOSEX
 // ============================================================================
 
+void require_mr_screening(double mr_eta, int mr_mode, double omega_lo, double omega_hi, double sigma2, int nomega) {
+  LDFT_REQUIRE(mr_eta == 0.0 || (std::abs(mr_eta) < 9.0 / 32.0 && mr_mode == kMrLogRpa &&
+                                 omega_hi > omega_lo && std::isfinite(sigma2) && sigma2 > 0.0 && nomega > 0),
+               "mr_eta requires |eta| < 9/32, active Log-RPA and finite positive beta");
+}
+
+// Projected matrix already includes s = beta/2.  For v9 use one eigensolve
+// for both the log and rational trace, also in the tiled and FP32 paths.
+double eval_mr_log_batch(Device& dev, int r, int bm, double* d_m, const double* weights, double eta) {
+  if (eta == 0.0) return eval_drpa_cholesky_batch(dev, r, bm, d_m, weights);
+  ArenaScope sc(dev.arena());
+  double* d_ev = dev.arena().alloc<double>(static_cast<i64>(bm) * r);
+  std::vector<double> h_ev;
+  symmetrize_batch_inplace(dev, r, bm, d_m);
+  batch_sym_eigh(dev, r, bm, d_m, d_ev, &h_ev);
+  double energy = 0.0;
+  for (int b = 0; b < bm; ++b) {
+    double trace = 0.0;
+    for (int k = 0; k < r; ++k) trace += mr_log_integrand(h_ev[static_cast<i64>(b) * r + k], eta);
+    energy += weights[b] * trace / kTwoPi;
+  }
+  return energy;
+}
+
 // Evaluate one frequency batch [0..bm) of TenXC v8 strictly-concave cross-spin Log-RPA OS-MR for RKS:
 //   E_c^{Log-OS}(V; beta) = (1 / (2*pi)) int dw sum_k (2 / beta^2) * [ln(1 + beta * sigma_k) - beta * sigma_k]
 //                         = (2 / beta^2) * E_c^{dRPA}((0.5 * beta) * V, Pi_tot),
@@ -4131,7 +4216,7 @@ void eval_mros_ring_diff_batch_uks(Device& dev, int n, int bm, const double* d_p
 // - Furche, J. Chem. Phys. 129, 114105 (2008) (imaginary-frequency RPA Cholesky log-det).
 // - Toulouse, Colonna & Savin, Phys. Rev. A 70, 062505 (2004) (range-separated correlation).
 void eval_mros_log_rpa_batch_rks(Device& dev, int n, int bm, const double* d_pi0_batch, const VloFactor& vfac_hi,
-                                 const VloFactor& vfac_lo, double mr_beta, const double* weights_b, bool use_f32,
+                                 const VloFactor& vfac_lo, double mr_beta, double mr_eta, const double* weights_b, bool use_f32,
                                  int ozaki_slices, double& ec_os_hi, double& ec_os_lo) {
   if (bm <= 0 || n <= 0 || mr_beta <= 0.0) return;
   const double s = 0.5 * mr_beta;
@@ -4143,7 +4228,7 @@ void eval_mros_log_rpa_batch_rks(Device& dev, int n, int bm, const double* d_pi0
     double* d_mhi = dev.arena().alloc<double>(static_cast<i64>(bm) * rhi2);
     project_pi0_to_mr_batch(dev, n, bm, d_pi0_batch, vfac_hi, use_f32, ozaki_slices, d_mhi);
     parallel_for(dev, static_cast<i64>(bm) * rhi2, [=] __device__(i64 q) { d_mhi[q] *= s; });
-    ec_os_hi += pref * eval_drpa_cholesky_batch(dev, rhi, bm, d_mhi, weights_b);
+    ec_os_hi += pref * eval_mr_log_batch(dev, rhi, bm, d_mhi, weights_b, mr_eta);
   }
   const int rlo = vfac_lo.r_v;
   if (rlo > 0) {
@@ -4152,12 +4237,12 @@ void eval_mros_log_rpa_batch_rks(Device& dev, int n, int bm, const double* d_pi0
     double* d_mlo = dev.arena().alloc<double>(static_cast<i64>(bm) * rlo2);
     project_pi0_to_mr_batch(dev, n, bm, d_pi0_batch, vfac_lo, use_f32, ozaki_slices, d_mlo);
     parallel_for(dev, static_cast<i64>(bm) * rlo2, [=] __device__(i64 q) { d_mlo[q] *= s; });
-    ec_os_lo += pref * eval_drpa_cholesky_batch(dev, rlo, bm, d_mlo, weights_b);
+    ec_os_lo += pref * eval_mr_log_batch(dev, rlo, bm, d_mlo, weights_b, mr_eta);
   }
 }
 
 void eval_mros_log_rpa_batch_rks_f32(Device& dev, int n, int bm, const float* d_pi0_f, const VloFactor& vfac_hi,
-                                     const VloFactor& vfac_lo, double mr_beta, const double* weights_b,
+                                     const VloFactor& vfac_lo, double mr_beta, double mr_eta, const double* weights_b,
                                      double& ec_os_hi, double& ec_os_lo) {
   if (bm <= 0 || n <= 0 || mr_beta <= 0.0) return;
   const double s = 0.5 * mr_beta;
@@ -4186,7 +4271,7 @@ void eval_mros_log_rpa_batch_rks_f32(Device& dev, int n, int bm, const float* d_
                    0.0f, d_t_f, r, 0, 1);
       gemm_batched(dev, 'N', 'N', r, r, n, s_f, d_t_f, r, rn, vf.d_lv_f, n, 0, 0.0f, d_m_f, r, r2, bc);
       parallel_for(dev, static_cast<i64>(bc) * r2, [=] __device__(i64 q) { d_m_d[q] = static_cast<double>(d_m_f[q]); });
-      ec_acc += pref * eval_drpa_cholesky_batch(dev, r, bc, d_m_d, weights_b + b0);
+      ec_acc += pref * eval_mr_log_batch(dev, r, bc, d_m_d, weights_b + b0, mr_eta);
     }
   };
   run_one(vfac_hi, ec_os_hi);
@@ -4198,7 +4283,7 @@ void eval_mros_log_rpa_batch_rks_f32(Device& dev, int n, int bm, const float* d_
 // Rank-deficiency safe, ROCm-HIP portable (uses batch_sym_eigh), exact 0 for 1e / fully polarized systems,
 // and matches eval_mros_log_rpa_batch_rks to machine precision when Pi_a == Pi_b.
 double eval_log_rpa_single_uks(Device& dev, int n, int bm, const double* d_pia_batch, const double* d_pib_batch,
-                               const VloFactor& vfac, double mr_beta, const double* weights_b, bool use_f32,
+                               const VloFactor& vfac, double mr_beta, double mr_eta, const double* weights_b, bool use_f32,
                                int ozaki_slices) {
   const int r = vfac.r_v;
   if (bm <= 0 || n <= 0 || r <= 0 || mr_beta <= 0.0) return 0.0;
@@ -4239,7 +4324,9 @@ double eval_log_rpa_single_uks(Device& dev, int n, int bm, const double* d_pia_b
       if (eb[k] <= 0.0) continue;
       const double sig = std::sqrt(eb[k]);
       const double x = mr_beta * sig;
-      if (x < 1.0e-4) {
+      if (mr_eta != 0.0) {
+        sb += pref * mr_log_integrand(x, mr_eta);
+      } else if (x < 1.0e-4) {
         sb -= (sig * sig) * (1.0 - x * ((2.0 / 3.0) - x * (0.5 - x * (0.4 - (1.0 / 3.0) * x))));
       } else {
         sb += pref * (std::log1p(x) - x);
@@ -4251,13 +4338,13 @@ double eval_log_rpa_single_uks(Device& dev, int n, int bm, const double* d_pia_b
 }
 
 void eval_mros_log_rpa_batch_uks(Device& dev, int n, int bm, const double* d_pia_batch, const double* d_pib_batch,
-                                 const VloFactor& vfac_hi, const VloFactor& vfac_lo, double mr_beta,
+                                 const VloFactor& vfac_hi, const VloFactor& vfac_lo, double mr_beta, double mr_eta,
                                  const double* weights_b, bool use_f32, int ozaki_slices, double& ec_os_hi,
                                  double& ec_os_lo) {
   if (bm <= 0 || n <= 0 || mr_beta <= 0.0) return;
-  ec_os_hi += eval_log_rpa_single_uks(dev, n, bm, d_pia_batch, d_pib_batch, vfac_hi, mr_beta, weights_b, use_f32,
+  ec_os_hi += eval_log_rpa_single_uks(dev, n, bm, d_pia_batch, d_pib_batch, vfac_hi, mr_beta, mr_eta, weights_b, use_f32,
                                       ozaki_slices);
-  ec_os_lo += eval_log_rpa_single_uks(dev, n, bm, d_pia_batch, d_pib_batch, vfac_lo, mr_beta, weights_b, use_f32,
+  ec_os_lo += eval_log_rpa_single_uks(dev, n, bm, d_pia_batch, d_pib_batch, vfac_lo, mr_beta, mr_eta, weights_b, use_f32,
                                       ozaki_slices);
 }
 
@@ -6118,7 +6205,8 @@ void build_v7_dyson_kernel_rks(const GtoDf& df_j, const double* d_co_full, int n
 DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full, int ncore, const double* cv,
                          int nvirt, const double* eps_o_act, const double* eps_v, const double* points, int npoints,
                          double omega_lo, double omega_hi, double sigma2, const double* omegas, const double* weights,
-                         int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut, int mr_mode) {
+                         int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut, int mr_mode, double mr_eta) {
+  require_mr_screening(mr_eta, mr_mode, omega_lo, omega_hi, sigma2, nomega);
   DysonV7Result res;
   const int nocc_act = nocc_full - ncore;
   if (nocc_act <= 0 || nvirt <= 0 || npoints <= 0 || nomega <= 0) return res;
@@ -6495,7 +6583,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
 
           if (do_mros_log_rpa) {
             const auto t_mr0 = Clock::now();
-            eval_mros_log_rpa_batch_rks_f32(dev, ne, bm, d_pi0_f, vfac_mr, vfac, mr_beta, weights + m0, res.ec_os_hi,
+            eval_mros_log_rpa_batch_rks_f32(dev, ne, bm, d_pi0_f, vfac_mr, vfac, mr_beta, mr_eta, weights + m0, res.ec_os_hi,
                                             res.ec_os_lo);
             dev.sync();
             t_ring_acc += elapsed_s(t_mr0);
@@ -6572,7 +6660,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
         } else if (do_mros_log_rpa) {
           dev.sync();
           const auto t_mr0 = Clock::now();
-          eval_mros_log_rpa_batch_rks(dev, ne, bm, d_pi0, vfac_mr, vfac, mr_beta, weights + m0, use_f32, ozaki_slices,
+          eval_mros_log_rpa_batch_rks(dev, ne, bm, d_pi0, vfac_mr, vfac, mr_beta, mr_eta, weights + m0, use_f32, ozaki_slices,
                                       res.ec_os_hi, res.ec_os_lo);
           dev.sync();
           t_ring_acc += elapsed_s(t_mr0);
@@ -6638,7 +6726,8 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                              const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
-                             int mr_mode, const double* s_ao, int sosex_mode) {
+                             int mr_mode, const double* s_ao, int sosex_mode, double mr_eta) {
+  require_mr_screening(mr_eta, mr_mode, omega_lo, omega_hi, sigma2, nomega);
   DysonV7Result res;
   const int na_act = nocca_full - ncore_a;
   const int nb_act = noccb_full - ncore_b;
@@ -6985,7 +7074,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
       } else if (do_mros_log_rpa) {
         dev.sync();
         const auto t_mr0 = Clock::now();
-        eval_mros_log_rpa_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, vfac, mr_beta, weights + m0, use_f32,
+        eval_mros_log_rpa_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, vfac, mr_beta, mr_eta, weights + m0, use_f32,
                                     ozaki_slices, res.ec_os_hi, res.ec_os_lo);
         dev.sync();
         t_ring_acc += elapsed_s(t_mr0);
@@ -7054,7 +7143,8 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
                           const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
                           const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                           const double* omegas, const double* weights, int nomega, int ozaki_slices, int fxc_mode,
-                          double pgg_rho_cut, int mr_mode) {
+                          double pgg_rho_cut, int mr_mode, double mr_eta) {
+  require_mr_screening(mr_eta, mr_mode, omega_lo, omega_hi, sigma2, nomega);
   DysonV7Result res;
   const int nocc_act = nocc_full - ncore;
   if (nocc_act <= 0 || nvirt <= 0 || npoints <= 0 || nomega <= 0) return res;
@@ -7271,7 +7361,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
       } else if (do_mros_log_rpa) {
         dev.sync();
         const auto t_mr0 = Clock::now();
-        eval_mros_log_rpa_batch_rks(dev, ne, bm, d_pi0_sub, vfac_mr, vfac, mr_beta, weights + m0, f32_flag,
+        eval_mros_log_rpa_batch_rks(dev, ne, bm, d_pi0_sub, vfac_mr, vfac, mr_beta, mr_eta, weights + m0, f32_flag,
                                     ozaki_slices, res.ec_os_hi, res.ec_os_lo);
         dev.sync();
         t_ring_acc += elapsed_s(t_mr0);
@@ -7383,7 +7473,8 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
                               const double* cv_b, int nvirtb, const double* eps_ob_act, const double* eps_vb,
                               const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                               const double* omegas, const double* weights, int nomega, int ozaki_slices, int fxc_mode,
-                              double pgg_rho_cut, int mr_mode, const double* s_ao, int sosex_mode) {
+                              double pgg_rho_cut, int mr_mode, const double* s_ao, int sosex_mode, double mr_eta) {
+  require_mr_screening(mr_eta, mr_mode, omega_lo, omega_hi, sigma2, nomega);
   DysonV7Result res;
   const int na_act = nocca_full - ncore_a;
   const int nb_act = noccb_full - ncore_b;
@@ -7730,7 +7821,7 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
       } else if (do_mros_log_rpa) {
         dev.sync();
         const auto t_mr0 = Clock::now();
-        eval_mros_log_rpa_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, vfac, mr_beta, weights + m0, f32_flag,
+        eval_mros_log_rpa_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, vfac, mr_beta, mr_eta, weights + m0, f32_flag,
                                     ozaki_slices, res.ec_os_hi, res.ec_os_lo);
         dev.sync();
         t_ring_acc += elapsed_s(t_mr0);
@@ -8619,6 +8710,177 @@ void pgg_grad_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const
   if (grad_atoms) dev.download(grad_atoms, d_gacc, static_cast<std::size_t>(3 * natm) * sizeof(double));
 }
 
+namespace {
+
+// A 32x32 pair panel is consumed twice: (B, D) on the i side and (B^T, -D^T)
+// on the j side, with B = c (p_i.p_j) and D_x = c (p1_ix.p_j - p_i.p1_jx).
+// Keep the panel on chip, writing one partial per output and opposing panel.
+// No transposed update on a diagonal tile: all ordered pairs are already present.
+constexpr int kPggSide = 32;
+constexpr i64 kPggPartialBudget = (48LL << 20) / sizeof(double);
+
+// Two directions, four channels, one FP64 partial per opposing panel.
+constexpr i64 pgg_partials(int width, int no) {
+  return 8LL * no * width * ((width + kPggSide - 1) / kPggSide);
+}
+
+template <class T>
+__device__ __forceinline__ void pgg_pair_panel(
+    int ni, int nj, int i0, int j0, int n, int no, double omega, const double* __restrict__ pts,
+    const T* __restrict__ p, const T* __restrict__ p1, const double* __restrict__ mij,
+    double* __restrict__ part, bool both, const double* __restrict__ lut, T coeff[][kPggSide][kPggSide]) {
+  constexpr int b = kPggSide;
+  const int lane = threadIdx.x % b, row = threadIdx.x / b;
+  const int li = blockIdx.x * b + lane;
+  const int gi = i0 + (li < ni ? li : 0);
+  const i64 stride = static_cast<i64>(no) * n;
+  // Each lane owns four pairs in one row. Neighbouring lanes share the j operands.
+  T g[4][4] = {};
+  for (int m = 0; m < no; ++m) {
+    const i64 im = gi + static_cast<i64>(m) * n;
+    const T a = p[im], ax = p1[im], ay = p1[im + stride], az = p1[im + 2 * stride];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int lj = blockIdx.y * b + row + 8 * t;
+      const i64 jm = j0 + (lj < nj ? lj : 0) + static_cast<i64>(m) * n;
+      const T v = p[jm];
+      g[t][0] += a * v;
+      g[t][1] += ax * v;
+      g[t][2] += ay * v;
+      g[t][3] += az * v;
+      g[t][1] -= a * p1[jm];
+      g[t][2] -= a * p1[jm + stride];
+      g[t][3] -= a * p1[jm + 2 * stride];
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int col = row + 8 * t;
+    const int lj = blockIdx.y * b + col;
+    double c = 0.0;
+    if (li < ni && lj < nj && g[t][0] * g[t][0] > 1e-15) {
+      const int gj = j0 + lj;
+      const double dx = pts[4LL * gi] - pts[4LL * gj];
+      const double dy = pts[4LL * gi + 1] - pts[4LL * gj + 1];
+      const double dz = pts[4LL * gi + 2] - pts[4LL * gj + 2];
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      const double u = omega * omega * r2;
+      double v;
+      if (u < 1e-4) {
+        // Keep the adjoint's cancellation-safe series, including coincident points.
+        double dv;
+        v_lr_and_dvr(r2, omega, v, dv);
+      } else {
+        v = u >= ErfDivRLut::kU64 ? copysign(rsqrt(r2), omega) : pgg_radial_lut(u, omega, lut);
+      }
+      c = -2.0 * (pts[4LL * gi + 3] * pts[4LL * gj + 3]) * mij[li + lj * ni] * v;
+    }
+#pragma unroll
+    for (int x = 0; x < 4; ++x) coeff[x][col][lane ^ col] = c * g[t][x];
+  }
+  __syncthreads();
+
+  for (int side = 0; side <= static_cast<int>(both); ++side) {
+    const int dest = side ? nj : ni;
+    const int out = (side ? blockIdx.y : blockIdx.x) * b + lane;
+    if (out >= dest) continue;
+    const int first = (side ? blockIdx.x : blockIdx.y) * b;
+    const int rem = (side ? ni : nj) - first;
+    const int off = side ? 4 * no * ni * gridDim.y : 0;
+    const int split = side ? blockIdx.x : blockIdx.y;
+    for (int m = row; m < no; m += 8) {
+      const i64 start = (side ? i0 : j0) + first + static_cast<i64>(m) * n;
+      T s0 = 0.0, sx = 0.0, sy = 0.0, sz = 0.0;
+#pragma unroll 4
+      for (int k = 0; k < b && k < rem; ++k) {
+        const int u = side ? lane : k, v = lane ^ k;
+        const T w = coeff[0][u][v], a = p[start + k];
+        const T signed_a = side ? -a : a;
+        s0 += w * a;
+        sx += w * p1[start + k];
+        sy += w * p1[start + k + stride];
+        sz += w * p1[start + k + 2 * stride];
+        sx += coeff[1][u][v] * signed_a;
+        sy += coeff[2][u][v] * signed_a;
+        sz += coeff[3][u][v] * signed_a;
+      }
+      double* dst = part + off + (split * 4 * no + m) * dest + out;
+      dst[0] = s0;
+      dst[no * dest] = sx;
+      dst[2 * no * dest] = sy;
+      dst[3 * no * dest] = sz;
+    }
+  }
+}
+
+template <bool Bulk>
+__global__ LDFT_HIP_BOUNDS(256) void pgg_pair_adjoint(
+    int ni, int nj, int i0, int j0, int n, int no, double omega, const double* pts, const double* p, const double* p1,
+    const double* mij, double* part, bool both, const double* lut, const float* pf) {
+  // XOR swizzle coalesces both directions without padding past 32 KiB.
+  constexpr int b = kPggSide;
+  __shared__ union {
+    double d[4][b][b];
+    float f[4][b][b];
+  } coeff;
+#if !defined(LDFT_HIP)
+  if constexpr (Bulk) {
+    // All four channels, including the transposed update, use one precision
+    // per panel. Protect the entire panel if any pair needs the small-u series.
+    const int li = blockIdx.x * b + threadIdx.x % b;
+    bool near_pair = false;
+    if (li < ni) {
+      const double* a = pts + 4LL * (i0 + li);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int lj = blockIdx.y * b + threadIdx.x / b + 8 * k;
+        if (lj < nj) {
+          const double* z = pts + 4LL * (j0 + lj);
+          const double dx = a[0] - z[0], dy = a[1] - z[1], dz = a[2] - z[2];
+          near_pair |= omega * omega * (dx * dx + dy * dy + dz * dz) < 1e-4;
+        }
+      }
+    }
+    if (!__syncthreads_or(near_pair)) {
+      pgg_pair_panel(ni, nj, i0, j0, n, no, omega, pts, pf, pf + static_cast<i64>(n) * no, mij, part, both, lut, coeff.f);
+      return;
+    }
+  }
+#endif
+  pgg_pair_panel(ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, coeff.d);
+}
+
+void pgg_fused_adjoint(Device& dev, int ni, int nj, int i0, int j0, int n, int no, double omega,
+                       const double* pts, const double* p, const double* p1, const double* mij,
+                       double* part, bool both, double* bar, double* bar1, const double* lut, const float* pf) {
+  const int nx = (ni + kPggSide - 1) / kPggSide, ny = (nj + kPggSide - 1) / kPggSide;
+  if (pf) {
+    pgg_pair_adjoint<true><<<dim3(nx, ny), 256, 0, dev.stream()>>>(
+        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, pf);
+  } else {
+    pgg_pair_adjoint<false><<<dim3(nx, ny), 256, 0, dev.stream()>>>(
+        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, nullptr);
+  }
+  LDFT_CUDA(gpuGetLastError());
+  // Fixed reduction order, with no atomics or per-tile host synchronization.
+  const int rows_i = 4 * no * ni;
+  parallel_for(dev, rows_i + (both ? 4 * no * nj : 0), [=] __device__(i64 idx) {
+    const bool trans = idx >= rows_i;
+    const int local = static_cast<int>(idx) - (trans ? rows_i : 0);
+    const int len = trans ? nj : ni;
+    const int col = local / len, point = local % len + (trans ? j0 : i0);
+    const double* src = part + (trans ? rows_i * ny : 0) + local;
+    double sum = 0.0;
+    for (int s = 0; s < (trans ? nx : ny); ++s) sum += src[s * 4 * no * len];
+    if (col < no)
+      bar[point + static_cast<i64>(col) * n] += sum;
+    else
+      bar1[point + static_cast<i64>(col - no) * n] += sum;
+  });
+}
+
+}  // namespace
+
 void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const double* c1_o, const double* ao_centers,
                  const double* points, int npoints, double omega_lo, int fxc_mode, double pgg_rho_cut,
                  bool current_mgga, const double* g_k_aux, double* v_pgg_0, double* v_pgg_1) {
@@ -8642,6 +8904,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   LDFT_REQUIRE(d_wt != nullptr, "pgg_nmr_rks: df_j must be built before calling pgg_nmr_rks");
   const i64 no_sz = static_cast<i64>(nao) * nocc_full;
   const bool need_mag = (v_pgg_1 != nullptr);
+  bool fused_mag = need_mag && nocc_full < 16;
 
   ArenaScope sc(dev.arena());
   auto& ar = dev.arena();
@@ -8657,11 +8920,11 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   double* d_pts_full = ar.alloc<double>(4LL * npoints);
   dev.upload(d_pts_full, points, static_cast<std::size_t>(4LL * npoints) * sizeof(double));
 
-  // Build exact eigen-factored projection of G_K = U_g diag(lam_g) U_g^T (ne x ne),
-  // keeping |lam_g| > 1e-11 * ||G_K||:
+  // Build the eigen-factored projection of G_K = U_g diag(lam_g) U_g^T (ne x ne),
+  // keeping |lam_g| > 1e-9 * ||G_K||:
   //   P_proj = W @ (U_g[:, keep] * sqrt(|lam_g[keep]|))  (nr x r_g),   s_g[k] = sign(lam_g[k]) in {+1, -1},
   // so M_ij = (chi_i W G_K W^T chi_j^T) = (A_i diag(s_g) A_j^T) with A = chi @ P_proj (1 buffer instead of 2,
-  // 2-4x smaller inner rank r_g << nr, strictly exact to < 1e-11).
+  // with inner rank r_g <= ne).
   int r_g = 0;
   std::vector<double> h_sg;
   double* d_pproj = nullptr;
@@ -8813,7 +9076,24 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       }
     }
   }
-  constexpr int kPggBlk = 1024;
+  const auto specified = [](const char* name) {
+    const char* value = std::getenv(name);
+    return value && *value;
+  };
+  const bool explicit_oz = specified("LOUPDFT_PGG_NMR_OZ") || specified("LOUPDFT_OZAKI_SLICES") ||
+                           specified("LOUPDFT_OZAKI");
+  bool wide = false;
+#if !defined(LDFT_HIP)
+  wide = !explicit_oz && !specified("LOUPDFT_GTO_GEMM_EMU") && need_mag && v_pgg_0 && !current_mgga &&
+         !is_full_pgg && !dev.row_split() && dev.fp64_ratio() >= 16 && nao <= 128 && ne <= 640 &&
+         npoints <= 36 * 1024 && nocc_full <= kPggValidatedOcc;
+#endif
+  // Shrink the spatial leaves rather than batch occupations: all occupations
+  // contribute to gamma before any adjoint channel can be accumulated.
+  int kPggBlk = 1024;
+  if (wide) {
+    while (pgg_partials(kPggBlk, nocc_full) > kPggPartialBudget) kPggBlk -= kPggSide;
+  }
   const auto pgg_tiles = sort_active_pgg_tiles(points, h_act, kPggBlk);
 
   int* d_act = ar.alloc<int>(n_act);
@@ -8888,21 +9168,101 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
 
   // 3. Pairwise tiled O(n_act^2) adjoint contraction for T^(0) (d_phi_tilde_bar) and T^(1B,x) (d_phi1_tilde_bar).
   //    Uses eigen-factored A = chi @ P_proj (1 single n_act x r_g buffer, M_ij = A_i diag(s_g) A_j^T),
-  //    6-slice Ozaki-I (~2e-13 exact) on M_ij, kPggBlk=1024 so nocc GEMMs engage Ozaki-I instead of 1:64 FP64,
-  //    and fused 3-direction [p1x, p1y, p1z] contraction for d_bphi.
+  //    6-slice Ozaki-I on M_ij and a fused 3-direction [p1x, p1y, p1z] contraction.
   double* d_phi_tilde_bar = ar.alloc_zero<double>(act_occ);
   double* d_phi1_tilde_bar = need_mag ? ar.alloc_zero<double>(3LL * act_occ) : nullptr;
   {
     ArenaScope sc_pair(ar);
     const int ntiles = static_cast<int>(pgg_tiles.size());
     const auto tile_skip = build_pgg_tile_gram_skip(dev, d_phi_tilde, n_act, nocc_full, pgg_tiles);
-    double* d_gam = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
-    double* d_mij = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
-    double* d_cmat = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
-    double* d_bphi = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
-    double* d_g1 = need_mag ? ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk) : nullptr;
+    const i64 panel = static_cast<i64>(kPggBlk) * kPggBlk;
+    double* d_mij = ar.alloc<double>(panel);
+    // Honour explicit Ozaki choices, including gemm_f64's fallback slice setting.
+    const bool keep_oz = fused_mag && 3 * nocc_full >= 16 && ozaki_enabled(dev) && explicit_oz;
+    i64 partials = 0;
+    bool bulk = false;
+    if (wide || fused_mag) {
+      // Bisection can produce leaves much narrower than the upper bound.
+      int longest = 0;
+      for (const auto& leaf : pgg_tiles) longest = std::max(longest, leaf.second - leaf.first);
+      partials = pgg_partials(longest, nocc_full);
+    }
+    if (wide) {
+      // Reserve the projected matrix, usual 128 MiB headroom, LUT and alignment.
+      const std::size_t free = ar.capacity() - ar.used();
+      const std::size_t bytes = (partials + static_cast<i64>(n_act + kPggBlk) * r_g) * sizeof(double) + (129ULL << 20);
+      fused_mag |= bytes < free;
+      const char* request = std::getenv("LOUPDFT_PGG_NMR_F32");
+      // Estimate directed pair work after point compaction. Below ~400M
+      // orbital products the savings are small relative to full-call noise.
+      const bool use_mixed = request ? std::strcmp(request, "1") == 0
+                                     : static_cast<i64>(n_act) * n_act * nocc_full >= 400'000'000;
+      bulk = use_mixed && bytes + 7LL * n_act * sizeof(double) + 4 * act_occ * sizeof(float) < free;
+    }
+    const bool need_panels = !fused_mag || keep_oz;
+    const i64 work_size = need_panels ? (need_mag ? 4 : 3) * panel : partials;
+    double* d_gam = ar.alloc<double>(work_size);
+    double* d_cmat = need_panels ? d_gam + panel : nullptr;
+    double* d_bphi = need_panels ? d_cmat + panel : nullptr;
+    double* d_g1 = need_panels && need_mag ? d_bphi + panel : nullptr;
     double* d_ai_s = ar.alloc<double>(static_cast<i64>(kPggBlk) * r_g);
-    int* d_any_act = ar.alloc<int>(1);
+    int* d_any_act = need_panels ? ar.alloc<int>(1) : nullptr;
+    double* d_lut = nullptr;
+    if (fused_mag) {
+      const auto& table = ErfDivRLut::instance().c64;
+      d_lut = ar.alloc<double>(table.size());
+      dev.upload(d_lut, table.data(), table.size() * sizeof(double));
+    }
+
+    double* pair_pts = d_pts_a;
+    double* phase = nullptr;
+    float* pf = nullptr;
+    if (bulk) {
+      std::vector<std::array<double, 3>> centers;
+      for (int mu = 0; mu < nao; ++mu) {
+        const auto* r = ao_centers + 3 * mu;
+        const std::array<double, 3> c{r[0], r[1], r[2]};
+        if (std::find(centers.begin(), centers.end(), c) == centers.end()) centers.push_back(c);
+      }
+      double3 mid = make_double3(0.0, 0.0, 0.0);
+      for (const auto& c : centers) {
+        mid.x += c[0];
+        mid.y += c[1];
+        mid.z += c[2];
+      }
+      mid.x /= centers.size();
+      mid.y /= centers.size();
+      mid.z /= centers.size();
+      pair_pts = ar.alloc<double>(4LL * n_act);
+      phase = ar.alloc<double>(3LL * n_act);
+      pf = ar.alloc<float>(4 * act_occ);
+      parallel_for(dev, n_act, [=] __device__(i64 g) {
+        pair_pts[4 * g] = d_pts_a[4 * g] - mid.x;
+        pair_pts[4 * g + 1] = d_pts_a[4 * g + 1] - mid.y;
+        pair_pts[4 * g + 2] = d_pts_a[4 * g + 2] - mid.z;
+        pair_pts[4 * g + 3] = d_pts_a[4 * g + 3];
+        // Remove the common local London phase before rounding. Substituting
+        // p1_i - l_i p_i in D_ij cancels the l_j term from B_ij p1_j,
+        // leaving T1_i - l_i T0_i. Restore the latter term in FP64 below.
+        double den = 0.0, num[3] = {};
+        for (int m = 0; m < nocc_full; ++m) {
+          const i64 i = g + m * n_act;
+          const double v = d_phi_tilde[i];
+          pf[i] = static_cast<float>(v);
+          den += v * v;
+          for (int x = 0; x < 3; ++x) num[x] += v * d_phi1_tilde[i + x * act_occ];
+        }
+        for (int x = 0; x < 3; ++x) {
+          const double l = den > 0.0 ? num[x] / den : 0.0;
+          phase[g + x * n_act] = l;
+          for (int m = 0; m < nocc_full; ++m) {
+            const i64 i = g + m * n_act, j = i + x * act_occ;
+            d_phi1_tilde[j] -= l * d_phi_tilde[i];
+            pf[act_occ + j] = static_cast<float>(d_phi1_tilde[j]);
+          }
+        }
+      });
+    }
 
     int pgg_oz = 6;
     if (const char* env_oz = std::getenv("LOUPDFT_PGG_NMR_OZ"); env_oz && *env_oz) {
@@ -8943,30 +9303,44 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       }
     };
 
+    int scaled_i0 = -1;
     auto process_tile_pair = [&](int i0, int ni, int gi_base, int n_si, const double* a_si, int j0, int nj,
-                                 int gj_base, int n_sj, const double* a_sj, bool diag_tile, bool sym_update) {
-      pgg_gemm('N', 'T', ni, nj, nocc_full, 1.0, d_phi_tilde + i0, n_act, d_phi_tilde + j0, n_act, 0.0, d_gam, ni);
+                                 int gj_base, int n_sj, const double* a_sj) {
+      // Both resident and streamed loops visit each unordered tile pair once.
+      const bool diag_tile = i0 == j0;
       const i64 n_elem = static_cast<i64>(ni) * nj;
+      const bool fused = fused_mag && !(keep_oz && ni >= 16 && nj >= 16 && n_elem * (3 * nocc_full) >= 16777216);
+      if (!fused) {
+        pgg_gemm('N', 'T', ni, nj, nocc_full, 1.0, d_phi_tilde + i0, n_act, d_phi_tilde + j0, n_act, 0.0, d_gam, ni);
+      }
       // Fast exact zero-tile skip: if max|g0_ij|^2 <= 1e-15 on this tile pair, skip M_ij and all 16 GEMMs!
-      if (!diag_tile) {
+      if (!fused && !diag_tile) {
         dev.zero(d_any_act, sizeof(int));
         int* act_flag = d_any_act;
-        parallel_for(dev, n_elem, [=] __device__(i64 idx) {
-          const double gv = d_gam[idx];
-          if (gv * gv > 1e-15) act_flag[0] = 1;
+        parallel_for(dev, (n_elem + 31) / 32 * 32, [=] __device__(i64 idx) {
+          const double gv = idx < n_elem ? d_gam[idx] : 0.0;
+          if (ballot32(gv * gv > 1e-15) && idx % 32 == 0) atomicExch(act_flag, 1);
         });
         int h_any = 0;
         dev.download(&h_any, d_any_act, sizeof(int));
         if (!h_any) return;
       }
-      const double* ai_src = a_si + (i0 - gi_base);
-      const i64 ni64 = ni, nsi64 = n_si;
-      parallel_for(dev, ni64 * r_g, [=] __device__(i64 idx) {
-        const i64 li = idx % ni64;
-        const i64 k = idx / ni64;
-        d_ai_s[idx] = ai_src[li + k * nsi64] * d_sg[k];
-      });
+      if (scaled_i0 != i0) {
+        const double* ai_src = a_si + (i0 - gi_base);
+        const i64 ni64 = ni, nsi64 = n_si;
+        parallel_for(dev, ni64 * r_g, [=] __device__(i64 idx) {
+          const i64 li = idx % ni64;
+          const i64 k = idx / ni64;
+          d_ai_s[idx] = ai_src[li + k * nsi64] * d_sg[k];
+        });
+        scaled_i0 = i0;
+      }
       pgg_gemm('N', 'T', ni, nj, r_g, 1.0, d_ai_s, ni, a_sj + (j0 - gj_base), n_sj, 0.0, d_mij, ni);
+      if (fused) {
+        pgg_fused_adjoint(dev, ni, nj, i0, j0, n_act, nocc_full, omega_lo, pair_pts, d_phi_tilde, d_phi1_tilde,
+                          d_mij, d_gam, !diag_tile, d_phi_tilde_bar, d_phi1_tilde_bar, d_lut, pf);
+        return;
+      }
       parallel_for(dev, n_elem, [=] __device__(i64 idx) {
         const int li = static_cast<int>(idx % ni);
         const int lj = static_cast<int>(idx / ni);
@@ -8992,7 +9366,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       });
       // 0th-order T^(0)
       pgg_gemm('N', 'N', ni, nocc_full, nj, 1.0, d_bphi, ni, d_phi_tilde + j0, n_act, 1.0, d_phi_tilde_bar + i0, n_act);
-      if (sym_update && !diag_tile) {
+      if (!diag_tile) {
         pgg_gemm('T', 'N', nj, nocc_full, ni, 1.0, d_bphi, ni, d_phi_tilde + i0, n_act, 1.0, d_phi_tilde_bar + j0,
                  n_act);
       }
@@ -9001,7 +9375,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
         // Fused 3-direction contraction for d_bphi @ [p1x, p1y, p1z] (contiguous n_act x 3*nocc_full!).
         pgg_gemm('N', 'N', ni, 3 * nocc_full, nj, +1.0, d_bphi, ni, d_phi1_tilde + j0, n_act, 1.0,
                  d_phi1_tilde_bar + i0, n_act);
-        if (sym_update && !diag_tile) {
+        if (!diag_tile) {
           pgg_gemm('T', 'N', nj, 3 * nocc_full, ni, +1.0, d_bphi, ni, d_phi1_tilde + i0, n_act, 1.0,
                    d_phi1_tilde_bar + j0, n_act);
         }
@@ -9013,7 +9387,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
           pgg_gemm('N', 'T', ni, nj, nocc_full, -1.0, p1x + i0, n_act, d_phi_tilde + j0, n_act, 1.0, d_g1, ni);
           parallel_for(dev, n_elem, [=] __device__(i64 idx) { d_g1[idx] = -d_cmat[idx] * d_g1[idx]; });
           pgg_gemm('N', 'N', ni, nocc_full, nj, +1.0, d_g1, ni, d_phi_tilde + j0, n_act, 1.0, t1x + i0, n_act);
-          if (sym_update && !diag_tile) {
+          if (!diag_tile) {
             // Note d_g1 is antisymmetric (B1_ji = -B1_ij) -> -1.0 on transpose!
             pgg_gemm('T', 'N', nj, nocc_full, ni, -1.0, d_g1, ni, d_phi_tilde + i0, n_act, 1.0, t1x + j0, n_act);
           }
@@ -9031,7 +9405,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
           if (tile_skip[static_cast<std::size_t>(ti) + static_cast<std::size_t>(tj) * ntiles]) continue;
           const int j0 = pgg_tiles[tj].first;
           const int nj = pgg_tiles[tj].second - j0;
-          process_tile_pair(i0, ni, 0, n_act, d_a_all, j0, nj, 0, n_act, d_a_all, ti == tj, /*sym_update=*/true);
+          process_tile_pair(i0, ni, 0, n_act, d_a_all, j0, nj, 0, n_act, d_a_all);
         }
       }
     } else {
@@ -9070,11 +9444,16 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
               if (tile_skip[static_cast<std::size_t>(ti) + static_cast<std::size_t>(tj) * ntiles]) continue;
               const int j0 = pgg_tiles[tj].first;
               const int nj = pgg_tiles[tj].second - j0;
-              process_tile_pair(i0, ni, gi0, n_si, d_a_si, j0, nj, gj0, n_sj, a_j, ti == tj, /*sym_update=*/true);
+              process_tile_pair(i0, ni, gi0, n_si, d_a_si, j0, nj, gj0, n_sj, a_j);
             }
           }
         }
       }
+    }
+    if (bulk) {
+      parallel_for(dev, 3 * act_occ, [=] __device__(i64 q) {
+        d_phi1_tilde_bar[q] += phase[q % n_act + (q / act_occ) * n_act] * d_phi_tilde_bar[q % act_occ];
+      });
     }
   }
 
@@ -9082,7 +9461,8 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   double* d_vpgg0 = v_pgg_0 ? ar.alloc_zero<double>(no_sz) : nullptr;
   double* d_vpgg1 = need_mag ? ar.alloc_zero<double>(3LL * no_sz) : nullptr;
   double* d_wr = need_mag ? ar.alloc_zero<double>(3LL * no_sz) : nullptr;
-  double* d_ug = need_mag ? ar.alloc_zero<double>(3LL * no_sz) : nullptr;
+  double* d_ug = need_mag && !fused_mag ? ar.alloc_zero<double>(3LL * no_sz) : nullptr;
+  double* d_proj = fused_mag ? ar.alloc<double>(4 * no_sz) : nullptr;
   {
     ArenaScope sc_ao(ar);
     const int blk = std::min(n_act, 1024);
@@ -9163,13 +9543,34 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
         }
       });
 
-      if (d_vpgg0) {
+      if (fused_mag) {
+        // Short output, long reduction: one CTA per (mu,m), accumulate W_r + U_g
+        // with the same AO values and S/G factors used for V0.
+        reduce_rows_k<4>(dev, no_sz, nb, [=] __device__(i64 out, i64 loc, double* acc) {
+          const double* a = d_ao4 + (out % nao) * ld4 + loc;
+          const double* f = d_ab4 + (out / nao) * ld4 + loc;
+          const double v = a[0] * f[0] + a[nb] * f[nb] + a[2 * nb] * f[2 * nb] + a[3 * nb] * f[3 * nb];
+          acc[0] += v;
+          for (int d = 0; d < 3; ++d)
+            acc[d + 1] += d_pts_a[4 * (g0 + loc) + d] * v + a[0] * f[(d + 1) * nb];
+        }, d_proj);
+        parallel_for(dev, no_sz, [=] __device__(i64 i) {
+          if (d_vpgg0) d_vpgg0[i] += d_proj[4 * i];
+          for (int d = 0; d < 3; ++d) d_wr[i + d * no_sz] += d_proj[4 * i + d + 1];
+        });
+      } else if (d_vpgg0) {
         gemm_f64(dev, 'T', 'N', nao, nocc_full, 4 * nb, 1.0, d_ao4, 4 * nb, d_ab4, 4 * nb, 1.0, d_vpgg0, nao);
       }
 
       if (need_mag) {
-        // W_r[a] += d_ao4^T @ (r_a * d_ab4) and U_g[d] += d_ao0^T @ G_{0, d}
-        for (int a = 0; a < 3; ++a) {
+        // Contract contiguous direction panels in native FP64, even when
+        // the merged product alone crosses the automatic Ozaki threshold.
+        if (fused_mag) {
+          gemm_batched(dev, 'N', 'N', 4 * nb, 3 * nocc_full, nao, 1.0, d_ao4, 4 * nb, 0, d_c0_r, nao, 0,
+                       0.0, d_mor4, 4 * nb, 0, 1);
+          gemm_batched(dev, 'N', 'N', 4 * nb, 3 * nocc_full, nao, 1.0, d_ao4, 4 * nb, 0, d_c1_o, nao, 0,
+                       0.0, d_moc1, 4 * nb, 0, 1);
+        } else for (int a = 0; a < 3; ++a) {
           parallel_for(dev, mo4_sz, [=] __device__(i64 idx) {
             const int row = static_cast<int>(idx % ld4);
             const int loc = row % nb;
@@ -9255,8 +9656,15 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
               dst[3LL * nb] = 2.0 * gbz * p1 + tau_bar * dp1[2] + cd[2] * p0;
             }
           });
-          gemm_f64(dev, 'T', 'N', nao, nocc_full, 4 * nb, 1.0, d_ao4, 4 * nb, d_ab_tmp, 4 * nb, 1.0,
-                   d_vpgg1 + x * no_sz, nao);
+          if (fused_mag) {
+            reduce_rows(dev, no_sz, ld4, [=] __device__(i64 out, i64 loc) {
+              return d_ao4[(out % nao) * ld4 + loc] * d_ab_tmp[(out / nao) * ld4 + loc];
+            }, d_proj);
+            parallel_for(dev, no_sz, [=] __device__(i64 i) { d_vpgg1[x * no_sz + i] += d_proj[i]; });
+          } else {
+            gemm_f64(dev, 'T', 'N', nao, nocc_full, 4 * nb, 1.0, d_ao4, 4 * nb, d_ab_tmp, 4 * nb, 1.0,
+                     d_vpgg1 + x * no_sz, nao);
+          }
         }
       }
     }
@@ -9273,8 +9681,8 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       const int z = (x + 2) % 3;
       const double ry = d_ao_r[3LL * mu + y];
       const double rz = d_ao_r[3LL * mu + z];
-      const double wz = d_wr[z * no_sz + rem] + d_ug[z * no_sz + rem];
-      const double wy = d_wr[y * no_sz + rem] + d_ug[y * no_sz + rem];
+      const double wz = d_wr[z * no_sz + rem] + (d_ug ? d_ug[z * no_sz + rem] : 0.0);
+      const double wy = d_wr[y * no_sz + rem] + (d_ug ? d_ug[y * no_sz + rem] : 0.0);
       d_vpgg1[idx] += 0.5 * (ry * wz - rz * wy);
     });
   }

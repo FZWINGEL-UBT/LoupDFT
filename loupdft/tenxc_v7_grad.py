@@ -42,7 +42,7 @@ from .gto import ThcFit, _opt_ptr, _ptr, build_thc_grid_with_meta
 from .gto_grad import _atom_of, _one_electron_and_nuc_grad, becke_radii_table
 from .tenxc import imaginary_freq_quadrature, num_core_orbitals
 from .tenxc_grad import _accum_fit_lagrangian_spin, _k_sym_dense, _pcg_single
-from .tenxc_v7 import _bind_v7_api, _check_v7, _thc_v7_corr_rks, _v7_corr_rks
+from .tenxc_v7 import _bind_v7_api, _check_v7, _screened_api, _thc_v7_corr_rks, _v7_corr_rks
 
 
 def _validate_v7_grad(tx) -> None:
@@ -254,9 +254,11 @@ def _v7_nmr_response_grad_rks(
     ozaki_slices: int = 0,
     mr_mode_int: int = 0,
     return_freq_derivs: bool = False,
+    mr_eta: float = 0.0,
 ):
     c_lib = _bind_v7_api(_raw_lib())
-    fn_v8 = getattr(c_lib, "ldft_gto_v8_nmr_response", None) if return_freq_derivs else None
+    fn_v8 = (_screened_api(c_lib, "ldft_gto_v8_nmr_response", mr_eta)
+             if return_freq_derivs or mr_eta != 0.0 else None)
     fn_ex = getattr(c_lib, "ldft_gto_v7_nmr_response_ex", None)
     fn = fn_ex if fn_ex is not None else getattr(c_lib, "ldft_gto_v7_nmr_response", None)
     if fn is None and fn_v8 is None:
@@ -280,8 +282,8 @@ def _v7_nmr_response_grad_rks(
     m_v_hi = np.zeros((naux, naux), dtype=np.float64)
     m_k_aux = np.zeros((naux, naux), dtype=np.float64)
     out_e = np.zeros(4, dtype=np.float64)
-    e_omega = np.zeros(int(om.size), dtype=np.float64) if fn_v8 is not None else None
-    de_dw = np.zeros(int(om.size), dtype=np.float64) if fn_v8 is not None else None
+    e_omega = np.zeros(int(om.size), dtype=np.float64) if return_freq_derivs and fn_v8 is not None else None
+    de_dw = np.zeros(int(om.size), dtype=np.float64) if return_freq_derivs and fn_v8 is not None else None
 
     if fn_v8 is not None:
         rc = fn_v8(
@@ -452,10 +454,12 @@ def _thc_v7_response_grad_rks(
     ao_atom: np.ndarray | None = None,
     need_grad: bool = True,
     return_freq_derivs: bool = False,
+    mr_eta: float = 0.0,
 ):
     """Smooth C^inf AO-LS-THC TenXC v7 analytic nuclear-gradient response (Song & Martinez, JCP 147, 161723 (2017))."""
     c_lib = _bind_v7_api(_raw_lib())
-    fn_v8 = getattr(c_lib, "ldft_gto_v8_thc_response_rks", None) if return_freq_derivs else None
+    fn_v8 = (_screened_api(c_lib, "ldft_gto_v8_thc_response_rks", mr_eta)
+             if return_freq_derivs or mr_eta != 0.0 else None)
     fn = fn_v8 if fn_v8 is not None else getattr(c_lib, "ldft_gto_thc_v7_response_rks", None)
     if fn is None:
         raise NotImplementedError(
@@ -502,8 +506,8 @@ def _thc_v7_response_grad_rks(
         natm = 0
         grad_df_ao = grad_df_aux = grad_thc_atoms = None
     out_e = np.zeros(4, dtype=np.float64)
-    e_omega = np.zeros(int(om.size), dtype=np.float64) if fn_v8 is not None else None
-    de_dw = np.zeros(int(om.size), dtype=np.float64) if fn_v8 is not None else None
+    e_omega = np.zeros(int(om.size), dtype=np.float64) if return_freq_derivs and fn_v8 is not None else None
+    de_dw = np.zeros(int(om.size), dtype=np.float64) if return_freq_derivs and fn_v8 is not None else None
 
     call_args = [
         fit_j._h,
@@ -776,6 +780,7 @@ def _quad_endpoint_derivs_rks(
                     fxc_mode=tx.fxc_mode if do_dyson else -1,
                     pgg_rho_cut=tx.pgg_rho_cut,
                     mr_mode_int=mr_mode_int if do_mros_ring else 0,
+                    mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros_ring else 0.0,
                 )
                 e_val = float(res["ec_dyson"]) if do_dyson else 0.0
                 if do_mros_ring:
@@ -803,6 +808,7 @@ def _quad_endpoint_derivs_rks(
                 include_mros=do_mros_ring,
                 ozaki_slices=0,
                 mr_mode_int=mr_mode_int if do_mros_ring else 0,
+                mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros_ring else 0.0,
                 need_grad=False,
             )
             e_val = float(out_e[0]) if do_dyson else 0.0
@@ -827,6 +833,7 @@ def _quad_endpoint_derivs_rks(
                 fxc_mode=tx.fxc_mode if do_dyson else -1,
                 pgg_rho_cut=tx.pgg_rho_cut,
                 mr_mode_int=mr_mode_int if do_mros_ring else 0,
+                mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros_ring else 0.0,
             )
             e_val = float(res["ec_dyson"]) if do_dyson else 0.0
             if do_mros_ring:
@@ -855,6 +862,7 @@ def _quad_endpoint_derivs_rks(
             include_mros=do_mros_ring,
             ozaki_slices=0,
             mr_mode_int=mr_mode_int if do_mros_ring else 0,
+            mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros_ring else 0.0,
         )
         e_val = float(out_e[0]) if do_dyson else 0.0
         if do_mros_ring:
@@ -875,7 +883,7 @@ def nuc_grad_scf(tx, *, timings: dict | None = None, return_mm: bool = False):
     ao_atom = _atom_of(mol)
     aux_j_atom = _atom_of(tx.auxmol_j)
     aux_x_atom = _atom_of(tx.auxmol_x)
-    a_sr = float(tx.a_sr)
+    a_sr = tx._k_j_scale
     w_klr = 1.0 - a_sr
     xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
     xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
@@ -922,7 +930,7 @@ def nuc_grad_scf(tx, *, timings: dict | None = None, return_mm: bool = False):
             tx.fit_j,
             ca,
             cb,
-            x_scale=w_klr,
+            x_scale=1.0 - tx.a_sr,
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
@@ -960,7 +968,7 @@ def nuc_grad_scf(tx, *, timings: dict | None = None, return_mm: bool = False):
         _, gxc = _xc_grad_v7_rks(
             tx.fit_j,
             x,
-            x_scale=w_klr,
+            x_scale=1.0 - tx.a_sr,
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
@@ -1106,7 +1114,7 @@ def nuc_grad_correlated(
     dm0 = x_rks @ x_rks.T
     dme_scf = (co * (2.0 * eo)) @ co.T
 
-    a_sr = float(tx.a_sr)
+    a_sr = tx._k_j_scale
     w_klr = 1.0 - a_sr
     xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
     xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
@@ -1188,6 +1196,7 @@ def nuc_grad_correlated(
                 include_mros=do_mros,
                 ozaki_slices=0,
                 mr_mode_int=mr_mode_int,
+                mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros else 0.0,
                 thc_owner=thc_owner,
                 thc_vol=thc_vol,
                 atoms=mol.atom_coords(),
@@ -1241,6 +1250,7 @@ def nuc_grad_correlated(
             include_mros=do_mros,
             ozaki_slices=0,
             mr_mode_int=mr_mode_int if do_mros else 0,
+            mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros else 0.0,
             return_freq_derivs=True,
         )
         if do_dyson or do_mros_ring:
@@ -1345,7 +1355,7 @@ def nuc_grad_correlated(
         h = 1.0e-6 / norm
         return _fxc_apply_v7_rks(
             fit_j,
-            x_scale=w_klr,
+            x_scale=1.0 - tx.a_sr,
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
@@ -1362,7 +1372,7 @@ def nuc_grad_correlated(
         h = 1.0e-6 / norm
         return _fxc_apply_v7_rks(
             fit_j,
-            x_scale=w_klr,
+            x_scale=1.0 - tx.a_sr,
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
@@ -1506,7 +1516,7 @@ def nuc_grad_correlated(
         fit_j,
         x_rks,
         d_corr,
-        x_scale=w_klr,
+        x_scale=1.0 - tx.a_sr,
         c_scale=1.0,
         omega_x=tx.omega_x,
         omega_lo=tx.omega_lo,

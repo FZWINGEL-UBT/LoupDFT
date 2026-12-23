@@ -10,6 +10,8 @@
 // - Dunlap, Connolly & Sabin, J. Chem. Phys. 71, 3396 (1979) (Coulomb-metric RI projection).
 #pragma once
 
+#include <cmath>
+
 #include "operators/gto_df.hpp"
 #include "operators/gto_thc.hpp"
 
@@ -28,6 +30,16 @@ enum MrCorrMode : int {
   kMrRingDiff = 3,   // TenXC v7.2 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
   kMrLogRpa = 4,     // TenXC v8: strictly-concave cross-spin Log-RPA OS-MR diff (sigma2 carries mr_beta > 0)
 };
+
+// t = beta*x/2 (x = total RKS eigenvalue or twice the UKS singular value).
+// Return the dimensionless integrand; multiply by 2/beta^2 after summation.
+inline double mr_log_integrand(double t, double eta) {
+  if (t <= 0.0) return 0.0;
+  const double base = t < 1.e-4 ? -t * t * (0.5 - t * (1.0 / 3.0 - t * (0.25 - 0.2 * t)))
+                               : std::log1p(t) - t;
+  const double q = t / (1.0 + t);
+  return base + (2.0 * eta * t) * q * q * q;
+}
 
 // TenXC v8 open-shell unpaired-spin LR-AC-SOSEX modes (exact 0.0 on RKS, 1e, and He2+; strictly O(N^3)).
 enum SosexV8Mode : int {
@@ -150,7 +162,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
                          int nvirt, const double* eps_o_act, const double* eps_v, const double* points, int npoints,
                          double omega_lo, double omega_hi, double sigma2, const double* omegas, const double* weights,
                          int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6,
-                         int mr_mode = kMrLegacy);
+                         int mr_mode = kMrLegacy, double mr_eta = 0.0);
 
 // Unrestricted spin-polarized UKS fused TenXC v7 post-SCF correlation (either spin channel may have 0 occupieds,
 // e.g. 1-electron H / H2+ has noccb_full == 0 and gives exact 0.0 for both ec_dyson and ec_mr_os).
@@ -161,7 +173,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg,
                              double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy, const double* s_ao = nullptr,
-                             int sosex_mode = kSosexNone);
+                             int sosex_mode = kSosexNone, double mr_eta = 0.0);
 
 // Strict O(N^3), O(N^2)-VRAM AO-LS-THC TenXC v7 post-SCF correlation (RKS & UKS) reusing thc_j built on fit_j:
 //   - Never allocates the O(N^3) B^J_{P, ia} tensor.
@@ -172,7 +184,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
                           const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
                           const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                           const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
-                          int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy);
+                          int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy, double mr_eta = 0.0);
 
 DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const double* co_a_full, int nocca_full,
                               int ncore_a, const double* cv_a, int nvirta, const double* eps_oa_act,
@@ -181,6 +193,6 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
                               const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
                               const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
                               int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6, int mr_mode = kMrLegacy,
-                              const double* s_ao = nullptr, int sosex_mode = kSosexNone);
+                              const double* s_ao = nullptr, int sosex_mode = kSosexNone, double mr_eta = 0.0);
 
 }  // namespace ldft::gto

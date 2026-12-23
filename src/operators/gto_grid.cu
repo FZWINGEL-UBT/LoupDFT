@@ -33,6 +33,46 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
+bool v8_response(const GtoXc& xc) {
+  return xc.kind == kGtoSrR2ScanItyhV7 && xc.mr_mode_xc == kV72MrLogRpa;
+}
+
+// RKS response: Phi D (NN) or Phi^T W (TN). In auto mode INT8 slice
+// staging dominates if either the active AO or right panel is narrow,
+// especially for long TN reductions. Keep the wide-panel Ozaki path.
+bool response_dgemm(const GtoXc& xc, bool tn, int width) {
+  if (!v8_response(xc) || width > (tn ? 128 : 80)) return false;
+  const char* mode = std::getenv("LOUPDFT_OZAKI");
+  return !mode || !*mode || std::atoi(mode) < 0;
+}
+
+void response_gemm(Device& dev, const GtoXc& xc, char op, int na, int rows, const double* a, int lda,
+                   const double* b, int ldb, double beta, double* c, int cols = 0) {
+  const bool tn = op == 'T';
+  const int m = tn ? na : rows, k = tn ? rows : na, n = cols ? cols : na;
+  if (response_dgemm(xc, tn, std::min(na, n))) {
+    gemm_batched(dev, op, 'N', m, n, k, 1.0, a, lda, 0, b, ldb, 0, beta, c, m, 0, 1);
+    return;
+  }
+  gemm(dev, op, 'N', m, n, k, 1.0, a, lda, b, ldb, beta, c, m);
+}
+
+// The two FP64 potential evaluations per point are independent. At the
+// default 4096 points, 256-thread blocks leave only 16 SMs doing this work.
+// Spread the same point kernel over more SMs without changing its arithmetic.
+template <class F>
+void response_points(const Device& dev, const GtoXc& xc, int n, F f) {
+#if !defined(LDFT_HIP)
+  if (v8_response(xc) && n > 0) {
+    constexpr int bs = 32;
+    ldft::detail::pf_kernel<F><<<(n + bs - 1LL) / bs, bs, 0, dev.stream()>>>(n, f);
+    LDFT_CUDA(gpuGetLastError());
+    return;
+  }
+#endif
+  parallel_for(dev, n, f);
+}
+
 #if !defined(LDFT_HIP)
 // L2-resident batched INT8 Ozaki contraction C (+)= A^T B (for both V_0 = phi_0^T W and fused
 // V_tau = sum_{a=1}^3 phi_a^T diag(q) phi_a without materializing W_tau).
@@ -334,9 +374,68 @@ __global__ __launch_bounds__(128) void tau_product(int n, int na, const double* 
   }
 }
 
+#if !defined(LDFT_HIP)
+// First moments M_a = G^T diag(q r_a) G of the signed tau product.
+// Reuse each gradient tile for all three axes. Only (R_i - R_j) x M_ij
+// enters the magnetic field, so single-centre tiles need no products.
+__global__ __launch_bounds__(64) void tau_moments(int n, int na, const double* phi, const double* weight,
+                                                 const double* pts, const int* ids, const double* centres,
+                                                 double* partial) {
+  const int br = 16 * blockIdx.x, bc = 16 * blockIdx.y;
+  if (br < bc) return;
+  const int t = threadIdx.x, i = t % 16, j = t / 16, r = t % 8, c = t / 8;
+  const double* ref = centres + 3LL * ids[bc];
+  const double* rr = br + i < na ? centres + 3LL * ids[br + i] : ref;
+  const double* rc = bc + i < na ? centres + 3LL * ids[bc + i] : ref;
+  const bool one = __syncthreads_and(rr[0] == ref[0] && rr[1] == ref[1] && rr[2] == ref[2] &&
+                                    rc[0] == ref[0] && rc[1] == ref[1] && rc[2] == ref[2]);
+  __shared__ double a[16][16], b[16][16], w[3][16];
+  double acc[3][2][2] = {};
+  if (!one) {
+    for (int off = blockIdx.z * 16; off < 3 * n; off += gridDim.z * 16) {
+      const int g = off + i;
+      if (j < 3) w[j][i] = g < 3 * n ? pts[4LL * (g % n) + j] * weight[g % n] : 0.;
+#pragma unroll
+      for (int q = 0; q < 16; q += 4) {
+        const int row = br + j + q, col = bc + j + q;
+        a[i][j + q] = g < 3 * n && row < na ? phi[row * 4LL * n + n + g] : 0.;
+        b[i][j + q] = g < 3 * n && col < na ? phi[col * 4LL * n + n + g] : 0.;
+      }
+      __syncthreads();
+#pragma unroll 4
+      for (int k = 0; k < 16; ++k) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+#pragma unroll
+          for (int v = 0; v < 2; ++v) {
+            const double wb = w[d][k] * b[k][c + 8 * v];
+            acc[d][0][v] += a[k][r] * wb;
+            acc[d][1][v] += a[k][r + 8] * wb;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    const int row = br + r + 8 * u;
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+      const int col = bc + c + 8 * v;
+      if (row < na && col <= row) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d)
+          partial[row + i64(na) * (col + na * (d + 3 * blockIdx.z))] = acc[d][u][v];
+      }
+    }
+  }
+}
+#endif
+
 // energy density per volume and its derivatives by rho, sigma = |grad rho|^2, and tau (closed shell)
 __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, double& e, double& vr, double& vs,
-                               double& vt) {
+                               double& vt, bool response = false) {
   e = vr = vs = vt = 0.0;
   if (rho <= 1e-25) return;
   if (sigma < 0.0) sigma = 0.0;
@@ -389,8 +488,9 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
     xcg_sr_r2scan_c_v6(rho, sigma, tau, xc.omega, SrCorrMode::kDrpaDamp, ec, dc, sc, tc);
   } else if (xc.kind == kGtoSrR2ScanItyhV7) {
     const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
-    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
-    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc, xc.mr_mode_xc, xc.mr_beta);
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx, response);
+    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc,
+                        xc.mr_mode_xc, xc.mr_beta, xc.mr_eta, response);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
@@ -400,7 +500,7 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   // (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)).
   if (xc.kind == kGtoSrR2ScanItyhV7 && xc.x_sr2_scale != 0.0 && xc.omega_x2 > 0.0) {
     double ex2 = 0.0, dx2 = 0.0, sx2 = 0.0, tx2 = 0.0;
-    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega_x2, ex2, dx2, sx2, tx2);
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega_x2, ex2, dx2, sx2, tx2, response);
     e += xc.x_sr2_scale * ex2;
     vr += xc.x_sr2_scale * dx2;
     vs += xc.x_sr2_scale * sx2;
@@ -500,7 +600,7 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
     } else if (xc.kind == kGtoSrR2ScanItyhV7) {
       const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
       xcg_sr_r2scan_c_v7_uks(ra, rb, st, ta + tb, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dca, dcb, dsc, dtc,
-                             xc.mr_mode_xc, xc.mr_beta);
+                             xc.mr_mode_xc, xc.mr_beta, xc.mr_eta);
     }
   }
 
@@ -839,6 +939,33 @@ std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const 
   }
   return nodes;
 }
+
+namespace {
+struct FxcCoefficientCast {
+  const double* src;
+  float* dst;
+  __device__ void operator()(i64 i) const { dst[i] = static_cast<float>(src[i]); }
+};
+}  // namespace
+
+// One dense FP32 AO panel and its occupied projection for the inner PCG only.
+// Not a tail loan: exact K/J and FD applications share the arena between corrections.
+struct GtoGrid::FxcInner {
+  int occ = 0;
+  double *ref = nullptr, *hessian = nullptr, *work = nullptr;
+  float *phi = nullptr, *py = nullptr, *px = nullptr, *coeff = nullptr;
+
+  ~FxcInner() {
+    if (ref) (void)gpuFree(ref);
+  }
+
+  void project(Device& dev, const double* x, float* dst, int rows, int nao) const {
+    const i64 count = i64(nao) * occ;
+    dev.upload(work, x, count * sizeof(double));
+    parallel_for(dev, count, FxcCoefficientCast{work, coeff});
+    gemm_batched(dev, 'N', 'N', rows, occ, nao, 1.f, phi, rows, 0, coeff, nao, 0, 0.f, dst, rows, 0, 1);
+  }
+};
 
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
                  const std::vector<double>& coefs, const double* c2s, int nao,
@@ -2011,8 +2138,9 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   // with q = 1/4 w v_tau (stored in pv[4n..5n)):
   //   V_tau^(1),x_rq = [(R_r - R_q) x M_rq]_x + (A^x_rq - A^x_qr),
   // where M^a_rq = int q r_a (grad phi_r . grad phi_q) (symmetric, accumulated directly into C_a so T^a adds 2 M^a),
-  // and A^x_rq = int q [(r - R_q) x grad phi_r]_x phi_q = L^x_rq - (R_q,y - r0_y) D^z_rq + (R_q,z - r0_z) D^y_rq
-  // (centroid-shifted by r0 = R_0 to avoid floating-point cancellation under large global translations).
+  // and A^x_rq = int q [(r - R_q) x grad phi_r]_x phi_q. Evaluate angular momentum about the differentiated
+  // AO's own centre R_r instead. The omitted term in A - A^T is (R_r - R_q) x int q grad(phi_r phi_q):
+  // add 2 q grad phi to the existing C_a right factor, since assembly multiplies C_a + C_a^T by 1/2.
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc_giao");
@@ -2033,7 +2161,6 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   double* w3 = mgga ? ar.alloc<double>(3LL * nb * nm) : nullptr;
   double* qphi0 = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
   double* lbuf = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
-  double* acc_d = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
   double* acc_l = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
   const double* R = centres_;
   const bool fixed_workspace = !ozaki_enabled(dev_);
@@ -2049,6 +2176,19 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     const double* ph = phi;
     const double* vv = pv;
     const double* pts = points_ + 4LL * chunks_[c].p0;
+    // Keep Ozaki for wide panels. On weak-FP64 CUDA devices split the
+    // long TN reduction into the existing w3 scratch: splits * na <= n.
+    int splits = 0;
+#if !defined(LDFT_HIP)
+    if (mgga && response_dgemm(xc, true, na) && n >= 4 * na && dev_.fp64_ratio() >= 16 &&
+        !dev_.gemm_emulation_mode()) {
+      splits = std::min(n / na, 24);
+      const dim3 grid((na + 15) / 16, (na + 15) / 16, splits);
+      tau_moments<<<grid, 64, 0, dev_.stream()>>>(n, na, phi, vv + 4LL * n, pts, act_ao_ + chunks_[c].a0, R, w3);
+      LDFT_CUDA(gpuGetLastError());
+      pt.mark("tau_moments");
+    }
+#endif
     for (int a = 0; a < 3; ++a) {
       // Form the common potential and its first moment in one pass over Phi.
       matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
@@ -2062,10 +2202,19 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
           weight = w[i];
         }
         lhs[i] = pts[4 * g + a] * weight + 0.5 * vv[(a + 1) * n + g] * pm[g];
+        if (mgga) lhs[i] += 2.0 * vv[4LL * n + g] * pm[(a + 1) * n + g];
       });
       pt.mark("lhs");
-      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
-      if (mgga) {
+      response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub);
+      if (splits) {
+        // Only M is symmetric; the preceding density/gradient product is not.
+        parallel_for(dev_, i64(na) * na, [=] __device__(i64 i) {
+          const i64 r = i % na, q = i / na, rc = r >= q ? i : r * na + q;
+          double s = 0.;
+          for (int k = 0; k < splits; ++k) s += w3[rc + i64(na) * na * (a + 3 * k)];
+          sub[i] += s;
+        });
+      } else if (mgga) {
         const i64 n3 = 3LL * n;
         double* ww3 = w3;
         parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
@@ -2073,8 +2222,8 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
           const i64 g = k % n;
           ww3[i] = pts[4 * g + a] * vv[4LL * n + g] * ph[m * ld + n + k];
         });
-        gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
-             static_cast<int>(n3), 1.0, sub, na);
+        response_gemm(dev_, xc, 'T', na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
+                      static_cast<int>(n3), 1.0, sub);
       }
       pt.mark("gemm");
       scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
@@ -2086,20 +2235,18 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
         const i64 g = i % n, m = i / n;
         qp[i] = vv[4LL * n + g] * ph[m * ld + g];
       });
-      for (int b = 0; b < 3; ++b) {
-        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + static_cast<i64>(b + 1) * n, static_cast<int>(ld), qphi0, n, 0.0,
-             sub, na);
-        scatter_add(c, sub, acc_d + static_cast<i64>(b) * nn);
-      }
+      const int* ids = act_ao_ + chunks_[c].a0;
       double* lb = lbuf;
       for (int x = 0; x < 3; ++x) {
         const int y = (x + 1) % 3, z = (x + 2) % 3;
         parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
           const i64 g = i % n, m = i / n;
           const double* pm = ph + m * ld;
-          lb[i] = (pts[4 * g + y] - R[y]) * pm[(z + 1) * n + g] - (pts[4 * g + z] - R[z]) * pm[(y + 1) * n + g];
+          const double* origin = R + 3LL * ids[m];
+          lb[i] = (pts[4 * g + y] - origin[y]) * pm[(z + 1) * n + g] -
+                  (pts[4 * g + z] - origin[z]) * pm[(y + 1) * n + g];
         });
-        gemm(dev_, 'T', 'N', na, na, n, 1.0, lbuf, n, qphi0, n, 0.0, sub, na);
+        response_gemm(dev_, xc, 'T', na, n, lbuf, n, qphi0, n, 0.0, sub);
         scatter_add(c, sub, acc_l + static_cast<i64>(x) * nn);
       }
     }
@@ -2113,7 +2260,6 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     t[i] = s;
     t[k * nn + q + r * static_cast<i64>(nao)] = s;
   });
-  const double* ad = acc_d;
   const double* al = acc_l;
   parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {  // column-major: element (r, q) of block k at r + q nao
     const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
@@ -2124,11 +2270,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     if (mgga) {
       const i64 jt = q + r * static_cast<i64>(nao);
       const double* Lx = al + k * nn;
-      const double* Dy = ad + y * nn;
-      const double* Dz = ad + z * nn;
-      const double a_rq = Lx[j] - (R[3 * q + y] - R[y]) * Dz[j] + (R[3 * q + z] - R[z]) * Dy[j];
-      const double a_qr = Lx[jt] - (R[3 * r + y] - R[y]) * Dz[jt] + (R[3 * r + z] - R[z]) * Dy[jt];
-      val += a_rq - a_qr;
+      val += Lx[j] - Lx[jt];
     }
     v[i] = val;
   });
@@ -2721,6 +2863,7 @@ void GtoGrid::vxc_current_kernel(int spin, const double* xf, int ncol, const dou
 }
 
 void GtoGrid::fxc_set_ref(const double* x0, int ncol0) {
+  fxc_inner_.reset();
   const std::size_t bytes = static_cast<std::size_t>(5LL * std::max(npoints_, 1)) * sizeof(double);
   if (!fxc_rg0_) LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&fxc_rg0_), bytes));
   dev_.zero(fxc_rg0_, bytes);
@@ -2759,6 +2902,160 @@ void GtoGrid::fxc_set_ref(const double* x0, int ncol0) {
       rg[4LL * n + g] = tau;
     });
   }
+}
+
+bool GtoGrid::fxc_inner_configure(const GtoXc& xc, const double* co, int occ) {
+  fxc_inner_.reset();
+  if (!occ) return false;
+  LDFT_REQUIRE(co && occ > 0 && occ <= nao_ && fxc_rg0_, "gto: invalid occupied fxc reference");
+  if (!v8_response(xc) || xc.x_sr2_scale != 0.0 || npoints_ <= 0) return false;
+
+  // Cap the temporary cache and leave room for other fits. The six-point
+  // potential workspace becomes the host transfer buffer once H is packed.
+  const int n = npoints_, nao = nao_;
+  constexpr std::size_t gib = 1ULL << 30;
+  if (i64(nao) * occ > 18LL * n || 31LL * n * sizeof(double) > gib) return false;
+  const int rows = 4 * n;
+  const auto floats = std::size_t(rows) * (nao + 2LL * occ) + i64(nao) * occ;
+  const std::size_t bytes = 31LL * n * sizeof(double) + floats * sizeof(float);
+  if (bytes > gib) return false;
+  std::size_t available, total;
+  LDFT_CUDA(gpuMemGetInfo(&available, &total));
+  if (bytes + std::max(total / 10, gib) > available) return false;
+  auto cache = std::make_unique<FxcInner>();
+  auto alloc = gpuMalloc(reinterpret_cast<void**>(&cache->ref), bytes);
+  if (alloc == gpuErrorMemoryAllocation) {
+    (void)gpuGetLastError();
+    return false;
+  }
+  LDFT_CUDA(alloc);
+  cache->occ = occ;
+  double* ref = cache->ref;
+  double* H = cache->hessian = ref + 6LL * n;
+  double* fd = cache->work = H + 7LL * n;
+  float* panel = cache->phi = reinterpret_cast<float*>(fd + 18LL * n);
+  cache->py = panel + i64(rows) * nao;
+  cache->px = cache->py + i64(rows) * occ;
+  cache->coeff = cache->px + i64(rows) * occ;
+
+  auto& ar = dev_.arena();
+  ArenaScope scope(ar);
+  double* scratch = ar.alloc<double>(4LL * block_ * nact_max_);
+  if (std::any_of(chunks_.begin(), chunks_.end(), [nao](const auto& ch) { return ch.na != nao; }))
+    dev_.zero(panel, i64(rows) * nao * sizeof(float));
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const auto& ch = chunks_[c];
+    const int m = ch.n, off = ch.p0;
+    const double* r0 = fxc_rg0_ + 5LL * off;
+    const double* pts = points_ + 4LL * off;
+    parallel_for(dev_, m, [=] __device__(i64 g) {
+      for (int j = 0; j < 5; ++j) ref[g + off + j * n] = r0[g + j * m];
+      ref[g + off + 5 * n] = pts[4 * g + 3];
+    });
+    if (!ch.na) continue;
+    const double* raw = ao(c, scratch, false);
+    const int* ids = act_ao_ + ch.a0;
+    parallel_for(dev_, i64(m) * ch.na, [=] __device__(i64 i) {
+      const i64 g = i % m, a = i / m;
+      float* dst = panel + g + off + i64(ids[a]) * rows;
+      for (int j = 0; j < 4; ++j) dst[j * n] = static_cast<float>(raw[g + (4 * a + j) * m]);
+    });
+  }
+
+  // Local Hessian in (rho, sigma, tau) from six independent potential
+  // evaluations, including the same response continuation as the outer FD.
+  // Drop the dilute tail only in this preconditioner; clip sigma at zero.
+  parallel_for(dev_, 6LL * n, [=] __device__(i64 idx) {
+    const int i = idx % n, lane = idx / n;
+    double r = ref[i], t = ref[i + 4 * n];
+    if (r <= 1e-18) return;
+    const double gx = ref[i + n], gy = ref[i + 2 * n], gz = ref[i + 3 * n];
+    double s = gx * gx + gy * gy + gz * gz;
+    const double scale = r * cbrt(r) * cbrt(r);
+    const double step = 2.e-5 * (lane < 2 ? r : lane < 4 ? fmax(s, r * scale) : fmax(t, scale));
+    const double d = (lane & 1) ? -step : step;
+    if (lane < 2) r += d;
+    else if (lane < 4) s = fmax(0., s + d);
+    else t += d;
+    double e, xr, xs, xt, cr, cs, ct;
+    xcg_sr_r2scan_x_ityh(r, s, t, xc.omega, e, xr, xs, xt, true);
+    xcg_sr_r2scan_c_v7(r, s, t, xc.omega_c_lo, xc.omega_c_hi, xc.c_mr_os, e, cr, cs, ct,
+                       kV72MrLogRpa, xc.mr_beta, 0., true);
+    fd[idx] = xc.x_scale * xr + xc.c_scale * cr;
+    fd[idx + 6 * n] = xc.x_scale * xs + xc.c_scale * cs;
+    fd[idx + 12 * n] = xc.x_scale * xt + xc.c_scale * ct;
+  });
+  parallel_for(dev_, n, [=] __device__(i64 i) {
+    const double r = ref[i], gx = ref[i + n], gy = ref[i + 2 * n], gz = ref[i + 3 * n], t = ref[i + 4 * n];
+    if (r <= 1e-18) {
+      for (int j = 0; j < 7; ++j) H[i + j * n] = 0.;
+      return;
+    }
+    const double s = gx * gx + gy * gy + gz * gz, scale = r * cbrt(r) * cbrt(r);
+    const double ds = 2.e-5 * fmax(s, r * scale);
+    const double step[3] = {4.e-5 * r, ds + fmin(s, ds), 4.e-5 * fmax(t, scale)};
+    double mat[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) mat[j] = (fd[i + 2 * j * n] - fd[i + (2 * j + 1) * n]) / step[j % 3];
+    const double w = ref[i + 5 * n];
+    H[i] = w * mat[0];
+    H[i + n] = w * .5 * (mat[1] + mat[3]);
+    H[i + 2 * n] = w * .5 * (mat[2] + mat[6]);
+    H[i + 3 * n] = w * mat[4];
+    H[i + 4 * n] = w * .5 * (mat[5] + mat[7]);
+    H[i + 5 * n] = w * mat[8];
+    H[i + 6 * n] = w * (fd[i + 6 * n] + fd[i + 7 * n]);  // 2 w v_sigma from the gradient chain rule
+  });
+  cache->project(dev_, co, cache->py, rows, nao);
+  fxc_inner_ = std::move(cache);
+  return true;
+}
+
+void GtoGrid::fxc_inner_apply(const double* dx, int occ, double* v) {
+  LDFT_REQUIRE(fxc_inner_ && occ == fxc_inner_->occ && dx && v, "gto: missing or mismatched fxc inner reference");
+  const auto& cache = *fxc_inner_;
+  const int n = npoints_, rows = 4 * n;
+  cache.project(dev_, dx, cache.px, rows, nao_);
+  float* x = cache.px;
+  const float* y = cache.py;
+  const double* H = cache.hessian;
+  const double* ref = cache.ref;
+  parallel_for(dev_, n, [=] __device__(i64 i) {
+    double dr = 0., dgx = 0., dgy = 0., dgz = 0., dt = 0.;
+    for (int k = 0; k < occ; ++k) {
+      const float* p = x + i + k * rows;
+      const float* q = y + i + k * rows;
+      const double a = p[0], b = p[n], c = p[2 * n], d = p[3 * n];
+      const double a0 = q[0], b0 = q[n], c0 = q[2 * n], d0 = q[3 * n];
+      dr += 2 * a * a0;
+      dgx += 2 * (a * b0 + b * a0);
+      dgy += 2 * (a * c0 + c * a0);
+      dgz += 2 * (a * d0 + d * a0);
+      dt += b * b0 + c * c0 + d * d0;
+    }
+    const double gx = ref[i + n], gy = ref[i + 2 * n], gz = ref[i + 3 * n];
+    const double ds = 2 * (gx * dgx + gy * dgy + gz * dgz);
+    const double vr = H[i] * dr + H[i + n] * ds + H[i + 2 * n] * dt;
+    const double vs = 2 * (H[i + n] * dr + H[i + 3 * n] * ds + H[i + 4 * n] * dt);
+    const double vt = .5 * (H[i + 2 * n] * dr + H[i + 4 * n] * ds + H[i + 5 * n] * dt);
+    const double vx = vs * gx + H[i + 6 * n] * dgx;
+    const double vy = vs * gy + H[i + 6 * n] * dgy;
+    const double vz = vs * gz + H[i + 6 * n] * dgz;
+    for (int k = 0; k < occ; ++k) {
+      float* p = x + i + k * rows;
+      const float* q = y + i + k * rows;
+      p[0] = vr * q[0] + vx * q[n] + vy * q[2 * n] + vz * q[3 * n];
+      p[n] = vx * q[0] + vt * q[n];
+      p[2 * n] = vy * q[0] + vt * q[2 * n];
+      p[3 * n] = vz * q[0] + vt * q[3 * n];
+    }
+  });
+  gemm_batched(dev_, 'T', 'N', nao_, occ, rows, 1.f, cache.phi, rows, 0, x, rows, 0, 0.f, cache.coeff, nao_, 0, 1);
+  const i64 count = i64(nao_) * occ;
+  double* buf = cache.work;
+  const float* coeff = cache.coeff;
+  parallel_for(dev_, count, [=] __device__(i64 i) { buf[i] = coeff[i]; });
+  dev_.download(v, buf, count * sizeof(double));
 }
 
 void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int ncol_d, double h, double* v,
@@ -2847,8 +3144,8 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
         const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
         const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
         double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
-        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
-        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp, true);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm, true);
         const double wg = pts[4 * g + 3];
         vv[g] = inv2h * wg * (vrp - vrm);
         vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
@@ -2886,11 +3183,10 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
         const i64 r = i % na, q = i / na;
         ms[i] = dx[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
       });
-      gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf,
-           static_cast<int>(ld));
+      response_gemm(dev_, xc, 'N', na, static_cast<int>(ld), phi, static_cast<int>(ld), msub, na, 0.0, qbuf);
       const double* ph = phi;
       const double* qb = qbuf;
-      parallel_for(dev_, n, [=] __device__(i64 g) {
+      response_points(dev_, xc, n, [=] __device__(i64 g) {
         double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
         for (int m = 0; m < na; ++m) {
           const double* pm = ph + m * ld;
@@ -2907,8 +3203,8 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
         const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
         const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
         double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
-        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
-        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp, true);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm, true);
         const double wg = pts[4 * g + 3];
         vv[g] = inv2h * wg * (vrp - vrm);
         vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
@@ -2923,7 +3219,7 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
       dense_proj_f64(dev_, static_cast<int>(ld), na, 2 * ncol_d, phi, xs, pxy);
       const double* pxd = px;
       const double* pyd = py;
-      parallel_for(dev_, n, [=] __device__(i64 g) {
+      response_points(dev_, xc, n, [=] __device__(i64 g) {
         double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
         for (int k = 0; k < ncol_d; ++k) {
           const double* xk = pxd + k * ld;
@@ -2943,8 +3239,8 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
         const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
         const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
         double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
-        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
-        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp, true);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm, true);
         const double wg = pts[4 * g + 3];
         vv[g] = inv2h * wg * (vrp - vrm);
         vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
@@ -2993,7 +3289,7 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
       const double* pm = ph + m * ld;
       ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
     });
-    gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), w, n, 0.0, sub);
     if (mgga) {
       if (stack_tau) {
         const i64 n3 = 3LL * n;
@@ -3003,8 +3299,8 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
           const i64 g = k % n;
           ww3[i] = vv[4LL * n + g] * ph[m * ld + n + k];
         });
-        gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
-             static_cast<int>(n3), 1.0, sub, na);
+        response_gemm(dev_, xc, 'T', na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
+                      static_cast<int>(n3), 1.0, sub);
       } else {
         for (int a = 1; a <= 3; ++a) {
           const i64 off = static_cast<i64>(a) * n;
@@ -3012,7 +3308,7 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
             const i64 g = i % n, m = i / n;
             ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
           });
-          gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
+          response_gemm(dev_, xc, 'T', na, n, phi + off, static_cast<int>(ld), w, n, 1.0, sub);
         }
       }
     }
@@ -3025,6 +3321,145 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
       v[i] = a[i] + a[r * nao + c];
     });
   }
+}
+
+namespace {
+// Same full-density FD for the square and right-projected magnetic adjoints.
+void fxc_dm_points(Device& dev, const GtoXc& xc, int n, int na, int nao, const int* ids, const double* pts,
+                   const double* rg0, const double* dm, double h, const double* phi, double* sub, double* q, double* v) {
+  const int ld = 4 * n;
+  parallel_for(dev, i64(na) * na, [=] __device__(i64 i) {
+    sub[i] = dm[ids[i % na] + i64(nao) * ids[i / na]];
+  });
+  response_gemm(dev, xc, 'N', na, ld, phi, ld, sub, na, 0., q);
+  const bool mgga = is_gto_mgga(xc.kind);
+  const double inv2h = .5 / h;
+  response_points(dev, xc, n, [=] __device__(i64 g) {
+    double dr = 0., dgx = 0., dgy = 0., dgz = 0., dt = 0.;
+    for (int m = 0; m < na; ++m) {
+      const double* pm = phi + i64(m) * ld + g;
+      const double* qm = q + i64(m) * ld + g;
+      dr += pm[0] * qm[0];
+      dgx += 2. * pm[n] * qm[0];
+      dgy += 2. * pm[2 * n] * qm[0];
+      dgz += 2. * pm[3 * n] * qm[0];
+      if (mgga) dt += .5 * (pm[n] * qm[n] + pm[2 * n] * qm[2 * n] + pm[3 * n] * qm[3 * n]);
+    }
+    const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
+    const double t0 = mgga ? rg0[4LL * n + g] : 0.;
+    const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
+    const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
+    double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+    xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp, true);
+    xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm, true);
+    const double wg = pts[4 * g + 3];
+    v[g] = inv2h * wg * (vrp - vrm);
+    v[n + g] = inv2h * 2. * wg * (vsp * gxp - vsm * gxm);
+    v[2 * n + g] = inv2h * 2. * wg * (vsp * gyp - vsm * gym);
+    v[3 * n + g] = inv2h * 2. * wg * (vsp * gzp - vsm * gzm);
+    if (mgga) v[4LL * n + g] = inv2h * .25 * wg * (vtp - vtm);
+  });
+}
+
+// M maps (phi, grad phi) to the symmetric scalar adjoint, i.e. both
+// halves of the square update. v[4*n] = w delta(v_tau)/4.
+__device__ inline void fxc_contract(double* out, int n, const double* v, double p, double x, double y, double z) {
+  const double tau = 2. * v[4 * n];
+  out[0] = v[0] * p + v[n] * x + v[2 * n] * y + v[3 * n] * z;
+  out[n] = v[n] * p + tau * x;
+  out[2 * n] = v[2 * n] * p + tau * y;
+  out[3 * n] = v[3 * n] * p + tau * z;
+}
+}  // namespace
+
+bool GtoGrid::fxc_project(const GtoXc& xc, const double* dm, const double* right, int occ, bool magnetic,
+                          double h, double* v) {
+  LDFT_REQUIRE(fxc_rg0_ && v8_response(xc) && h > 0. && occ > 0 && occ <= nao_ && dm && right && v,
+               "gto: invalid projected v8 fxc action");
+  const int nao = nao_, nb = block_, nm = nact_max_;
+  const int nw = magnetic ? 7 * occ : occ;   // Co, Co1, R Co
+  const int ny = magnetic ? 10 * occ : occ;  // scalar, magnetic, row-centre coefficients
+  const int nc = magnetic ? 4 * occ : occ;
+  const auto* R = centres_;
+  auto& ar = dev_.arena();
+  ArenaScope scope(ar);
+  const i64 scratch = i64(nao) * (nao + nc + nw) + i64(nm) * (nm + ny)
+                    + i64(nb) * (4 * nm + 4 * std::max(nm, nw) + 5 + 4 * ny);
+  if (scratch * sizeof(double) + 4096 > ar.capacity() - ar.used()) return false;
+  auto* delta = ar.alloc<double>(i64(nao) * nao);
+  auto* co = ar.alloc<double>(i64(nao) * nc);
+  dev_.upload(delta, dm, i64(nao) * nao * sizeof(double));
+  dev_.upload(co, right, i64(nao) * nc * sizeof(double));
+  auto* result = ar.alloc_zero<double>(i64(nao) * nw);
+  auto* phi_s = ar.alloc<double>(4LL * nb * nm);
+  auto* sub = ar.alloc<double>(i64(nm) * nm);
+  auto* q = ar.alloc<double>(4LL * nb * std::max(nm, nw));
+  auto* pv = ar.alloc<double>(5LL * nb);
+  auto* xs = ar.alloc<double>(i64(nm) * ny);
+  auto* panel = ar.alloc<double>(4LL * nb * ny);
+  const bool fixed_workspace = !ozaki_enabled(dev_);
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na, ld = 4 * n;
+    if (!na) continue;
+    const double* phi = ao(c, phi_s, fixed_workspace);
+    const int* ids = act_ao_ + chunks_[c].a0;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    fxc_dm_points(dev_, xc, n, na, nao, ids, pts, fxc_rg0_ + 5LL * chunks_[c].p0, delta, h, phi, sub, q, pv);
+    // The common origin R* cancels in Ri-Rj; shift the angular terms
+    // consistently but leave the absolute London phase coordinate r intact.
+    parallel_for(dev_, i64(na) * nw, [=] __device__(i64 i) {
+      const int j = ids[i % na], k = i / na;
+      xs[i] = k < nc ? co[j + nao * k] : co[j + nao * (k % occ)] * (R[3 * j + k / occ - 4] - R[k / occ - 4]);
+    });
+    response_gemm(dev_, xc, 'N', na, ld, phi, ld, xs, na, 0., q, nw);
+    parallel_for(dev_, i64(n) * occ, [=] __device__(i64 i) {
+      const int g = i % n, k = i / n;
+      const i64 stride = i64(ld) * occ;
+      const double* d = pv + g;
+      const double* p = q + i64(k) * ld + g;
+      double* w = panel + i64(k) * ld + g;
+      fxc_contract(w, n, d, p[0], p[n], p[2 * n], p[3 * n]);
+      if (!magnetic) return;
+      const double* r = pts + 4 * g;
+      const double t = d[4 * n];
+      // A1_ij = (Ri-Rj) x [r A0_ij + v_grad phi_i phi_j]/2
+      //       + t [(r-Rj) x grad_i phi_j - (r-Ri) x grad_j phi_i].
+      // Accumulate Rj before Phi^T, Ri after it, preserving antisymmetry.
+      for (int a = 0; a < 3; ++a) {
+        const int y = (a + 1) % 3, z = (a + 2) % 3;
+        const double* ca = p + (1 + a) * stride;
+        fxc_contract(w + (1 + a) * stride, n, d, ca[0], ca[n], ca[2 * n], ca[3 * n]);
+        double* row = w + (7 + a) * stride;
+        for (int b = 0; b < 4; ++b) row[b * n] = .5 * r[a] * w[b * n];
+        row[0] += .5 * d[(a + 1) * n] * p[0] + t * p[(a + 1) * n];
+        const double* py = p + (4 + y) * stride;
+        const double* pz = p + (4 + z) * stride;
+        double* u = w + (4 + a) * stride;
+        double col[4];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) col[b] = .5 * (r[y] * pz[b * n] - r[z] * py[b * n]);
+        fxc_contract(u, n, d, col[0], col[1], col[2], col[3]);
+        const double sy = r[y] - R[y], sz = r[z] - R[z];
+        u[0] += .5 * (d[(y + 1) * n] * pz[0] - d[(z + 1) * n] * py[0])
+              - t * (sy * p[(z + 1) * n] - sz * p[(y + 1) * n]);
+        u[(y + 1) * n] -= t * (sz * p[0] - pz[0]);
+        u[(z + 1) * n] += t * (sy * p[0] - py[0]);
+      }
+    });
+    response_gemm(dev_, xc, 'T', na, ld, phi, ld, panel, ld, 0., xs, ny);
+    parallel_for(dev_, i64(na) * nw, [=] __device__(i64 i) {
+      const int m = i % na, k = i / na, j = ids[m];
+      double value = xs[i];
+      if (k >= nc) {
+        const int a = k / occ - 4, y = (a + 1) % 3, z = (a + 2) % 3;
+        value += (R[3 * j + y] - R[y]) * xs[m + na * ((7 + z) * occ + k % occ)]
+               - (R[3 * j + z] - R[z]) * xs[m + na * ((7 + y) * occ + k % occ)];
+      }
+      result[j + nao * k] += value;
+    });
+  }
+  dev_.download(v, result, i64(nao) * nw * sizeof(double));
+  return true;
 }
 
 void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v) {
@@ -3051,10 +3486,8 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
   double* w3 = mgga ? ar.alloc<double>(3LL * nb * nm) : nullptr;
   double* qphi0 = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
   double* lbuf = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
-  double* acc_d = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
   double* acc_l = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
   const double* R = centres_;
-  const double inv2h = 0.5 / h;
   const bool fixed_workspace = !ozaki_enabled(dev_);
 
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
@@ -3062,45 +3495,11 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     const double* phi = ao(c, phi_s, fixed_workspace);
-    const int* ao_idx = act_ao_ + chunks_[c].a0;
-    double* ms = msub;
-    parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
-      const i64 r = i % na, q = i / na;
-      ms[i] = dm_delta[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
-    });
-    gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf,
-         static_cast<int>(ld));
-    const double* rg0 = fxc_rg0_ + 5LL * chunks_[c].p0;
     const double* pts = points_ + 4LL * chunks_[c].p0;
+    fxc_dm_points(dev_, xc, n, na, nao, act_ao_ + chunks_[c].a0, pts, fxc_rg0_ + 5LL * chunks_[c].p0,
+                  dm_delta, h, phi, msub, qbuf, pv);
     const double* ph = phi;
-    const double* qb = qbuf;
-    double* vv = pv;
-    parallel_for(dev_, n, [=] __device__(i64 g) {
-      double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
-      for (int m = 0; m < na; ++m) {
-        const double* pm = ph + m * ld;
-        const double* qm = qb + m * ld;
-        const double q0 = qm[g];
-        dr += pm[g] * q0;
-        dgx += 2.0 * pm[n + g] * q0;
-        dgy += 2.0 * pm[2 * n + g] * q0;
-        dgz += 2.0 * pm[3 * n + g] * q0;
-        if (mgga) dt += 0.5 * (pm[n + g] * qm[n + g] + pm[2 * n + g] * qm[2 * n + g] + pm[3 * n + g] * qm[3 * n + g]);
-      }
-      const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
-      const double t0 = mgga ? rg0[4LL * n + g] : 0.0;
-      const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
-      const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
-      double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
-      xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
-      xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
-      const double wg = pts[4 * g + 3];
-      vv[g] = inv2h * wg * (vrp - vrm);
-      vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
-      vv[2 * n + g] = inv2h * 2.0 * wg * (vsp * gyp - vsm * gym);
-      vv[3 * n + g] = inv2h * 2.0 * wg * (vsp * gzp - vsm * gzm);
-      if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
-    });
+    const double* vv = pv;
     double* ww = w;
     parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
       const i64 g = i % n, m = i / n;
@@ -3112,8 +3511,10 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
       parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
         const i64 g = i % n, m = i / n;
         L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
+        // Same AO-centred decomposition as vxc_giao, with the directional potential.
+        if (mgga) L[i] += 2.0 * vv[4LL * n + g] * ph[m * ld + (a + 1) * n + g];
       });
-      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+      response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub);
       if (mgga) {
         const i64 n3 = 3LL * n;
         double* ww3 = w3;
@@ -3122,8 +3523,8 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
           const i64 g = k % n;
           ww3[i] = pts[4 * g + a] * vv[4LL * n + g] * ph[m * ld + n + k];
         });
-        gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
-             static_cast<int>(n3), 1.0, sub, na);
+        response_gemm(dev_, xc, 'T', na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
+                      static_cast<int>(n3), 1.0, sub);
       }
       scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
     }
@@ -3133,20 +3534,18 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
         const i64 g = i % n, m = i / n;
         qp[i] = vv[4LL * n + g] * ph[m * ld + g];
       });
-      for (int b = 0; b < 3; ++b) {
-        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + static_cast<i64>(b + 1) * n, static_cast<int>(ld), qphi0, n, 0.0,
-             sub, na);
-        scatter_add(c, sub, acc_d + static_cast<i64>(b) * nn);
-      }
+      const int* ids = act_ao_ + chunks_[c].a0;
       double* lb = lbuf;
       for (int x = 0; x < 3; ++x) {
         const int y = (x + 1) % 3, z = (x + 2) % 3;
         parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
           const i64 g = i % n, m = i / n;
           const double* pm = ph + m * ld;
-          lb[i] = (pts[4 * g + y] - R[y]) * pm[(z + 1) * n + g] - (pts[4 * g + z] - R[z]) * pm[(y + 1) * n + g];
+          const double* origin = R + 3LL * ids[m];
+          lb[i] = (pts[4 * g + y] - origin[y]) * pm[(z + 1) * n + g] -
+                  (pts[4 * g + z] - origin[z]) * pm[(y + 1) * n + g];
         });
-        gemm(dev_, 'T', 'N', na, na, n, 1.0, lbuf, n, qphi0, n, 0.0, sub, na);
+        response_gemm(dev_, xc, 'T', na, n, lbuf, n, qphi0, n, 0.0, sub);
         scatter_add(c, sub, acc_l + static_cast<i64>(x) * nn);
       }
     }
@@ -3159,7 +3558,6 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
     t[i] = s;
     t[k * nn + q + r * static_cast<i64>(nao)] = s;
   });
-  const double* ad = acc_d;
   const double* al = acc_l;
   parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
     const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
@@ -3170,11 +3568,7 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
     if (mgga) {
       const i64 jt = q + r * static_cast<i64>(nao);
       const double* Lx = al + k * nn;
-      const double* Dy = ad + y * nn;
-      const double* Dz = ad + z * nn;
-      const double a_rq = Lx[j] - (R[3 * q + y] - R[y]) * Dz[j] + (R[3 * q + z] - R[z]) * Dy[j];
-      const double a_qr = Lx[jt] - (R[3 * r + y] - R[y]) * Dz[jt] + (R[3 * r + z] - R[z]) * Dy[jt];
-      val += a_rq - a_qr;
+      val += Lx[j] - Lx[jt];
     }
     v[i] = val;
   });
@@ -3240,8 +3634,8 @@ void GtoGrid::xc_pot_and_deriv(int c, const GtoXc& xc, const double* phi, const 
     const double gpx = g0x + hl * dgx, gpy = g0y + hl * dgy, gpz = g0z + hl * dgz;
     const double gmx = g0x - hl * dgx, gmy = g0y - hl * dgy, gmz = g0z - hl * dgz;
     double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
-    xc_eval(xc, r0 + hl * dr, gpx * gpx + gpy * gpy + gpz * gpz, t0 + hl * dt, ep, vrp, vsp, vtp);
-    xc_eval(xc, r0 - hl * dr, gmx * gmx + gmy * gmy + gmz * gmz, t0 - hl * dt, em, vrm, vsm, vtm);
+    xc_eval(xc, r0 + hl * dr, gpx * gpx + gpy * gpy + gpz * gpz, t0 + hl * dt, ep, vrp, vsp, vtp, true);
+    xc_eval(xc, r0 - hl * dr, gmx * gmx + gmy * gmy + gmz * gmz, t0 - hl * dt, em, vrm, vsm, vtm, true);
     const double inv2h = 0.5 / hl;
     pvd[g] = inv2h * w * (vrp - vrm);
     pvd[n + g] = inv2h * 2.0 * w * (vsp * gpx - vsm * gmx);

@@ -423,7 +423,7 @@ class DensityFit:
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
                  _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None,
-                 _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None):
+                 _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None, _exchange=None):
         import ctypes
 
         from ._lib import check, lib
@@ -432,6 +432,13 @@ class DensityFit:
         self.mol, self.auxmol, self.omega = mol, auxmol, float(omega)
         self.gpus = parse_gpus(gpus)
         distributed = len(self.gpus) > 1
+        self.exchange_stats = None
+        if _exchange is not None:
+            full, a, tol, cutoff = _exchange
+            if (distributed or full.mol is not mol or full.auxmol is not auxmol
+                    or not full._in_core_df or not full._h):
+                raise ValueError("combined exchange requires a resident single-GPU common Coulomb fit")
+            self._exchange_j = full
         # Stand-alone auto is exact. Only NativeRKS can supply an eligible profile.
         if fit_method is None:
             fit_method = os.environ.get("LOUPDFT_GTO_FIT", "dense")
@@ -647,6 +654,26 @@ class DensityFit:
         if unpack_override is not None:
             os.environ["LOUPDFT_GTO_UNPACK_MB"] = unpack_override
         try:
+            if _exchange is not None:
+                values = np.empty(10)
+                check(lib().ldft_gto_build_exchange(self._h, full._h, ctypes.c_double(a),
+                                                     ctypes.c_double(cutoff), ctypes.c_double(tol), _ptr(values)))
+                primary, rank, full_rank = map(int, values[:3])
+                self.naux = primary + rank
+                self.exchange_stats = dict(
+                    primary_rank=primary, residual_rank=rank, residual_full_rank=full_rank,
+                    discarded_fraction=float(values[3]), residual_trace=float(values[4]),
+                    discarded_trace=float(values[5]), discarded_spectral_norm=float(values[6]),
+                    discarded_frobenius_norm=float(values[7]), discarded_pair_rms=float(values[7]) / n**2,
+                    factor_bytes=int(values[8]), derivative_map_bytes=int(values[9]),
+                    retained_j_bytes=full.sparse_bytes, total_factor_bytes=full.sparse_bytes + int(values[8]),
+                    # The rank-matched baseline uses the same common-shell LR support.
+                    # Legacy lr_compress=0 additionally stores zero-padded LR columns.
+                    baseline_factor_bytes=8 * np_res * (primary + full_rank),
+                    unpruned_split_factor_bytes=16 * np_res * primary,
+                    exchange_residual_tol=tol, lr_metric_cutoff=cutoff,
+                )
+                built = True
             if device_factor:
                 # Shielding consumes the device factor, not the host metric.
                 # Only defer when regenerating it fits inside one planned FP64
@@ -971,6 +998,18 @@ class DensityFit:
             c_lib._ldft_v8_xc_bound = True
         check(fn(self._h, float(x_sr2_scale), float(omega_x2), int(mr_mode_xc), float(mr_beta)))
 
+    def set_v9_xc(self, x_sr2_scale, omega_x2, mr_eta):
+        """Use the TenXC v9 matched complement on all grid calls for this fit."""
+        import ctypes
+        from ._lib import check, lib
+        fn = getattr(lib(), "ldft_gto_set_v9_xc", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_set_v9_xc is not compiled in this libloupdft.so")
+        if fn.argtypes is None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_double]
+            fn.restype = ctypes.c_int
+        check(fn(self._h, float(x_sr2_scale), float(omega_x2), float(mr_eta)))
+
     def set_j_mode(self, mode):
         """LDF direct J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J."""
         from ._lib import check, lib
@@ -1269,7 +1308,9 @@ class DensityFit:
         xf = np.asfortranarray(x, float)
         pcf = None if p_corr is None else np.asfortranarray(p_corr, float)
         ho = np.zeros((3, self.nao))
-        ha = np.zeros((3, self.naux))
+        if self.exchange_stats is not None and (not self._exchange_j._h or j_scale != 0.0 or hyb != 1.0):
+            raise ValueError("combined exchange needs a live Coulomb fit and unit K only")
+        ha = np.zeros((3, self.naux_raw))
         if j_scale == 1.0 and pcf is None:
             check(lib().ldft_gto_grad_jk(self._h, _ptr(xf), xf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
         else:
@@ -1282,6 +1323,15 @@ class DensityFit:
         import ctypes
 
         from ._lib import check, lib
+        if self.exchange_stats is not None:
+            ho = np.zeros((self.nao, 3))
+            ha = np.zeros((self.naux_raw, 3))
+            for c, pc in ((ca, pa_corr), (cb, pb_corr)):
+                if c.shape[1]:
+                    go, ga = self.grad_jk(c, hyb, j_scale=j_scale, p_corr=pc)
+                    ho += 2.0 * go
+                    ha += 2.0 * ga
+            return ho, ha
         caf = np.asfortranarray(ca, float)
         cbf = np.asfortranarray(cb, float)
         dmf = None if dm_tot is None else np.asfortranarray(dm_tot, float)
@@ -1747,24 +1797,31 @@ class DensityFit:
         owners = np.repeat(self.mol._bas[:, ATOM_OF], np.diff(self.mol.ao_loc_nr()))
         return self.mol.atom_coords()[owners]
 
-    def _giao_probes(self):
-        import ctypes
-        from pyscf.gto.mole import PTR_RINV_ZETA
+    def _giao_probes(self, probes):
+        if probes is None:
+            import ctypes
+            from pyscf.gto.mole import PTR_RINV_ZETA
 
-        xyz = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
-        zeta = ctypes.c_double(self.mol._env[PTR_RINV_ZETA])
+            xyz = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
+            zeta = ctypes.c_double(self.mol._env[PTR_RINV_ZETA])
+        else:
+            from .tenxc_v9_magnetic import MagneticProbes
+
+            if not isinstance(probes, MagneticProbes):
+                raise TypeError("probes must be MagneticProbes (bohr)")
+            xyz, zeta = probes.centres, _ptr(probes.zeta)
         return xyz, zeta, np.empty((len(xyz), 2, 3, 3))
 
-    def giao_nuclei(self, dm, d1):
-        """Diamagnetic and paramagnetic shielding tensors in atomic units, one pair per atom."""
+    def giao_nuclei(self, dm, d1, *, probes=None):
+        """Dia and para tensors (au) at nuclei, or at MagneticProbes, using the same AO densities."""
         from ._lib import check, lib
 
         if np.shape(dm) != (self.nao, self.nao) or np.shape(d1) != (3, self.nao, self.nao):
             raise ValueError("GIAO needs an AO density and three AO response matrices")
-        xyz, zeta, out = self._giao_probes()
-        check(lib().ldft_gto_giao_nuclei(self._h, len(xyz), _ptr(xyz), zeta,
-                                         _ptr(np.ascontiguousarray(dm, dtype=float)),
-                                         _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
+        xyz, zeta, out = self._giao_probes(probes)
+        contract = lib().ldft_gto_giao_nuclei if probes is None else lib().ldft_gto_giao_probes
+        check(contract(self._h, len(xyz), _ptr(xyz), zeta, _ptr(np.ascontiguousarray(dm, dtype=float)),
+                       _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
         return out[:, 0], out[:, 1]
 
     def _giao_jk_project(self, co, dm, hybrid):
@@ -1832,7 +1889,8 @@ class DensityFit:
         vj, vk = self._giao_jk_raw(mocc, dm, cache_right, c_ext_far=c_ext_far, need_j=need_j, need_k=need_k)
         return (np.negative(vj, order="C") if need_j else None, np.negative(vk, order="C") if need_k else None)
 
-    def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx, *, left=None, timings=None):
+    def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx, *, left=None, timings=None,
+              probes=None, loop=None):
         """Device CG with cached occupied right factor. With left = -Co S1_oo, return
         (dia, para) instead of U and keep the response on the device."""
         from ctypes import byref, c_double, c_int
@@ -1849,19 +1907,31 @@ class DensityFit:
         args = (self._h, no, _ptr(c), _ptr(e), _ptr(b), c_double(hybrid), c_double(tol),
                 max_cycle, int(single), int(cosx))
         if left is None:
+            if loop is not None or probes is not None:
+                raise ValueError("Magnetic probes and loops require the GIAO occupied response")
             u = np.empty_like(b)
             check(lib().ldft_gto_cphf(*args, _ptr(u), byref(it), byref(rel)))
             result = u.swapaxes(1, 2)
         else:
             if np.shape(left) != (3, self.nao, no):
                 raise ValueError("GIAO needs three occupied response factors")
-            xyz, zeta, out = self._giao_probes()
+            loops = loop.prepare(self.mol) if loop is not None and no > 1 and loop.strength else None
+            if loops is not None and probes is None:
+                from .tenxc_v9_magnetic import MagneticProbes
+                probes = MagneticProbes.nuclei(self.mol)
+            xyz, zeta, out = self._giao_probes(probes)
             times = np.empty(2) if timings is not None else None
-            check(lib().ldft_gto_cphf_nuclei(*args, _ptr(np.ascontiguousarray(left, float)),
-                                             len(xyz), _ptr(xyz), zeta, _ptr(out), byref(it), byref(rel),
-                                             _ptr(times) if times is not None else None))
+            fields = (*args, _ptr(np.ascontiguousarray(left, float)), len(xyz), _ptr(xyz), zeta, _ptr(out),
+                      byref(it), byref(rel), _opt_ptr(times))
+            if probes is None:
+                check(lib().ldft_gto_cphf_nuclei(*fields))
+            else:
+                check(lib().ldft_gto_cphf_probes(*fields, byref(loops) if loops is not None else None))
             if timings is not None:
                 timings["response_density"], timings["assemble"] = map(float, times)
+                timings["cphf_residual"] = rel.value
+                if loop is not None:
+                    timings["loop_triangles"] = loops.count if loops is not None else 0
             result = out[:, 0], out[:, 1]
         if not rel.value < tol:
             import warnings
@@ -2191,6 +2261,38 @@ class DensityFit:
             p0_oo_a, p0_vv_a, gam0_a, p0_oo_b, p0_vv_b, gam0_b,
             p1_oo_a, p1_vv_a, gam1_a, p1_oo_b, p1_vv_b, gam1_b,
         )
+
+    def _k_projected(self, dm, *, dm1=None, co=None, co1=None, need_j=False):
+        """K[dm] Co and optionally d(K[dm] Co)/dB for the Co cached by set_k_right.
+
+        Unlike giao_k_mat the returned field includes both the skew density and
+        right-orbital response, and already uses the physical London sign.
+        need_j appends the explicit (not moving-orbital) J^(1)[dm] Co.
+        """
+        from ._lib import check, lib
+        n, o = self.nao, self._kright
+        if dm.shape != (n, n):
+            raise ValueError("projected exchange requires an AO density")
+        mag = dm1 is not None
+        if mag:
+            if (co is None or co1 is None or co.shape != (n, o) or co1.shape != (3, n, o)
+                    or dm1.shape != (3, n, n)):
+                raise ValueError("inconsistent projected exchange field dimensions")
+            co = np.asfortranarray(co, float)
+            co1 = np.ascontiguousarray(co1.swapaxes(1, 2), float)
+            dm1 = np.ascontiguousarray(0.5 * (dm1.swapaxes(1, 2) - dm1), float)
+        elif co is not None or co1 is not None or need_j:
+            raise ValueError("projected fields require dm1 with moving orbitals")
+        dm = np.asfortranarray(0.5 * (dm + dm.T), float)
+        out = np.empty((4 if mag else 1, o, n))
+        j = np.empty((3, o, n)) if need_j else None
+        check(lib().ldft_gto_exchange_projected(
+            self._h, o, _ptr(dm), _opt_ptr(dm1), _opt_ptr(co), _opt_ptr(co1),
+            _opt_ptr(self.centres() if mag else None), _ptr(out), _opt_ptr(j)))
+        out = out.swapaxes(1, 2)
+        if need_j:
+            return out[0], out[1:], j.swapaxes(1, 2)
+        return (out[0], out[1:]) if mag else out[0]
 
     def giao_k_mat(self, dm):
         """Single-pass exact FP64 GIAO exchange K^(1),x[M] (3, nao, nao) for any real symmetric AO matrix M."""
