@@ -74,6 +74,9 @@ struct GtoXc {
 // Host-only spatial split. Order maps sorted positions to the caller's indices.
 // A prepared order skips the geometric work; bisection lengths depend only on n and block.
 std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const double* points, int* order);
+// PBE potential of n closed-shell points (device): rho and v are n x 4 (rho, grad rho; d e / d rho,
+// 2 d e / d sigma grad rho). Points without density get zeros.
+void pbe_points(Device& dev, long long n, const double* rho, double* v);
 void becke_weights(Device& dev, int natm, const double* atoms, const double* radii, int n,
                    const double* points, const int* owner, double* weights);
 // Accumulate Becke partition weight nuclear gradient d/dR_K sum_g w_g f_g into device d_gacc (3 * natm).
@@ -126,6 +129,12 @@ class GtoGrid {
   // y = X + X_r (X_r the reference's factor, X aligned to it): rho = rho_ref + sum (Phi x)(Phi y), that product
   // in FP32 (errors ~1e-7 of the change). set_single also takes the density product to FP32.
   void set_mode(int m) { mode_ = m; }
+  // Closed-shell density of frozen neighbours on the points (4 x npoints: rho, grad rho; the caller's point order,
+  // host; null: none). vxc and vxc_giao then add v_PBE[rho + rho_f] - v_PBE[rho] to the potential and
+  // E_PBE[rho + rho_f] - E_PBE[rho] - E_PBE[rho_f] to the energy. LDA / GGA potentials, RKS only.
+  void set_frozen_density(const double* rho);
+  // rho, grad rho of D = 2 X X^T (x: device nao x ncol) on the points: 4 x npoints, the caller's order, host.
+  void density_values(const double* x, int ncol, double* rho);
   // v: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   // va, vb: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
@@ -246,6 +255,7 @@ class GtoGrid {
   double* pv_ref_uks_ = nullptr;  // lazy 10 npoints (5 alpha + 5 beta per chunk at 10 p0), gpuMalloc
   double* rg_ref_uks_ = nullptr;  // lazy 10 npoints reference (ra, gra, ta, rb, grb, tb), gpuMalloc
   int ref_kind_uks_ = -1;
+  double* frozen_ = nullptr;  // 4 npoints, chunk-major (4 n per chunk at 4 p0), gpuMalloc; null: none
   double* wt_c_ = nullptr;   // lazy npoints (RKS Dobson current weight w * v_tau / rho), gpuMalloc
   double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc
   double* wt_cb_ = nullptr;  // lazy npoints (UKS beta Dobson current weight), gpuMalloc
