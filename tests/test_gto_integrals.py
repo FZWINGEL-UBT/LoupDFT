@@ -202,6 +202,17 @@ def test_giao_jk_matches_reference(basis, aux, monkeypatch):
     np.testing.assert_allclose(vj32, vj, atol=1e-12 * np.abs(vj).max())
     np.testing.assert_allclose(vk32, vk, atol=2e-5 * np.abs(vk).max())
 
+    # Only the Cartesian dipoles are reusable. Change the density and compare
+    # the warm fit with a separately contracted, split-pair calculation.
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    changed = mocc.copy()
+    changed[:, 0] *= 0.25
+    j2, k2 = fit.giao_jk(changed)
+    monkeypatch.setenv("LOUPDFT_GIAO_FORCE_CHUNK", "32")
+    js, ks = fit.giao_jk(changed)
+    np.testing.assert_allclose(j2, js, atol=2e-10, rtol=2e-10)
+    np.testing.assert_allclose(k2, ks, atol=2e-10, rtol=2e-10)
+
 
 def test_giao_empty_pair_list(monkeypatch):
     """The one-centre London factor is zero, even away from the origin."""
@@ -348,7 +359,8 @@ def test_ozaki_gemm_matches_dgemm(ta, tb):
     mol = gto.M(atom="O 0 0 0; H 0 0 1", basis="cc-pvdz", spin=1, verbose=0)
     fit = DensityFit(mol, gto.M(atom="O 0 0 0; H 0 0 1", basis="cc-pvdz-jkfit", spin=1, verbose=0), arena_gib=0.5)
     rng = np.random.default_rng(3)
-    for m, n, k in ((300, 200, 500), (1000, 51, 640), (64, 64, 16), (1711, 139, 133)):
+    # The long dot has tails in both output axes and in the split INT8 contraction.
+    for m, n, k in ((300, 200, 500), (1000, 51, 640), (64, 64, 16), (1711, 139, 133), (105, 97, 3013)):
         a = rng.standard_normal((k, m) if ta else (m, k))
         b = rng.standard_normal((n, k) if tb else (k, n))
         a *= 10.0 ** rng.uniform(-6, 3, a.shape[0])[:, None]  # rows over nine decades

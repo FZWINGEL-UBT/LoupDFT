@@ -767,10 +767,9 @@ LDFT_HD inline void ueg_mr_os_ring_diff(double rs, double z, double omega_lo, do
 // - Perdew & Wang, Phys. Rev. B 45, 13244 (1992) (PW92 RPA anchor and spin-scaling factor).
 // - Wang & Perdew, Phys. Rev. B 43, 8911 (1991) (spin-scaling function phi(zeta)).
 // - Toulouse, Colonna & Savin, Phys. Rev. A 70, 062505 (2004) (range-separated UEG correlation).
-LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double beta, double& ec,
-                                      double& dec_drs, double& dec_dz) {
-  ec = dec_drs = dec_dz = 0.0;
-  if (omega <= 0.0 || beta <= 0.0 || fabs(z) >= 1.0) return;
+template <bool Unpolarized = false>
+LDFT_HD inline void ueg_os_log_single(double rs_c, double drs_c, double z, double om_s, double ec0, double dec0_drs,
+                                      double& ec, double& dec_drs, double& dec_dz) {
 
   constexpr double kAlpha = 0.52106176119784808;   // (4/(9 pi))^(1/3)
   constexpr double kFden = 0.5198420997897463295;  // 2^(4/3) - 2
@@ -816,10 +815,6 @@ LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double 
       }
   };
 
-  const double rs_s = beta * rs;
-  const double om_s = omega / beta;
-  const double rs_c = (rs_s > 1e-12) ? rs_s : 1e-12;
-  const double drs_c = (rs_s > 1e-12) ? beta : 0.0;
   const double zc = fmin(fmax(z, -1.0 + 1e-15), 1.0 - 1e-15);
   const double dz_c = (fabs(z) < 1.0 - 1e-15) ? 1.0 : 0.0;
   const double opz = 1.0 + zc;
@@ -837,12 +832,6 @@ LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double 
   const double dsz_dz = (sz_raw > 0.0 && sz_raw < 1.0) ? (-dphi_dz / kPden) : 0.0;
   const double sp[4] = {1.0, sz, sz * sz, sz * sz * sz};
 
-  // Exact z=0, omega->inf anchor: 0.5 * e_c^RPA(0.5 * beta * rs, 0).
-  double e_half = 0.0, de_half = 0.0;
-  pw92_g(0.5 * rs_c, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, e_half, de_half);
-  const double ec0 = 0.5 * e_half;
-  const double dec0_drs = 0.25 * de_half * drs_c;
-
   const double sq = sqrt(rs_c);
   const double inv1s = 1.0 / (1.0 + sq);
   const double u = sq * inv1s;
@@ -857,8 +846,11 @@ LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double 
   const double up[5] = {1.0, u, u * u, u * u * u, u * u * u * u};
   const double vp[5] = {1.0, v, v * v, v * v * v, v * v * v * v};
 
+  // At z=0 both sz and its first derivative vanish exactly. Only the
+  // constant spin plane contributes, for either cutoff of the RKS fit.
+  constexpr int planes = Unpolarized ? 1 : 4;
   double q_raw = 0.0, dq_du = 0.0, dq_ds = 0.0;
-  for (int k = 0; k < 4; ++k) {
+  for (int k = 0; k < planes; ++k) {
     double qk = 0.0, dqk_u = 0.0;
     for (int i = 0; i < 5; ++i) {
       const double c = kQ[k][i];
@@ -881,7 +873,7 @@ LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double 
   const double damp_dz = -dfz_dz * amp_base + amp * dq_dz;
 
   double p_val = 0.0, dp_du = 0.0, dp_dv = 0.0, dp_ds = 0.0;
-  for (int k = 0; k < 4; ++k) {
+  for (int k = 0; k < planes; ++k) {
     double pk = 0.0, dpk_u = 0.0, dpk_v = 0.0;
     for (int i = 0; i < 5; ++i) {
       for (int j = 0; j < 5; ++j) {
@@ -933,14 +925,25 @@ LDFT_HD inline void ueg_os_log_single(double rs, double z, double omega, double 
 // TenXC v8: UEG difference of strictly-concave Log-RPA opposite-spin correlation:
 //   e_c^{log_diff}(rs, zeta; omega_lo, omega_hi, beta) = e_c^{Log-OS}(omega_hi, beta) - e_c^{Log-OS}(omega_lo, beta).
 // Strictly negative for omega_hi > omega_lo, |zeta| < 1, beta > 0; exact 0 at |zeta| = 1 or omega_hi <= omega_lo.
+template <bool Unpolarized = false>
 LDFT_HD inline void ueg_mr_os_log_diff(double rs, double z, double omega_lo, double omega_hi, double beta, double& ec,
                                        double& dec_drs, double& dec_dz) {
   ec = dec_drs = dec_dz = 0.0;
-  if (omega_hi <= omega_lo || beta <= 0.0) return;
+  if (omega_hi <= omega_lo || omega_hi <= 0.0 || beta <= 0.0 || fabs(z) >= 1.0) return;
+  // Both cutoffs have the same z=0, omega->inf anchor:
+  // 0.5 * e_c^RPA(0.5 * beta * rs, 0).
+  const double rs_s = beta * rs;
+  const double rs_c = (rs_s > 1e-12) ? rs_s : 1e-12;
+  const double drs_c = (rs_s > 1e-12) ? beta : 0.0;
+  double e_half = 0.0, de_half = 0.0;
+  pw92_g(0.5 * rs_c, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, e_half, de_half);
+  const double ec0 = 0.5 * e_half;
+  const double dec0_drs = 0.25 * de_half * drs_c;
   double e_hi = 0.0, drs_hi = 0.0, dz_hi = 0.0;
   double e_lo = 0.0, drs_lo = 0.0, dz_lo = 0.0;
-  ueg_os_log_single(rs, z, omega_hi, beta, e_hi, drs_hi, dz_hi);
-  if (omega_lo > 0.0) ueg_os_log_single(rs, z, omega_lo, beta, e_lo, drs_lo, dz_lo);
+  ueg_os_log_single<Unpolarized>(rs_c, drs_c, z, omega_hi / beta, ec0, dec0_drs, e_hi, drs_hi, dz_hi);
+  if (omega_lo > 0.0)
+    ueg_os_log_single<Unpolarized>(rs_c, drs_c, z, omega_lo / beta, ec0, dec0_drs, e_lo, drs_lo, dz_lo);
   ec = e_hi - e_lo;
   dec_drs = drs_hi - drs_lo;
   dec_dz = dz_hi - dz_lo;
@@ -1082,7 +1085,7 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
     double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
     const double mr_scale = is_ring ? 1.0 : c_mr_os;
     if (is_log_rpa) {
-      ueg_mr_os_log_diff(rs, 0.0, omega_lo, oh_eff, mr_beta, ec_mr, dmr_drs, dmr_dz);
+      ueg_mr_os_log_diff<true>(rs, 0.0, omega_lo, oh_eff, mr_beta, ec_mr, dmr_drs, dmr_dz);
     } else if (is_ring_diff) {
       ueg_mr_os_ring_diff(rs, 0.0, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
     } else if (is_ring) {

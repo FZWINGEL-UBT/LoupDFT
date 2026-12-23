@@ -39,6 +39,7 @@
 #include "numerics/dense_solver.hpp"
 #include "numerics/host_lapack.hpp"
 #include "numerics/ozaki.hpp"
+#include "numerics/ozaki_digits.cuh"
 #include "numerics/quadrature_tables.hpp"
 #include "operators/gto_arena_guard.hpp"
 #include "operators/gto_grid.hpp"
@@ -753,14 +754,8 @@ __global__ LDFT_HIP_BOUNDS(256) void pgg_pack_strip(PggStrip a, int base, int kp
   for (int k = 0; k < count; ++k) {
     const int col = t + k * 256;
     if (col >= kp) break;
-    // At most 9 * 7 bits and strictly below 2^(7*slices). Truncating once
-    // and extracting base-128 digits is identical to successive truncations.
-    const auto bits = static_cast<uint64_t>(ldexp(fabs(vals[k]), 7 * slices - exponent));
     int8_t* dst = out + static_cast<i64>(row) * kp * slices + col;
-    for (int q = 0; q < slices; ++q) {
-      const int digit = (bits >> (7 * (slices - 1 - q))) & 127;
-      dst[q * kp] = vals[k] < 0.0 ? -digit : digit;
-    }
+    ozaki_store_digits<0>(vals[k], exponent, slices, dst, kp);
   }
 }
 

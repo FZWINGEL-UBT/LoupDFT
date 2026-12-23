@@ -410,6 +410,14 @@ class GtoDf {
   double* dj_d_ = nullptr;
   double* dj_c_ = nullptr;
   int by_cols_ = 0, by_cap_ = 0;
+  struct LondonCache {
+    Arena::Tail tail;
+    double omega = 0.0;
+    bool skip = false;
+  } london_;
+  template <class Fill>
+  std::pair<const double*, i64> london_cartesian(double omega, bool skip, double* scratch, i64 pairs,
+                                                int c0, int cb, bool one_panel, Fill&& fill);
 };
 
 // Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.

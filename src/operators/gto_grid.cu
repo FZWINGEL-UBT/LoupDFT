@@ -855,7 +855,7 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
   };
   // Spread the serial occupied-orbital loops over more SMs: a typical
   // 4k-point chunk otherwise launches only 16 blocks.
-  constexpr int bs = 64;
+  const int bs = v8_response(xc) ? 32 : 64;
   detail::pf_kernel<<<(n + bs - 1) / bs, bs, 0, dev.stream()>>>(n, point);
   LDFT_CUDA(gpuGetLastError());
 }
@@ -2253,7 +2253,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
           lb[i] = (pts[4 * g + y] - origin[y]) * pm[(z + 1) * n + g] -
                   (pts[4 * g + z] - origin[z]) * pm[(y + 1) * n + g];
         });
-        response_gemm(dev_, xc, 'T', na, n, lbuf, n, qphi0, n, 0.0, sub);
+        magnetic_tn(dev_, xc, na, n, lbuf, n, qphi0, n, sub);
         scatter_add(c, sub, acc_l + static_cast<i64>(x) * nn);
       }
     }

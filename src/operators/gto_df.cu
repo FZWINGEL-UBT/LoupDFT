@@ -1008,6 +1008,26 @@ bool GtoDf::metric(double* out, double* w, double lindep) {
   return auxiliary_metric(dev_, orb_, aux_, rys_, omega_, out, w, lindep);
 }
 
+// Only the immutable fit, range and screening enter the Cartesian dipoles.
+// Use the base arena (never a temporary override), below the exchange cache.
+// Fill and consume on the same stream before any scratch allocation. In
+// particular, contractions between projection panels can revoke the loan.
+template <class Fill>
+std::pair<const double*, i64> GtoDf::london_cartesian(double omega, bool skip, double* scratch, i64 pairs,
+                                                       int c0, int cb, bool one_panel, Fill&& fill) {
+  auto& ar = dev_.base_arena();
+  if (one_panel && ar.valid(london_.tail) && london_.omega == omega && london_.skip == skip)
+    return {static_cast<const double*>(london_.tail.data) + c0 * pairs, pairs * aux_.ncart};
+  const i64 stride = pairs * cb;
+  Arena::Tail loan;
+  if (one_panel && cb == aux_.ncart && stride <= (128LL << 20) / (3 * sizeof(double)))
+    loan = ar.borrow_tail(3 * stride * sizeof(double), Arena::Priority::Secondary);
+  auto* dst = loan.data ? static_cast<double*>(loan.data) : scratch;
+  fill(dst, stride);
+  if (loan.data) london_ = {loan, omega, skip};
+  return {dst, stride};
+}
+
 GtoDf::~GtoDf() {
   b32_.release();
   if (copy_stream_) {
@@ -1104,6 +1124,7 @@ void GtoDf::build(const double* w, int naux_eff) {
   if (nau < nau_raw) LDFT_REQUIRE(!direct_, "gto: compressed auxiliary basis requires stored B (not direct mode)");
   naux_eff_ = nau;
   b32_.release();
+  london_ = {};
   auto& ar = dev_.arena();
   // Enable screened AO-pair row compaction for ALL stored dense fits (both resident and host-spilled):
   // cuts device B, pinned host B, staging blocks, and PCIe traffic by 3x-5x on extended molecules.
@@ -2397,17 +2418,18 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
     };
     if (!chunked) {
       const auto& bc = plan.bchunks[0];
-      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-      const i64 sblk = bc.sxc * cb;
-      if (need_zero_x)
-        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
-      pt.mark("setup");
-      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                   nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      const auto [raw, stride] = london_cartesian(omega_, giao_skip, x, bc.sxc, c0, cb, pb <= plan.pmax,
+                                                  [&](double* dst, i64 sblk) {
+        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+        if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
+        pt.mark("setup");
+        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      });
       pt.mark("int3c");
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
         const int qb = std::min(plan.pmax, pb - q0);
-        panel.accumulate_fields(p0 + q0, qb, c0, x, sblk, vj, 0, ns, 0, bc.sxc, true);
+        panel.accumulate_fields(p0 + q0, qb, c0, raw, stride, vj, 0, ns, 0, bc.sxc, true);
         pt.mark("fields_j");
         panel.finish_k(qb, get_bblk(p0 + q0, qb), vk, false, &pt);
         pt.mark("contract");
@@ -2491,16 +2513,17 @@ void GtoDf::giao_panels(const std::vector<double>& centres, double omega_, i64 w
     }
     if (!chunked) {
       const auto& bc = plan.bchunks[0];
-      const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-      const i64 sblk = bc.sxc * cb;
-      if (need_zero_x)
-        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
-      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                   nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      const auto [raw, stride] = london_cartesian(omega_, giao_skip, x, bc.sxc, c0, cb, pb <= plan.pmax,
+                                                  [&](double* dst, i64 sblk) {
+        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+        if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
+        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+      });
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
         const int qb = std::min(plan.pmax, pb - q0);
         // giao_fields computes -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x; fn handles the sign.
-        giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+        giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, raw, stride, rn, nullptr, nullptr, fields, false, row_index_,
                     0, ns, 0, bc.sxc, true);
         fn(p0 + q0, qb, fields, scratch);
       }
@@ -3525,16 +3548,17 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
       }
       if (!chunked) {
         const auto& bc = plan.bchunks[0];
-        const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
-        const i64 sblk = bc.sxc * cb;
-        if (need_zero_x)
-          for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
-        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+        const auto [raw, stride] = london_cartesian(omega_, giao_skip, x, bc.sxc, c0, cb, pb <= plan.pmax,
+                                                    [&](double* dst, i64 sblk) {
+          const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
+          if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
+          coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
+                       nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+        });
         for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
           const int qb = std::min(plan.pmax, pb - q0);
           // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x; negated in contract_sub.
-          giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
+          giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, raw, stride, rn, nullptr, nullptr, fields, false, row_index_,
                       0, ns, 0, bc.sxc, true);
           contract_sub(p0 + q0, qb);
         }
