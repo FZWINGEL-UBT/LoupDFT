@@ -253,7 +253,7 @@ bool batched_ozaki_tn_multi(Device& dev, int n, int na, int ncomp, const double*
 void magnetic_tn(Device& dev, const GtoXc& xc, int na, int rows, const double* a, int lda,
                  const double* b, int ldb, double* c, int cols = 0) {
 #if !defined(LDFT_HIP)
-  if (na >= 80 && response_dgemm(xc, true, na) && !dev.gemm_emulation_mode()) {
+  if (na >= 64 && response_dgemm(xc, true, na) && !dev.gemm_emulation_mode()) {
     const char* sv = std::getenv("LOUPDFT_OZAKI_SLICES");
     if ((!sv || !*sv || std::atoi(sv) == 8) &&
         batched_ozaki_tn_multi(dev, rows, na, 1, a, 0, lda, b, ldb, nullptr, c, false, cols))
