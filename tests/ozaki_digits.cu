@@ -94,5 +94,16 @@ int main() {
     assert(ldft::ozaki_generated_left(dev, m, n, k, generate, a, a, ld, 0., out, m, s));
     dev.download(generated.data(), out, m * n * sizeof(double));
     assert(material == generated && material[0] != 0.);
+    if (s == 7 || s == 8) {
+      // Force streaming reconstruction and partial row chunks. The last
+      // padded row must agree exactly with the full-workspace product.
+      auto& arena = dev.arena();
+      ldft::ArenaScope pressure(arena);
+      arena.alloc<int8_t>(arena.capacity() - arena.used() - (1 << 20));
+      dev.zero(out, m * n * sizeof(double));
+      assert(ldft::dgemm_ozaki(dev, 'N', 'N', m, n, k, 1., a, ld, a, ld, 0., out, m, s));
+      dev.download(generated.data(), out, m * n * sizeof(double));
+      assert(material == generated);
+    }
   }
 }

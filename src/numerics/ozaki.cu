@@ -25,7 +25,7 @@ constexpr int kParts = 16;
 // The integer products have a padded leading dimension. Use 2-D indexing
 // rather than dividing a flat 64-bit index for every diagonal. The last
 // diagonal can go directly to C, bypassing one FP64 workspace round trip.
-template <bool Last, int Parts>
+template <bool Last, int Parts, int Diagonals = 1>
 __global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double scale, bool first,
                              double* acc, const int* e, const int* f, double alpha, double beta, double* c, i64 ldc) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -37,7 +37,18 @@ __global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double s
 #pragma unroll
     for (int p = 1; p < Parts; ++p) dot += sum[i + (j + i64(p) * ((n + 3) & ~3)) * lds];
     const double v = static_cast<double>(dot) * scale;
-    const double x = first ? v : acc[i + j * m] + v;
+    double x = first ? v : acc[i + j * m] + v;
+    if constexpr (Diagonals > 1) {
+      // The integer planes share a padded stride. Fold in the original
+      // left-to-right FP64 order, with exact base-128 weights.
+      const i64 plane = lds * ((n + 3) & ~3);
+      double weight = 0x1p-21;
+#pragma unroll
+      for (int p = 1; p < Diagonals; ++p) {
+        x += static_cast<double>(sum[i + j * lds + p * plane]) * weight;
+        weight *= 0x1p-7;
+      }
+    }
     if constexpr (Last) {
       const int power = e[i] + f[j];
       const double scaled = power >= -1022 && power <= 1023
@@ -275,8 +286,14 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
 
   int8_t* as = ar.alloc<int8_t>(skp * mcp);  // rows mi .. mcp: padding (INT8 products: m % 16 == 0)
   int* e = ar.alloc<int>(mc);
-  int32_t* sum = ar.alloc<int32_t>(mcp * n4 * (split ? kParts : 1));
-  double* acc = ar.alloc<double>(mc * n);
+  // For moderate products, keep the integer planes and reconstruct once in
+  // registers instead of streaming an FP64 accumulator after every GEMM.
+  // Cap the stack at 64 MiB. Never shrink a row chunk to make it fit.
+  const i64 plane = mcp * n4;
+  const bool staged = !split && (s == 7 || s == 8) && plane <= (1LL << 21) &&
+                      s * plane * sizeof(int32_t) + 256 <= ar.capacity() - ar.used();
+  int32_t* sum = ar.alloc<int32_t>(plane * (split ? kParts : staged ? s : 1));
+  double* acc = staged ? nullptr : ar.alloc<double>(mc * n);
   const int32_t one = 1, zero = 0;
   for (i64 i0 = 0; i0 < m; i0 += mc) {
     const int mi = static_cast<int>(std::min<i64>(mc, m - i0));
@@ -302,7 +319,8 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
         }
         if (!split)
           st = cublasGemmEx(dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, mi4, n4, kk, &one, as, CUDA_R_8I, skp, bd,
-                            CUDA_R_8I, skp, &zero, sum, CUDA_R_32I, mcp, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+                            CUDA_R_8I, skp, &zero, sum + (staged ? (d - 2) * plane : 0), CUDA_R_32I, mcp,
+                            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
         // a shape the INT8 kernels refuse before anything reached C: the caller takes DGEMM
         if (st == CUBLAS_STATUS_NOT_SUPPORTED && i0 == 0 && d == 2) {
           if (std::getenv("LOUPDFT_OZAKI_DEBUG"))
@@ -313,15 +331,23 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
         LDFT_REQUIRE(st == CUBLAS_STATUS_SUCCESS, "ozaki: cuBLAS INT8 product status " << st << " (m " << m << " n " << n
                                                     << " k " << k << " mi4 " << mi4 << " kk " << kk << ")");
       }
-      const double scale = std::ldexp(1.0, -7 * d);
+      if (staged && d != s + 1) continue;
       const dim3 block(64, 4), grid((mi + 63) / 64, std::min((n + 3) / 4, 65535));
-      auto add = [&]<int Parts>() {
-        if (d == s + 1)
-          add_diagonal<true, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
-        else
-          add_diagonal<false, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
+      auto add = [&]<int Parts, int Count = 1>() {
+        if constexpr (Count > 1) {
+          add_diagonal<true, 1, Count><<<grid, block, 0, dev.stream()>>>(
+              mi, n, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
+        } else {
+          const double scale = std::ldexp(1.0, -7 * d);
+          if (d == s + 1)
+            add_diagonal<true, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
+          else
+            add_diagonal<false, Parts><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
+        }
       };
-      if (split) add.template operator()<kParts>();
+      if (staged && s == 7) add.template operator()<1, 7>();
+      else if (staged) add.template operator()<1, 8>();
+      else if (split) add.template operator()<kParts>();
       else add.template operator()<1>();
       LDFT_CUDA(gpuGetLastError());
     }
