@@ -29,7 +29,7 @@ constexpr int kParts = 16;
 // rather than dividing a flat 64-bit index for every diagonal. The last
 // diagonal can go directly to C, bypassing one FP64 workspace round trip.
 template <bool Last, int Parts, int Diagonals = 1>
-__global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double scale, bool first,
+__global__ void add_diagonal(int m, int n, int kp, const int32_t* sum, i64 lds, double scale, bool first,
                              double* acc, const int* e, const int* f, double alpha, double beta, double* c, i64 ldc) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= m) return;
@@ -42,19 +42,14 @@ __global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double s
       int value = src[0];
 #pragma unroll
       for (int p = 1; p < Parts; ++p) value += src[p * plane];
-      return static_cast<double>(value);
+      return value;
     };
-    const double v = dot(0) * scale;
-    double x = first ? v : acc[i + j * m] + v;
+    double x;
     if constexpr (Diagonals > 1) {
-      // The integer planes share a padded stride. Fold in the original
-      // left-to-right FP64 order, with exact base-128 weights.
-      double weight = 0x1p-21;
-#pragma unroll
-      for (int p = 1; p < Diagonals; ++p) {
-        x += dot(p) * weight;
-        weight *= 0x1p-7;
-      }
+      x = ozaki_fold<Diagonals>(dot, kp <= 2016);
+    } else {
+      const double v = dot(0) * scale;
+      x = first ? v : acc[i + j * m] + v;
     }
     if constexpr (Last) {
       ozaki_store(x, e[i] + f[j], alpha, beta, c[i + j * ldc]);
@@ -270,7 +265,10 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
   const std::size_t fixed = static_cast<std::size_t>(skp * n4 + 4LL * n + 4096);
   if (room < fixed) return false;
 #if defined(LDFT_OZAKI_IMMA)
-  const bool fused = (s == 7 || s == 8) && kp <= 192 && kp % 32 == 0 && m >= 64 && n >= 16 && n <= 65535 * 32;
+  // The register tile trades operand reuse for eliminating the integer
+  // planes. Keep the wide tile for long dots and large working sets.
+  const bool fused = s >= 6 && s <= 8 && kp % 32 == 0 && m >= 64 && n >= 16 && n <= 65535 * 32 &&
+                     (kp <= 192 || (kp <= 768 && i64(m) * n <= (1 << 20)));
   const bool group_split = split && m <= 64 && n <= 64 && (s == 7 || s == 8);
 #else
   constexpr bool fused = false, group_split = false;
@@ -317,11 +315,13 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
     const dim3 block(64, 4), grid((mi + 63) / 64, std::min((n + 3) / 4, 65535));
 #if defined(LDFT_OZAKI_IMMA)
     if (fused) {
-      const dim3 tiles((mi + 63) / 64, (n + 31) / 32);
-      if (s == 7)
-        ozaki_short<7><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, as, bs, e, f, alpha, beta, c + i0, ldc);
-      else
-        ozaki_short<8><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, as, bs, e, f, alpha, beta, c + i0, ldc);
+      const dim3 tiles((mi + 31) / 32, (n + 31) / 32);
+      auto launch = [&]<int S>() {
+        ozaki_short<S><<<tiles, 128, 0, dev.stream()>>>(mi, n, kp, as, bs, e, f, alpha, beta, c + i0, ldc);
+      };
+      if (s == 6) launch.template operator()<6>();
+      else if (s == 7) launch.template operator()<7>();
+      else launch.template operator()<8>();
       LDFT_CUDA(gpuGetLastError());
       continue;
     }
@@ -372,10 +372,10 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
         const double scale = std::ldexp(1.0, -7 * d);
         if (d == s + 1)
           add_diagonal<true, Parts><<<grid, block, 0, dev.stream()>>>(
-              mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
+              mi, n, kp, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
         else
           add_diagonal<false, Parts><<<grid, block, 0, dev.stream()>>>(
-              mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
+              mi, n, kp, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
       };
       if (split) add.template operator()<kParts>();
       else add.template operator()<1>();
@@ -384,7 +384,7 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
     if (staged) {
       auto fold = [&]<int Parts, int Count>() {
         add_diagonal<true, Parts, Count><<<grid, block, 0, dev.stream()>>>(
-            mi, n, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
+            mi, n, kp, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
       };
       if (split) {
         if (s == 7) fold.template operator()<kParts, 7>();

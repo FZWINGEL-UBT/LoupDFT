@@ -16,6 +16,27 @@ __device__ inline void ozaki_store(double x, int power, double alpha, double bet
   out = beta == 0.0 ? alpha * scaled : alpha * scaled + beta * out;
 }
 
+// Fold exact base-128 prefixes before the first binary64 rounding. Even
+// INT32_MAX on every diagonal fits in 53 bits through four terms. The fifth
+// is also exact for kp <= 2016: its magnitude in units of 2^-42 is bounded
+// by kp * 128^6 * (128/127)^2 (allowing -128). Round when adding the
+// next term, not later. Only form the six-term integer when it fits i64.
+template <int S, class Digit>
+__device__ inline double ozaki_fold(Digit dot, bool exact_five) {
+  static_assert(S >= 6);
+  const i64 prefix = i64(dot(0)) * (1 << 28) + i64(dot(1)) * (1 << 21) +
+                     i64(dot(2)) * (1 << 14) + i64(dot(3)) * 128 + dot(4);
+  double x = exact_five ? __ll2double_rn(prefix * 128 + dot(5)) * 0x1p-49
+                        : __ll2double_rn(prefix) * 0x1p-42 + double(dot(5)) * 0x1p-49;
+  double weight = 0x1p-56;
+#pragma unroll
+  for (int p = 6; p < S; ++p) {
+    x += double(dot(p)) * weight;
+    weight *= 0x1p-7;
+  }
+  return x;
+}
+
 // nvcc lists targets in ascending order. Keep the vendor path for binaries
 // that also have to run on pre-Ampere devices, including forward-JIT PTX.
 #define LDFT_FIRST_ARCH_IMPL(first, ...) first
@@ -71,8 +92,10 @@ __global__ void ozaki_planes(int m, int n, int kp, int ld, const int8_t* a, cons
       const bool left = r >= tile;
       const int row = r % tile;
       const bool valid = (left ? i0 + row < m : j0 + row < n) && offset + q < len;
-      const int8_t* src = left ? a : b;
-      copy16(base + stage * bytes + panel_offset(r, q), src + (valid ? row * ld + offset + q : 0), valid);
+      // Keep the address independent of the predicate. Zero-byte cp.async
+      // fills the destination without reading the out-of-panel address.
+      const uintptr_t src = reinterpret_cast<uintptr_t>(left ? a : b) + row * ld + q + offset;
+      copy16(base + stage * bytes + panel_offset(r, q), reinterpret_cast<const int8_t*>(src), valid);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
@@ -128,21 +151,21 @@ __global__ void ozaki_planes(int m, int n, int kp, int ld, const int8_t* a, cons
 template <int S>
 __global__ void ozaki_short(int m, int n, int kp, const int8_t* a, const int8_t* b, const int* e, const int* f,
                             double alpha, double beta, double* c, i64 ldc) {
-  constexpr int bytes = (64 + 32) * 8 * 32;
+  // Four warps: each pair of lanes loads one 32-byte row per digit.
+  constexpr int bytes = 64 * S * 32;
   __shared__ __align__(128) int8_t stages[2][bytes];
   const unsigned base = __cvta_generic_to_shared(stages);
   const int t = threadIdx.x, warp = t / 32, lane = t % 32;
-  const int i0 = blockIdx.x * 64, j0 = blockIdx.y * 32;
-  const int i = warp % 4 * 16, j = warp / 4 * 16;
+  const int i0 = blockIdx.x * 32, j0 = blockIdx.y * 32;
+  const int i = warp % 2 * 16, j = warp / 2 * 16;
+  const bool left = t >= 64;
+  const int row = (left ? i0 : j0) + t / 2 % 32, q = 16 * (t % 2);
   auto fetch = [&](int stage, int k) {
+    const bool valid = row < (left ? m : n) && k < kp;
 #pragma unroll
-    for (int u = 0; u < 6; ++u) {
-      const int v = t / 2 + u * 128, r = v % 96, d = v / 96;
-      const bool left = r >= 32;
-      const int row = left ? i0 + r - 32 : j0 + r, q = 16 * (t % 2);
-      const bool valid = d < S && row < (left ? m : n) && k < kp;
+    for (int d = 0; d < S; ++d) {
       const i64 offset = (i64(row) * S + d) * kp + k + q;
-      copy16(base + stage * bytes + 32 * v + q, (left ? a : b) + (valid ? offset : 0), valid);
+      copy16(base + stage * bytes + d * 2048 + t * 16, (left ? a : b) + (valid ? offset : 0), valid);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
@@ -156,10 +179,10 @@ __global__ void ozaki_short(int m, int n, int kp, const int8_t* a, const int8_t*
     const unsigned src = base + stage * bytes + 32 * (lane % 16) + lane / 16 * 16;
     int4 x[S];
 #pragma unroll
-    for (int d = 0; d < S; ++d) x[d] = load_fragment(src + 32 * ((S - 1 - d) * 96 + j));
+    for (int d = 0; d < S; ++d) x[d] = load_fragment(src + 32 * ((S - 1 - d) * 64 + j));
 #pragma unroll
     for (int d = 0; d < S; ++d) {
-      const int4 y = load_fragment(src + 32 * (d * 96 + 32 + i));
+      const int4 y = load_fragment(src + 32 * (d * 64 + 32 + i));
 #pragma unroll
       for (int q = 0; q < S - d; ++q) {
         mma8(acc[q + d][0], x[q], y.x, y.z);
@@ -174,14 +197,10 @@ __global__ void ozaki_short(int m, int n, int kp, const int8_t* a, const int8_t*
     for (int l = 0; l < 4; ++l) {
       const int r = i0 + i + h * 8 + 2 * (lane % 4) + l % 2, col = j0 + j + lane / 4 + l / 2 * 8;
       if (r >= m || col >= n) continue;
-      double value = 0., weight = 0x1p-14;
-#pragma unroll
-      for (int p = 0; p < S; ++p) {
+      const double value = ozaki_fold<S>([&](int p) {
         const int4 v = acc[p][h];
-        const int dot = l == 0 ? v.x : l == 1 ? v.y : l == 2 ? v.z : v.w;
-        value += static_cast<double>(dot) * weight;
-        weight *= 0x1p-7;
-      }
+        return l == 0 ? v.x : l == 1 ? v.y : l == 2 ? v.z : v.w;
+      }, true);
       ozaki_store(value, e[r] + f[col], alpha, beta, c[r + col * ldc]);
     }
   }

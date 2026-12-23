@@ -83,7 +83,12 @@ void product(Device& dev, int rows, int cols, int width, int slices) {
   for (int r = 0; r < rows + cols; ++r) {
     for (int l = 0; l < width; ++l) {
       const int i = r * width + l;
-      double v = x[i] = l == 0 ? 0.875 : std::uniform_real_distribution<double>(-1, 1)(rng);
+      // The first dot has all +127 digits through slice six. At width
+      // 2049, rounding just once after six terms gives the wrong answer.
+      double v = l == 0 ? 0.875 : std::uniform_real_distribution<double>(-1, 1)(rng);
+      if (r == 0 || r == rows) v = std::nextafter(1., 0.);
+      if (r == 1) v = -std::nextafter(1., 0.);
+      x[i] = v;
       for (int p = 0; p < slices; ++p) {
         v *= 128.;
         const int d = static_cast<int>(v);
@@ -128,6 +133,8 @@ int main() {
   using namespace oracle;
   ldft::Device dev(32 << 20);
   for (int s : {6, 7, 8}) product(dev, 129, 131, 193, s);
+  product(dev, 129, 131, 769, 7);  // partial long-dot tiles, including K
+  for (int width : {2016, 2048, 2049}) product(dev, 193, 3, width, 6);
   for (int s : {7, 8}) {
     product(dev, 67, 35, 65, s);
     product(dev, 35, 21, 1537, s);
@@ -145,13 +152,17 @@ int main() {
     dev.download(generated.data(), out, m * n * sizeof(double));
     assert(material == generated && material[0] != 0.);
     if (s == 7 || s == 8) {
-      // Force streaming reconstruction and partial row chunks. The last
-      // padded row must agree exactly with the full-workspace product.
+      // Force partial row chunks, including streaming reconstruction on
+      // the generated path (272-byte padded K cannot use the fused tile).
       auto& arena = dev.arena();
       ldft::ArenaScope pressure(arena);
       arena.alloc<int8_t>(arena.capacity() - arena.used() - (1 << 20));
       dev.zero(out, m * n * sizeof(double));
       assert(ldft::dgemm_ozaki(dev, 'N', 'N', m, n, k, 1., a, ld, a, ld, 0., out, m, s));
+      dev.download(generated.data(), out, m * n * sizeof(double));
+      assert(material == generated);
+      dev.zero(out, m * n * sizeof(double));
+      assert(ldft::ozaki_generated_left(dev, m, n, k, generate, a, a, ld, 0., out, m, s));
       dev.download(generated.data(), out, m * n * sizeof(double));
       assert(material == generated);
     }
