@@ -1,5 +1,6 @@
 // Layer 1 (numerics): double-precision GEMM from exact INT8 tensor-core products (ozaki.hpp).
 #include "numerics/ozaki.hpp"
+#include "numerics/ozaki_digits.cuh"
 
 #include <cstdio>
 
@@ -19,6 +20,30 @@ namespace {
 constexpr int kTile = 32;
 
 #if !defined(LDFT_HIP)
+// The integer products have a padded leading dimension. Use 2-D indexing
+// rather than dividing a flat 64-bit index for every diagonal. The last
+// diagonal can go directly to C, bypassing one FP64 workspace round trip.
+template <bool Last>
+__global__ void add_diagonal(int m, int n, const int32_t* sum, i64 lds, double scale, bool first,
+                             double* acc, const int* e, const int* f, double alpha, double beta, double* c, i64 ldc) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m) return;
+  for (i64 j = blockIdx.y * blockDim.y + threadIdx.y; j < n; j += gridDim.y * blockDim.y) {
+    const double v = static_cast<double>(sum[i + j * lds]) * scale;
+    const double x = first ? v : acc[i + j * m] + v;
+    if constexpr (Last) {
+      const int power = e[i] + f[j];
+      const double scaled = power >= -1022 && power <= 1023
+                                ? x * __longlong_as_double(static_cast<long long>(1023 + power) << 52)
+                                : ldexp(x, power);
+      double& out = c[i + j * ldc];
+      out = beta == 0.0 ? alpha * scaled : alpha * scaled + beta * out;
+    } else {
+      acc[i + j * m] = x;
+    }
+  }
+}
+
 // Two warps per 16 x 16 tile, four outputs per lane. The short, unsplit FP64 dot products run in
 // ascending k order. Results normally match DGEMM exactly, but vendor reductions and epilogues
 // can use a different rounding order; bitwise equality is not guaranteed.
@@ -145,32 +170,7 @@ __global__ void slice_kernel(const double* src, i64 sr, i64 sl, int nr, int nl, 
     int8_t* o = out + (static_cast<i64>(r) * ns + (rev ? ns - 1 : 0)) * kp + l;
     const i64 stride = rev ? -kp : kp;
     const double v = tile[y][tx];
-    const auto raw = static_cast<uint64_t>(__double_as_longlong(v));
-    const int ex = (raw >> 52) & 2047;
-    const int scale = e[r];
-    // An infinite maximum can also leave finite entries outside the normalized
-    // range. Preserve the original device conversions for those entries and NaNs.
-    if (ex == 2047 || (ex && ex - 1023 >= scale)) {
-      double x = ldexp(v, -scale);
-      for (int t = 0; t < ns; ++t) {
-        x *= 128.0;
-        const int d = static_cast<int>(x);
-        x -= d;
-        o[t * stride] = static_cast<int8_t>(d);
-      }
-      continue;
-    }
-    // Successive signed truncations in base 128 are the digits of
-    // floor(abs(v) * 2^(7*ns-scale)), with the original sign on each digit.
-    // Binary64: v = +/- significand * 2^(max(ex,1)-1075); subnormals have
-    // no implicit bit. At most 63 bits survive. A shift right by 53+ is zero.
-    const uint64_t significand = (raw & ((1ULL << 52) - 1)) | (ex ? (1ULL << 52) : 0ULL);
-    const int shift = 7 * ns + max(ex, 1) - 1075 - scale;
-    const uint64_t digits = shift < 0 ? (significand >> min(63, -shift)) : (significand << shift);
-    for (int t = 0; t < ns; ++t) {
-      const int d = (digits >> (7 * (ns - 1 - t))) & 127;
-      o[t * stride] = static_cast<int8_t>(raw >> 63 ? -d : d);
-    }
+    ozaki_store_digits<S>(v, e[r], s, o, stride);
   }
 }
 
@@ -224,7 +224,9 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
 #else
   const int s = slices;
   if (s < 2 || s > 9 || m <= 0 || n <= 0 || k <= 0) return false;
-  const int kp = (k + 15) / 16 * 16;
+  // Align every diagonal's B offset with the 32-byte INT8 load. Generated
+  // panels have their own packing contract; leave their padding unchanged.
+  const int kp = generate ? (k + 15) / 16 * 16 : (k + 31) / 32 * 32;
   // every diagonal sum stays exact in int32: (s) kp 127^2 < 2^31
   if (static_cast<double>(s) * kp * 127.0 * 127.0 >= 2147483647.0) return false;
   auto& ar = dev.arena();
@@ -284,27 +286,13 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
                                                     << " k " << k << " mi4 " << mi4 << " kk " << kk << ")");
       }
       const double scale = std::ldexp(1.0, -7 * d);
-      const bool first = d == 2;
-      const i64 ldsum = mcp, mm = mi;
-      const int32_t* sp = sum;
-      double* ap = acc;
-      parallel_for(dev, mm * n, [=] __device__(i64 q) {
-        const i64 i = q % mm, j = q / mm;
-        const double v = static_cast<double>(sp[i + j * ldsum]) * scale;
-        ap[q] = first ? v : ap[q] + v;
-      });
+      const dim3 block(64, 4), grid((mi + 63) / 64, std::min((n + 3) / 4, 65535));
+      if (d == s + 1)
+        add_diagonal<true><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, false, acc, e, f, alpha, beta, c + i0, ldc);
+      else
+        add_diagonal<false><<<grid, block, 0, dev.stream()>>>(mi, n, sum, mcp, scale, d == 2, acc, e, f, alpha, beta, c + i0, ldc);
+      LDFT_CUDA(gpuGetLastError());
     }
-    const int* ep = e;
-    const int* fp = f;
-    const double* ap = acc;
-    double* cp = c + i0;
-    const i64 mm = mi, ldcc = ldc;
-    parallel_for(dev, mm * n, [=] __device__(i64 q) {
-      const i64 i = q % mm, j = q / mm;
-      const double v = alpha * ldexp(ap[q], ep[i] + fp[j]);
-      double* out = cp + i + j * ldcc;
-      *out = beta == 0.0 ? v : v + beta * *out;
-    });
   }
   return true;
 #endif

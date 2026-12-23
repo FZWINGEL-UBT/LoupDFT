@@ -8724,10 +8724,24 @@ constexpr i64 pgg_partials(int width, int no) {
   return 8LL * no * width * ((width + kPggSide - 1) / kPggSide);
 }
 
-template <class T>
+// Keep the four co-used mixed-precision channels in one aligned transaction.
+// The protected panel still consumes the original FP64 arrays.
+struct PggOrbital {
+  double x, y, z, w;
+};
+
+__device__ __forceinline__ PggOrbital pgg_orbital(const double* p, const double* p1, i64 i, i64 stride) {
+  return {p[i], p1[i], p1[i + stride], p1[i + 2 * stride]};
+}
+
+__device__ __forceinline__ float4 pgg_orbital(const float4* p, const float4*, i64 i, i64) {
+  return p[i];
+}
+
+template <class T, class P>
 __device__ __forceinline__ void pgg_pair_panel(
     int ni, int nj, int i0, int j0, int n, int no, double omega, const double* __restrict__ pts,
-    const T* __restrict__ p, const T* __restrict__ p1, const double* __restrict__ mij,
+    const P* __restrict__ p, const P* __restrict__ p1, const double* __restrict__ mij,
     double* __restrict__ part, bool both, const double* __restrict__ lut, T coeff[][kPggSide][kPggSide]) {
   constexpr int b = kPggSide;
   const int lane = threadIdx.x % b, row = threadIdx.x / b;
@@ -8738,19 +8752,19 @@ __device__ __forceinline__ void pgg_pair_panel(
   T g[4][4] = {};
   for (int m = 0; m < no; ++m) {
     const i64 im = gi + static_cast<i64>(m) * n;
-    const T a = p[im], ax = p1[im], ay = p1[im + stride], az = p1[im + 2 * stride];
+    const auto a = pgg_orbital(p, p1, im, stride);
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
       const int lj = blockIdx.y * b + row + 8 * t;
       const i64 jm = j0 + (lj < nj ? lj : 0) + static_cast<i64>(m) * n;
-      const T v = p[jm];
-      g[t][0] += a * v;
-      g[t][1] += ax * v;
-      g[t][2] += ay * v;
-      g[t][3] += az * v;
-      g[t][1] -= a * p1[jm];
-      g[t][2] -= a * p1[jm + stride];
-      g[t][3] -= a * p1[jm + 2 * stride];
+      const auto v = pgg_orbital(p, p1, jm, stride);
+      g[t][0] += a.x * v.x;
+      g[t][1] += a.y * v.x;
+      g[t][2] += a.z * v.x;
+      g[t][3] += a.w * v.x;
+      g[t][1] -= a.x * v.y;
+      g[t][2] -= a.x * v.z;
+      g[t][3] -= a.x * v.w;
     }
   }
 #pragma unroll
@@ -8794,21 +8808,26 @@ __device__ __forceinline__ void pgg_pair_panel(
 #pragma unroll 4
       for (int k = 0; k < b && k < rem; ++k) {
         const int u = side ? lane : k, v = lane ^ k;
-        const T w = coeff[0][u][v], a = p[start + k];
-        const T signed_a = side ? -a : a;
-        s0 += w * a;
-        sx += w * p1[start + k];
-        sy += w * p1[start + k + stride];
-        sz += w * p1[start + k + 2 * stride];
+        const T w = coeff[0][u][v];
+        const auto a = pgg_orbital(p, p1, start + k, stride);
+        const T signed_a = side ? -a.x : a.x;
+        s0 += w * a.x;
+        sx += w * a.y;
+        sy += w * a.z;
+        sz += w * a.w;
         sx += coeff[1][u][v] * signed_a;
         sy += coeff[2][u][v] * signed_a;
         sz += coeff[3][u][v] * signed_a;
       }
-      double* dst = part + off + (split * 4 * no + m) * dest + out;
+      // A protected panel can still use the full double slot. In a far
+      // panel pack each warp into the first half of the same slots.
+      double* base = part + off + (split * 4 * no + m) * dest + (out - lane);
+      constexpr int pitch = sizeof(double) / sizeof(T);
+      T* dst = reinterpret_cast<T*>(base) + lane;
       dst[0] = s0;
-      dst[no * dest] = sx;
-      dst[2 * no * dest] = sy;
-      dst[3 * no * dest] = sz;
+      dst[pitch * no * dest] = sx;
+      dst[2 * pitch * no * dest] = sy;
+      dst[3 * pitch * no * dest] = sz;
     }
   }
 }
@@ -8816,7 +8835,7 @@ __device__ __forceinline__ void pgg_pair_panel(
 template <bool Bulk>
 __global__ LDFT_HIP_BOUNDS(256) void pgg_pair_adjoint(
     int ni, int nj, int i0, int j0, int n, int no, double omega, const double* pts, const double* p, const double* p1,
-    const double* mij, double* part, bool both, const double* lut, const float* pf) {
+    const double* mij, double* part, bool both, const double* lut, const float4* pf, unsigned char* protected_panel) {
   // XOR swizzle coalesces both directions without padding past 32 KiB.
   constexpr int b = kPggSide;
   __shared__ union {
@@ -8841,8 +8860,10 @@ __global__ LDFT_HIP_BOUNDS(256) void pgg_pair_adjoint(
         }
       }
     }
-    if (!__syncthreads_or(near_pair)) {
-      pgg_pair_panel(ni, nj, i0, j0, n, no, omega, pts, pf, pf + static_cast<i64>(n) * no, mij, part, both, lut, coeff.f);
+    const bool protect = __syncthreads_or(near_pair);
+    if (!threadIdx.x) protected_panel[blockIdx.x + blockIdx.y * gridDim.x] = protect;
+    if (!protect) {
+      pgg_pair_panel(ni, nj, i0, j0, n, no, omega, pts, pf, pf, mij, part, both, lut, coeff.f);
       return;
     }
   }
@@ -8852,14 +8873,15 @@ __global__ LDFT_HIP_BOUNDS(256) void pgg_pair_adjoint(
 
 void pgg_fused_adjoint(Device& dev, int ni, int nj, int i0, int j0, int n, int no, double omega,
                        const double* pts, const double* p, const double* p1, const double* mij,
-                       double* part, bool both, double* bar, double* bar1, const double* lut, const float* pf) {
+                       double* part, bool both, double* bar, double* bar1, const double* lut, const float4* pf,
+                       unsigned char* protected_panel) {
   const int nx = (ni + kPggSide - 1) / kPggSide, ny = (nj + kPggSide - 1) / kPggSide;
   if (pf) {
     pgg_pair_adjoint<true><<<dim3(nx, ny), 256, 0, dev.stream()>>>(
-        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, pf);
+        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, pf, protected_panel);
   } else {
     pgg_pair_adjoint<false><<<dim3(nx, ny), 256, 0, dev.stream()>>>(
-        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, nullptr);
+        ni, nj, i0, j0, n, no, omega, pts, p, p1, mij, part, both, lut, nullptr, nullptr);
   }
   LDFT_CUDA(gpuGetLastError());
   // Fixed reduction order, with no atomics or per-tile host synchronization.
@@ -8871,7 +8893,12 @@ void pgg_fused_adjoint(Device& dev, int ni, int nj, int i0, int j0, int n, int n
     const int col = local / len, point = local % len + (trans ? j0 : i0);
     const double* src = part + (trans ? rows_i * ny : 0) + local;
     double sum = 0.0;
-    for (int s = 0; s < (trans ? nx : ny); ++s) sum += src[s * 4 * no * len];
+    const int panel = (local % len) / kPggSide, lane = (local % len) % kPggSide;
+    for (int s = 0; s < (trans ? nx : ny); ++s) {
+      const double* row = src + s * 4 * no * len;
+      const int flag = trans ? s + nx * panel : panel + nx * s;
+      sum += !protected_panel || protected_panel[flag] ? *row : reinterpret_cast<const float*>(row - lane)[lane];
+    }
     if (col < no)
       bar[point + static_cast<i64>(col) * n] += sum;
     else
@@ -9202,6 +9229,8 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
     const bool need_panels = !fused_mag || keep_oz;
     const i64 work_size = need_panels ? (need_mag ? 4 : 3) * panel : partials;
     double* d_gam = ar.alloc<double>(work_size);
+    const int panels = (kPggBlk + kPggSide - 1) / kPggSide;
+    unsigned char* protected_panel = bulk ? ar.alloc<unsigned char>(panels * panels) : nullptr;
     double* d_cmat = need_panels ? d_gam + panel : nullptr;
     double* d_bphi = need_panels ? d_cmat + panel : nullptr;
     double* d_g1 = need_panels && need_mag ? d_bphi + panel : nullptr;
@@ -9216,7 +9245,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
 
     double* pair_pts = d_pts_a;
     double* phase = nullptr;
-    float* pf = nullptr;
+    float4* pf = nullptr;
     if (bulk) {
       std::vector<std::array<double, 3>> centers;
       for (int mu = 0; mu < nao; ++mu) {
@@ -9235,7 +9264,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       mid.z /= centers.size();
       pair_pts = ar.alloc<double>(4LL * n_act);
       phase = ar.alloc<double>(3LL * n_act);
-      pf = ar.alloc<float>(4 * act_occ);
+      pf = ar.alloc<float4>(act_occ);
       parallel_for(dev, n_act, [=] __device__(i64 g) {
         pair_pts[4 * g] = d_pts_a[4 * g] - mid.x;
         pair_pts[4 * g + 1] = d_pts_a[4 * g + 1] - mid.y;
@@ -9248,18 +9277,18 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
         for (int m = 0; m < nocc_full; ++m) {
           const i64 i = g + m * n_act;
           const double v = d_phi_tilde[i];
-          pf[i] = static_cast<float>(v);
           den += v * v;
           for (int x = 0; x < 3; ++x) num[x] += v * d_phi1_tilde[i + x * act_occ];
         }
         for (int x = 0; x < 3; ++x) {
-          const double l = den > 0.0 ? num[x] / den : 0.0;
-          phase[g + x * n_act] = l;
-          for (int m = 0; m < nocc_full; ++m) {
-            const i64 i = g + m * n_act, j = i + x * act_occ;
-            d_phi1_tilde[j] -= l * d_phi_tilde[i];
-            pf[act_occ + j] = static_cast<float>(d_phi1_tilde[j]);
-          }
+          num[x] = den > 0.0 ? num[x] / den : 0.0;
+          phase[g + x * n_act] = num[x];
+        }
+        for (int m = 0; m < nocc_full; ++m) {
+          const i64 i = g + m * n_act;
+          const double v = d_phi_tilde[i];
+          for (int x = 0; x < 3; ++x) d_phi1_tilde[i + x * act_occ] -= num[x] * v;
+          pf[i] = make_float4(v, d_phi1_tilde[i], d_phi1_tilde[i + act_occ], d_phi1_tilde[i + 2 * act_occ]);
         }
       });
     }
@@ -9338,7 +9367,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
       pgg_gemm('N', 'T', ni, nj, r_g, 1.0, d_ai_s, ni, a_sj + (j0 - gj_base), n_sj, 0.0, d_mij, ni);
       if (fused) {
         pgg_fused_adjoint(dev, ni, nj, i0, j0, n_act, nocc_full, omega_lo, pair_pts, d_phi_tilde, d_phi1_tilde,
-                          d_mij, d_gam, !diag_tile, d_phi_tilde_bar, d_phi1_tilde_bar, d_lut, pf);
+                          d_mij, d_gam, !diag_tile, d_phi_tilde_bar, d_phi1_tilde_bar, d_lut, pf, protected_panel);
         return;
       }
       parallel_for(dev, n_elem, [=] __device__(i64 idx) {

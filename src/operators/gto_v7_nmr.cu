@@ -177,14 +177,9 @@ inline void sym_eigh(Device& dev, int n, double* d_a, double* d_w, std::vector<d
 
 // Complete-pivoted Cholesky factorization Pi0 = L L^T (L is n x r_out, column-major) via LAPACK dpstrf
 // (Higham, 1990; Lucas, LAPACK WN 161). Handles rank-deficient PSD Pi0 cleanly without inversion and is
-// ~4x faster than CPU dsyevd. Returns false when dpstrf is unavailable or n exceeds host cap.
-inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* d_lmat, int& r_out) {
-  const int cpu_max_n = ozaki_enabled(dev) ? 6144 : 2048;
-  if (!host_lapack::has_pstrf() || n <= 0 || n > cpu_max_n) return false;
+// ~4x faster than CPU dsyevd. The caller checks LAPACK availability and size before staging Pi0.
+inline bool factor_host_pi0(Device& dev, int n, std::vector<double>& h_a, double* d_lmat, int& r_out) {
   const i64 n64 = n;
-  const i64 nn = n64 * n64;
-  std::vector<double> h_a(static_cast<std::size_t>(nn));
-  dev.download(h_a.data(), d_pi0, h_a.size() * sizeof(double));
   double dmax = 0.0;
   for (int i = 0; i < n; ++i) {
     const double d = h_a[static_cast<std::size_t>(i) + static_cast<std::size_t>(i) * n];
@@ -215,27 +210,12 @@ inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* 
   return true;
 }
 
-__global__ LDFT_HIP_BOUNDS(256) void dot_prod_kernel(i64 n, const double* __restrict__ a,
-                                                     const double* __restrict__ b, double* __restrict__ out) {
-  __shared__ double sm[256];
-  double acc = 0.0;
-  for (i64 idx = threadIdx.x; idx < n; idx += blockDim.x) acc += a[idx] * b[idx];
-  sm[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) sm[threadIdx.x] += sm[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) out[0] = sm[0];
-}
-
-inline double dot_prod(Device& dev, i64 n, const double* d_a, const double* d_b, double* d_acc) {
-  if (n <= 0) return 0.0;
-  dot_prod_kernel<<<1, 256, 0, dev.stream()>>>(n, d_a, d_b, d_acc);
-  LDFT_CUDA(gpuGetLastError());
-  double val = 0.0;
-  dev.download(&val, d_acc, sizeof(double));
-  return val;
+inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* d_lmat, int& r_out) {
+  const int cpu_max_n = ozaki_enabled(dev) ? 6144 : 2048;
+  if (!host_lapack::has_pstrf() || n <= 0 || n > cpu_max_n) return false;
+  std::vector<double> h_a(static_cast<std::size_t>(n) * n);
+  dev.download(h_a.data(), d_pi0, h_a.size() * sizeof(double));
+  return factor_host_pi0(dev, n, h_a, d_lmat, r_out);
 }
 
 __global__ LDFT_HIP_BOUNDS(256) void trace_prod_kernel(int n, const double* __restrict__ a,
@@ -493,12 +473,14 @@ LDFT_HD inline void h_jet(double x, double c[7]) {
     double xp[11];
     xp[0] = 1.0;
     for (int m = 1; m <= 10; ++m) xp[m] = xp[m - 1] * x;
+#pragma unroll
     for (int k = 0; k < 7; ++k) {
       double s = 0.0;
       double binom = 1.0;
       double sgn = (k & 1) ? 1.0 : -1.0;  // (-1)^(k+1)
+#pragma unroll
       for (int m = 0; m <= 10; ++m) {
-        s += (sgn * binom * xp[m]) / static_cast<double>(m + k + 2);
+        s += (sgn * binom / static_cast<double>(m + k + 2)) * xp[m];
         sgn = -sgn;
         binom = binom * static_cast<double>(m + k + 1) / static_cast<double>(m + 1);
       }
@@ -586,12 +568,14 @@ LDFT_HD inline void eta1_jet(double x, double c[7]) {
     double xp[11];
     xp[0] = 1.0;
     for (int m = 1; m <= 10; ++m) xp[m] = xp[m - 1] * x;
+#pragma unroll
     for (int k = 0; k < 7; ++k) {
       double s = 0.0;
       double binom = 1.0;
       double sgn = (k & 1) ? -1.0 : 1.0;  // (-1)^k
+#pragma unroll
       for (int m = 0; m <= 10; ++m) {
-        s += (sgn * binom * xp[m]) / static_cast<double>(m + k + 3);
+        s += (sgn * binom / static_cast<double>(m + k + 3)) * xp[m];
         sgn = -sgn;
         binom = binom * static_cast<double>(m + k + 1) / static_cast<double>(m + 1);
       }
@@ -685,18 +669,21 @@ LDFT_HD inline void g_dyson_jet7(double p, double c[7]) {
     {
       double s0 = 0.0;
       double sgn = 1.0;
+#pragma unroll
       for (int n = 1; n <= 11; ++n) {
-        s0 += (sgn * pp[n]) / static_cast<double>(n + 1);
+        s0 += (sgn / static_cast<double>(n + 1)) * pp[n];
         sgn = -sgn;
       }
       c[0] = s0;
     }
+#pragma unroll
     for (int k = 1; k < 7; ++k) {
       double s = 0.0;
       double binom = 1.0;
       double sgn = ((k - 1) & 1) ? -1.0 : 1.0;
+#pragma unroll
       for (int m = 0; m <= 10; ++m) {
-        s += (sgn * binom * pp[m]) / static_cast<double>(m + k + 1);
+        s += (sgn * binom / static_cast<double>(m + k + 1)) * pp[m];
         sgn = -sgn;
         binom = binom * static_cast<double>(m + k + 1) / static_cast<double>(m + 1);
       }
@@ -1260,6 +1247,16 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
             oz);
   }
 
+  // Reuse dead product scratch for inverse outer spans of separated triples.
+  // Zero marks a close pair; the corresponding weight still needs a Taylor jet.
+  if (need_scalar_R || need_L_notL) {
+    parallel_for(dev, rr, [=] __device__(i64 idx) {
+      const double u = d_lam[idx % r64], v = d_lam[idx / r64];
+      const double lo = fmin(u, v), hi = fmax(u, v);
+      const double scale = is_mode2 ? sh_interval_scale(lo, hi) : 1.0;
+      d_r2[idx] = hi - lo > 1.0e-2 * scale ? 1.0 / (hi - lo) : 0.0;
+    });
+  }
   // 3) S x S with t outside S. Use the existing DD1 table on the adjacent intervals.
   // The split-cluster paths retain their original 1e-2 outer-span threshold, not the
   // residual path's 2e-2. For t > Q, read [Q,t] so neighboring P threads share it.
@@ -1280,25 +1277,24 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
       const double xp = d_lam[P];
       const double xq = d_lam[Q];
       const double d1_pq = d_dd1[P + Q * r64];
-      const double* r1_colP = d_r1 + P * r64;
       const double* r1_colQ = d_r1 + Q * r64;
-      const double* c0_colP = d_c0t + P * r64;
       const double* c0_colQ = d_c0t + Q * r64;
       double acc = 0.0;
       for (int k = 0; k < n_act_R; ++k) {
         const i64 t = d_act_R[k];
-        const double term = c0_colP[t] * r1_colQ[t] - r1_colP[t] * c0_colQ[t];
+        // Adjacent lanes use adjacent P. Y1^T = -Y1 and M0^T = M0.
+        const double term = d_c0t[P + t * r64] * r1_colQ[t] + d_r1[P + t * r64] * c0_colQ[t];
         if (term == 0.0) continue;
         const double xt = d_lam[t];
         double w2;
         if (is_mode2 && xt < xp) {
-          if (xq - xt > 1.0e-2 * sh_interval_scale(xt, xq)) {
-            w2 = (d1_pq - d_dd1[P + t * r64]) / (xq - xt);
+          if (const double inv = d_r2[Q + t * r64]) {
+            w2 = (d1_pq - d_dd1[P + t * r64]) * inv;
           } else {
             w2 = r_sh_dd2_close(xt, xp, xq);
           }
-        } else if (xt - xp > 1.0e-2) {
-          w2 = (d_dd1[Q + t * r64] - d1_pq) / (xt - xp);
+        } else if (const double inv = d_r2[P + t * r64]) {
+          w2 = (d_dd1[Q + t * r64] - d1_pq) * inv;
         } else {
           w2 = is_mode2 ? r_sh_dd2_close(xp, xq, xt) : h_dd2(xp, xt, xq);
         }
@@ -1324,18 +1320,16 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
       const double xq = d_lam[Q];
       const double d1_pq = d_dd1[P + Q * r64];
       const double* r1_colP = d_r1 + P * r64;
-      const double* r1_colQ = d_r1 + Q * r64;
       const double* c0_colP = d_c0t + P * r64;
-      const double* c0_colQ = d_c0t + Q * r64;
       double acc = 0.0;
       for (int k = 0; k < n_act_notL; ++k) {
         const i64 t = d_act_notL[k];
-        const double term = c0_colP[t] * r1_colQ[t] - r1_colP[t] * c0_colQ[t];
+        // L pairs are sorted by P then Q, so traverse Q contiguously.
+        const double term = -c0_colP[t] * d_r1[Q + t * r64] - r1_colP[t] * d_c0t[Q + t * r64];
         if (term == 0.0) continue;
         const double xt = d_lam[t];
-        const double w2 = xt - xp > 1.0e-2 * sh_interval_scale(xp, xt)
-                              ? (d_dd1[Q + t * r64] - d1_pq) / (xt - xp)
-                              : r_sh_dd2_close(xp, xq, xt);
+        const double inv = d_r2[P + t * r64];
+        const double w2 = inv ? (d_dd1[Q + t * r64] - d1_pq) * inv : r_sh_dd2_close(xp, xq, xt);
         acc += w2 * term;
       }
       d_r4[P + Q * r64] += acc;
@@ -1821,13 +1815,12 @@ struct DysonAuxSolver {
   void stage_next(const double* pi0) {
     int r = 0;
     next_rank = -1;
-    if (!factor_psd_pivchol(*dev, naux, pi0, d_nr, r)) return;
+    if (!factor_host_pi0(*dev, naux, next_y, d_nr, r)) return;
     next_rank = r;
     if (r > 0) {
       v7_gemm(*dev, 'N', 'N', naux, r, naux, 1.0, d_k_aux, naux, d_nr, naux, 0.0, d_tmpp3, naux, oz);
       v7_gemm(*dev, 'T', 'N', r, r, naux, 1.0, d_nr, naux, d_tmpp3, naux, 0.0, d_y0, r, oz);
       symmetrize_cm(*dev, r, d_y0);
-      next_y.reserve(static_cast<i64>(naux) * naux);
       next_y.resize(static_cast<i64>(r) * r);
       dev->download(next_y.data(), d_y0, next_y.size() * sizeof(double));
     }
@@ -1881,6 +1874,23 @@ struct DysonAuxSolver {
     auto& ar = device.arena();
     const i64 naux64 = naux;
     const i64 nn = naux64 * naux64;
+
+    // Both Log-RPA metrics are independent of K. Stage the same symmetrized
+    // LAPACK inputs before submitting K so the eigensolves can run while
+    // the device is busy. Reuse the two bounded host lookahead matrices.
+    const bool stage_sqrt = run_dyson && !is_drpa && ralda_mode == 2 && do_mr_log_rpa && mr_eta == 0.0 &&
+                            need_mag && naux >= 64 && naux <= 512 && host_lapack::available();
+    if (stage_sqrt) {
+      ArenaScope sc_sqrt(ar);
+      double* uv = ar.alloc<double>(nn);
+      for (int j = 0; j < 2; ++j) {
+        auto& a = log_factor[j].a;
+        a.resize(nn);
+        device.copy(uv, j ? d_v_lo : d_v_hi, nn * sizeof(double));
+        symmetrize_cm(device, naux, uv);
+        device.download(a.data(), uv, nn * sizeof(double));
+      }
+    }
 
     if (run_dyson) {
       if (is_drpa) {
@@ -1993,14 +2003,27 @@ struct DysonAuxSolver {
     }
     if (!run_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa) return;
 
+    if (stage_sqrt) {
+      h_eig.resize(2 * naux);
+      for (int j = 0; j < 2; ++j) {
+        const int info = host_lapack::syevd_batch(naux, 1, log_factor[j].a.data(), nn, h_eig.data() + j * naux, naux);
+        LDFT_REQUIRE(info == 0, "gto_v7_nmr: Log-RPA metric eigensolve failed with info " << info);
+      }
+    }
     auto build_psd_sqrt = [&](const double* d_src, double* d_dst) {
       ArenaScope sc_sq(ar);
       double* d_uv = ar.alloc<double>(nn);
       double* d_wv = ar.alloc<double>(naux);
       double* d_tmpv = ar.alloc<double>(nn);
-      device.copy(d_uv, d_src, static_cast<std::size_t>(nn) * sizeof(double));
-      std::vector<double> h_wv;
-      sym_eigh(device, naux, d_uv, d_wv, h_wv);
+      if (stage_sqrt) {
+        const int j = d_src == d_v_lo;
+        device.upload(d_uv, log_factor[j].a.data(), nn * sizeof(double));
+        device.upload(d_wv, h_eig.data() + j * naux, naux * sizeof(double));
+      } else {
+        device.copy(d_uv, d_src, static_cast<std::size_t>(nn) * sizeof(double));
+        std::vector<double> h_wv;
+        sym_eigh(device, naux, d_uv, d_wv, h_wv);
+      }
       parallel_for(device, nn, [=] __device__(i64 idx) {
         const i64 col = idx / naux64;
         const double wv = d_wv[col];
@@ -2429,7 +2452,11 @@ struct DysonAuxSolver {
         parallel_for(device, rr, [=] __device__(i64 idx) {
           const i64 p = idx % r64;
           const i64 q = idx / r64;
-          r1[idx] = q_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
+          if (p <= q) {
+            const double v = q_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
+            r1[idx] = v;
+            r1[q + p * r64] = v;
+          }
         });
         v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz_resp);
         v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 0.0, d_wc0, naux, oz_resp);
@@ -2456,9 +2483,12 @@ struct DysonAuxSolver {
           parallel_for(device, rr, [=] __device__(i64 idx) {
             const i64 p = idx % r64;
             const i64 q = idx / r64;
-            const double r1v = r_sh_dd1(lam_p[p], lam_p[q]);
-            dd1[idx] = r1v;
-            rm0[idx] = r1v * c0t[idx];
+            if (p <= q) {
+              const double r1v = r_sh_dd1(lam_p[p], lam_p[q]);
+              const double v = r1v * c0t[idx];
+              dd1[idx] = dd1[q + p * r64] = r1v;
+              rm0[idx] = rm0[q + p * r64] = v;
+            }
           });
           parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
             const i64 col = idx / naux64;
@@ -2509,7 +2539,11 @@ struct DysonAuxSolver {
             parallel_for(device, rr, [=] __device__(i64 idx) {
               const i64 p = idx % r64;
               const i64 q = idx / r64;
-              r1[idx] = f_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
+              if (p <= q) {
+                const double v = f_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
+                r1[idx] = v;
+                r1[q + p * r64] = v;
+              }
             });
             v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_nr, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz_resp);
             if (d_m_v_lo) {
@@ -3242,7 +3276,10 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
     });
     // Exact zero-cost analytic frequency derivative de(w_m)/dw_m = Tr[Wc0 * dPi0/dw_m] = -4*s * <Xi, Yr>.
     if (out_de_dw) {
-      out_de_dw[m] = (-4.0 * kSpinFactor) * dot_prod(dev, nbuf, d_xi, d_yr, dyson.d_acc);
+      const auto dot = reduce_sum<1>(dev, nbuf, [=] __device__(i64 idx, double* acc) {
+        acc[0] += d_xi[idx] * d_yr[idx];
+      });
+      out_de_dw[m] = (-4.0 * kSpinFactor) * dot[0];
     }
 
     // Pi0 is dead after the mode-2 ground response. Recompute just Xr for
@@ -3256,7 +3293,10 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
         d_s3[idx] = d_b0[idx] * (d * inv);
       });
       form_pi0(d_s3);
-      dyson.stage_next(d_pi0);
+      // The next Y is dead until the next eigensolve. Stage Pi0 there
+      // before submitting P0 and Pi1 so the CPU pivoting overlaps them.
+      dyson.next_y.resize(nn);
+      dev.download(dyson.next_y.data(), d_pi0, nn * sizeof(double));
     }
 
     // P0_vv += (-2s*scale) * (yr_pa^T xr_pa - yi_pa^T xi_pa)
@@ -3288,6 +3328,8 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
           const i64 tr = idx / naux64 + (idx % naux64) * naux64;
           d_pi1[idx] = (2.0 * kSpinFactor) * (d_tmpp[idx] - d_tmpp[tr]);
         });
+
+        if (stage && x == 0) dyson.stage_next(d_pi0);
 
         // 4b) Compute d_wc1 (1*nn) from d_pi1 using frequency-common Dyson + MR-Ring factors
         dyson.eval_mag(d_pi0, d_pi1, d_wc1, fstate);

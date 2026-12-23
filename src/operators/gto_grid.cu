@@ -16,6 +16,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
+#include "numerics/ozaki_digits.cuh"
 #include "operators/gto_rpa.hpp"
 #include "operators/xc_generated.hpp"
 #include "operators/xc_sr.hpp"
@@ -80,17 +81,17 @@ void response_points(const Device& dev, const GtoXc& xc, int n, F f) {
 // na = 200..500 while keeping slice-major A/B chunks (k <= 4096) resident in L2 cache.
 __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_exp_warp(const double* __restrict__ a, i64 lda,
                                                        const double* __restrict__ b, i64 ldb,
-                                                       const double* __restrict__ q, int na, int l0, int kl,
+                                                       const double* __restrict__ q, int na, int nb, int l0, int kl,
                                                        int* __restrict__ ea, int* __restrict__ eb) {
   const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
-  if (r >= na) return;
-  const double* ra = a + static_cast<i64>(r) * lda + l0;
-  const double* rb = b ? (b + static_cast<i64>(r) * ldb + l0) : nullptr;
+  if (r >= max(na, nb)) return;
+  const double* ra = r < na ? a + static_cast<i64>(r) * lda + l0 : nullptr;
+  const double* rb = b && r < nb ? (b + static_cast<i64>(r) * ldb + l0) : nullptr;
   double ma = 0.0, mb = 0.0;
   for (int l = lane; l < kl; l += 32) {
-    const double va = ra[l];
-    const double vb = rb ? rb[l] : (va * q[l0 + l]);
+    const double va = ra ? ra[l] : 0.;
+    const double vb = rb ? rb[l] : (b ? 0. : va * q[l0 + l]);
     ma = fmax(ma, fabs(va));
     mb = fmax(mb, fabs(vb));
   }
@@ -102,15 +103,16 @@ __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_exp_warp(const double* __restrict_
     int exa = 0, exb = 0;
     if (ma > 0.0) frexp(ma, &exa);
     if (mb > 0.0) frexp(mb, &exb);
-    ea[r] = exa;
-    eb[r] = exb;
+    if (r < na) ea[r] = exa;
+    if (r < nb) eb[r] = exb;
   }
 }
 
 __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_slice_kernel(const double* __restrict__ a, i64 lda,
                                                            const double* __restrict__ b, i64 ldb,
-                                                           const double* __restrict__ q, int na, int na16, int l0,
-                                                           int kl, int kp, const int* __restrict__ ea,
+                                                           const double* __restrict__ q, int na, int nb,
+                                                           int na16, int nb16, int l0, int kl, int kp,
+                                                           const int* __restrict__ ea,
                                                            const int* __restrict__ eb, int s, int8_t* __restrict__ as,
                                                            int8_t* __restrict__ bs) {
   constexpr int kT = 32;
@@ -119,46 +121,33 @@ __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_slice_kernel(const double* __restr
   const int l = l_base + tx;
   if (l >= kp) return;
   const double ql = (!b && l < kl) ? q[l0 + l] : 0.0;
-  const i64 slice_stride = static_cast<i64>(na16) * kp;
+  const i64 sa = static_cast<i64>(na16) * kp, sb = static_cast<i64>(nb16) * kp;
   for (int y = ty; y < kT; y += blockDim.y) {
     const int r = r0 + y;
-    if (r >= na16) continue;
     const i64 off = static_cast<i64>(r) * kp + l;
-    if (r >= na || l >= kl) {
-      for (int t = 0; t < s; ++t) {
-        as[t * slice_stride + off] = 0;
-        bs[t * slice_stride + off] = 0;
-      }
-      continue;
-    }
-    const double va = a[static_cast<i64>(r) * lda + l0 + l];
-    const double vb = b ? b[static_cast<i64>(r) * ldb + l0 + l] : (va * ql);
-    double xa = ldexp(va, -ea[r]);
-    double xb = ldexp(vb, -eb[r]);
-    for (int t = 0; t < s; ++t) {
-      xa *= 128.0;
-      const int da = static_cast<int>(xa);
-      xa -= da;
-      as[t * slice_stride + off] = static_cast<int8_t>(da);
-
-      xb *= 128.0;
-      const int db = static_cast<int>(xb);
-      xb -= db;
-      bs[t * slice_stride + off] = static_cast<int8_t>(db);
+    auto put = [&](double x, int scale, int8_t* out, i64 stride) {
+      if (s == 8) ozaki_store_digits<8>(x, scale, s, out, stride);
+      else ozaki_store_digits<0>(x, scale, s, out, stride);
+    };
+    const double va = r < na && l < kl ? a[static_cast<i64>(r) * lda + l0 + l] : 0.;
+    if (r < na16) put(va, r < na ? ea[r] : 0, as + off, sa);
+    if (r < nb16) {
+      const double vb = b ? (r < nb && l < kl ? b[static_cast<i64>(r) * ldb + l0 + l] : 0.) : va * ql;
+      put(vb, r < nb ? eb[r] : 0, bs + off, sb);
     }
   }
 }
 
 __global__ LDFT_HIP_BOUNDS(64) void ozaki_fill_batch_ptrs(const int8_t* as, const int8_t* bs, int32_t* sum,
-                                                          i64 slice_stride, i64 mat_stride, int s, const void** d_a,
+                                                          i64 sa, i64 sb, i64 mat_stride, int s, const void** d_a,
                                                           const void** d_b, void** d_c) {
   if (threadIdx.x != 0) return;
   int idx = 0;
   for (int d = 2; d <= s + 1; ++d) {
     for (int p = 0; p < d - 1; ++p) {
       const int q = (d - 2) - p;
-      d_a[idx] = as + p * slice_stride;
-      d_b[idx] = bs + q * slice_stride;
+      d_a[idx] = as + p * sa;
+      d_b[idx] = bs + q * sb;
       d_c[idx] = sum + idx * mat_stride;
       ++idx;
     }
@@ -166,10 +155,10 @@ __global__ LDFT_HIP_BOUNDS(64) void ozaki_fill_batch_ptrs(const int8_t* as, cons
 }
 
 __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_epilogue(const int32_t* __restrict__ sum, i64 mat_stride, int na,
-                                                       int na16, int s, const int* __restrict__ ea,
+                                                       int nb, int na16, int s, const int* __restrict__ ea,
                                                        const int* __restrict__ eb, bool add, double* __restrict__ sub) {
   const i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const i64 total = static_cast<i64>(na) * na;
+  const i64 total = static_cast<i64>(na) * nb;
   if (idx >= total) return;
   const int i = static_cast<int>(idx % na);
   const int j = static_cast<int>(idx / na);
@@ -190,30 +179,31 @@ __global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_epilogue(const int32_t* __restrict
 }
 
 bool batched_ozaki_tn_multi(Device& dev, int n, int na, int ncomp, const double* a0, i64 a_comp_stride, i64 lda,
-                            const double* b, i64 ldb, const double* q, double* sub, bool add) {
-  if (!ozaki_enabled(dev) || na < 32 || n < 16) return false;
+                            const double* b, i64 ldb, const double* q, double* sub, bool add, int cols = 0) {
+  const int nb = cols ? cols : na;
+  if (!ozaki_enabled(dev) || std::min(na, nb) < 32 || n < 16) return false;
   const char* sv = std::getenv("LOUPDFT_OZAKI_SLICES");
   const int s = (sv && *sv) ? std::atoi(sv) : 8;
   if (s < 2 || s > 9) return false;
-  if (static_cast<double>(na) * na * n * ncomp < 16777216.0) return false;
+  if (static_cast<double>(na) * nb * n * ncomp < 16777216.0) return false;
   constexpr int kmax = 4096;
   const int kc = std::min(n, kmax);
   const int kp_max = (kc + 15) / 16 * 16;
   const int na16 = (na + 15) / 16 * 16;
   const int nbatch = s * (s + 1) / 2;
-  const i64 slice_stride_max = static_cast<i64>(na16) * kp_max;
-  const i64 mat_stride = static_cast<i64>(na16) * na16;
-  const std::size_t need = static_cast<std::size_t>(2LL * s * slice_stride_max + 4LL * nbatch * mat_stride + 8LL * na +
-                                                    24LL * nbatch + 65536);
+  const int nb16 = (nb + 15) / 16 * 16;
+  const i64 mat_stride = static_cast<i64>(na16) * nb16;
+  const std::size_t need = static_cast<std::size_t>(i64(na16 + nb16) * s * kp_max + 4LL * nbatch * mat_stride +
+                                                    4LL * (na + nb) + 24LL * nbatch + 65536);
   auto& ar = dev.arena();
   if (ar.capacity() - ar.used() < need) return false;
 
   ArenaScope sc(ar);
-  int8_t* as = ar.alloc<int8_t>(static_cast<i64>(s) * slice_stride_max);
-  int8_t* bs = ar.alloc<int8_t>(static_cast<i64>(s) * slice_stride_max);
+  int8_t* as = ar.alloc<int8_t>(static_cast<i64>(s) * na16 * kp_max);
+  int8_t* bs = ar.alloc<int8_t>(static_cast<i64>(s) * nb16 * kp_max);
   int32_t* sum = ar.alloc<int32_t>(static_cast<i64>(nbatch) * mat_stride);
   int* ea = ar.alloc<int>(na);
-  int* eb = ar.alloc<int>(na);
+  int* eb = ar.alloc<int>(nb);
   const void** d_a = ar.alloc<const void*>(nbatch);
   const void** d_b = ar.alloc<const void*>(nbatch);
   void** d_c = ar.alloc<void*>(nbatch);
@@ -226,27 +216,28 @@ bool batched_ozaki_tn_multi(Device& dev, int n, int na, int ncomp, const double*
     for (int l0 = 0; l0 < n; l0 += kc) {
       const int kl = std::min(kc, n - l0);
       const int kp = (kl + 15) / 16 * 16;
-      const i64 slice_stride = static_cast<i64>(na16) * kp;
       if (kp != last_kp) {
-        ozaki_fill_batch_ptrs<<<1, 64, 0, dev.stream()>>>(as, bs, sum, slice_stride, mat_stride, s, d_a, d_b, d_c);
+        ozaki_fill_batch_ptrs<<<1, 64, 0, dev.stream()>>>(as, bs, sum, i64(na16) * kp, i64(nb16) * kp,
+                                                          mat_stride, s, d_a, d_b, d_c);
         LDFT_CUDA(gpuGetLastError());
         last_kp = kp;
       }
-      ozaki_tn_exp_warp<<<(na + 7) / 8, 256, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, l0, kl, ea, eb);
+      const int width = std::max(na, nb);
+      ozaki_tn_exp_warp<<<(width + 7) / 8, 256, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, nb, l0, kl, ea, eb);
       LDFT_CUDA(gpuGetLastError());
-      const dim3 sgrid((kp + 31) / 32, (na16 + 31) / 32), sblk(32, 8);
-      ozaki_tn_slice_kernel<<<sgrid, sblk, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, na16, l0, kl, kp, ea, eb, s, as,
-                                                              bs);
+      const dim3 sgrid((kp + 31) / 32, (width + 31) / 32), sblk(32, 8);
+      ozaki_tn_slice_kernel<<<sgrid, sblk, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, nb, na16, nb16,
+                                                              l0, kl, kp, ea, eb, s, as, bs);
       LDFT_CUDA(gpuGetLastError());
 
       const cublasStatus_t st = cublasGemmBatchedEx(
-          dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, na16, na16, kp, &one, d_a, CUDA_R_8I, kp, d_b, CUDA_R_8I, kp, &zero,
+          dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, na16, nb16, kp, &one, d_a, CUDA_R_8I, kp, d_b, CUDA_R_8I, kp, &zero,
           d_c, CUDA_R_32I, na16, nbatch, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
       if (st == CUBLAS_STATUS_NOT_SUPPORTED && comp == 0 && l0 == 0) return false;
       LDFT_REQUIRE(st == CUBLAS_STATUS_SUCCESS, "batched_ozaki_tn: cuBLAS INT8 status " << st);
 
-      const i64 nout = static_cast<i64>(na) * na;
-      ozaki_tn_epilogue<<<(nout + 255) / 256, 256, 0, dev.stream()>>>(sum, mat_stride, na, na16, s, ea, eb,
+      const i64 nout = static_cast<i64>(na) * nb;
+      ozaki_tn_epilogue<<<(nout + 255) / 256, 256, 0, dev.stream()>>>(sum, mat_stride, na, nb, na16, s, ea, eb,
                                                                       !first_write, sub);
       LDFT_CUDA(gpuGetLastError());
       first_write = false;
@@ -255,6 +246,22 @@ bool batched_ozaki_tn_multi(Device& dev, int n, int na, int ncomp, const double*
   return true;
 }
 #endif
+
+// Long magnetic reductions with mid-size active panels are large enough
+// to batch all 36 slice pairs together. Keep small panels, explicit precision
+// overrides, wide grids and all FP64 residual checks on their existing paths.
+void magnetic_tn(Device& dev, const GtoXc& xc, int na, int rows, const double* a, int lda,
+                 const double* b, int ldb, double* c, int cols = 0) {
+#if !defined(LDFT_HIP)
+  if (na >= 80 && response_dgemm(xc, true, na) && !dev.gemm_emulation_mode()) {
+    const char* sv = std::getenv("LOUPDFT_OZAKI_SLICES");
+    if ((!sv || !*sv || std::atoi(sv) == 8) &&
+        batched_ozaki_tn_multi(dev, rows, na, 1, a, 0, lda, b, ldb, nullptr, c, false, cols))
+      return;
+  }
+#endif
+  response_gemm(dev, xc, 'T', na, rows, a, lda, b, ldb, 0., c, cols);
+}
 
 // One contiguous run of grid points (or AO rows) per block. In particular the
 // pointwise projections need no integer division by a variable chunk size.
@@ -2205,7 +2212,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
         if (mgga) lhs[i] += 2.0 * vv[4LL * n + g] * pm[(a + 1) * n + g];
       });
       pt.mark("lhs");
-      response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub);
+      magnetic_tn(dev_, xc, na, n, phi, static_cast<int>(ld), lhs, n, sub);
       if (splits) {
         // Only M is symmetric; the preceding density/gradient product is not.
         parallel_for(dev_, i64(na) * na, [=] __device__(i64 i) {
@@ -3446,7 +3453,8 @@ bool GtoGrid::fxc_project(const GtoXc& xc, const double* dm, const double* right
         u[(z + 1) * n] += t * (sy * p[0] - py[0]);
       }
     });
-    response_gemm(dev_, xc, 'T', na, ld, phi, ld, panel, ld, 0., xs, ny);
+    if (magnetic) magnetic_tn(dev_, xc, na, ld, phi, ld, panel, ld, xs, ny);
+    else response_gemm(dev_, xc, 'T', na, ld, phi, ld, panel, ld, 0., xs, ny);
     parallel_for(dev_, i64(na) * nw, [=] __device__(i64 i) {
       const int m = i % na, k = i / na, j = ids[m];
       double value = xs[i];
