@@ -133,8 +133,11 @@ class GtoGrid {
   // host; null: none). vxc and vxc_giao then add v_PBE[rho + rho_f] - v_PBE[rho] to the potential and
   // E_PBE[rho + rho_f] - E_PBE[rho] - E_PBE[rho_f] to the energy. LDA / GGA potentials, RKS only.
   void set_frozen_density(const double* rho);
+  void set_frozen_orbitals(GtoGrid& source, const double* x, int ncol);  // x: host, nao of source x ncol
   // rho, grad rho of D = 2 X X^T (x: device nao x ncol) on the points: 4 x npoints, the caller's order, host.
   void density_values(const double* x, int ncol, double* rho);
+  // The same on the device, chunk-major (4 n values per chunk at 4 p0); out must be zero.
+  void density_device(const double* x, int ncol, double* out);
   // v: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   // va, vb: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
@@ -255,6 +258,10 @@ class GtoGrid {
   double* pv_ref_uks_ = nullptr;  // lazy 10 npoints (5 alpha + 5 beta per chunk at 10 p0), gpuMalloc
   double* rg_ref_uks_ = nullptr;  // lazy 10 npoints reference (ra, gra, ta, rb, grb, tb), gpuMalloc
   int ref_kind_uks_ = -1;
+  static long long next_id();
+  const long long id_ = next_id();
+  long long frozen_source_ = -1;  // id_ of the grid that frozen_map_ (4 npoints, gpuMalloc) reads from
+  i64* frozen_map_ = nullptr;
   double* frozen_ = nullptr;  // 4 npoints, chunk-major (4 n per chunk at 4 p0), gpuMalloc; null: none
   double* wt_c_ = nullptr;   // lazy npoints (RKS Dobson current weight w * v_tau / rho), gpuMalloc
   double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc

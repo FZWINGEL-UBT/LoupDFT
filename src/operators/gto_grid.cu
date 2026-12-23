@@ -2,6 +2,7 @@
 #include "operators/gto_grid.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -1197,7 +1198,13 @@ void GtoGrid::eval_ao(int c, double* phi) {
   });
 }
 
+long long GtoGrid::next_id() {
+  static std::atomic<long long> next{0};
+  return next++;
+}
+
 GtoGrid::~GtoGrid() {
+  if (frozen_map_) (void)gpuFree(frozen_map_);
   if (phi_cache_ && !phi_tail_.data) (void)gpuFree(phi_cache_);
   if (pv_ref_uks_) (void)gpuFree(pv_ref_uks_);
   if (rg_ref_uks_) (void)gpuFree(rg_ref_uks_);
@@ -1377,7 +1384,57 @@ void GtoGrid::set_frozen_density(const double* rho) {
   dev_.upload(frozen_, h.data(), h.size() * sizeof(double));
 }
 
+void GtoGrid::set_frozen_orbitals(GtoGrid& source, const double* x, int ncol) {
+  LDFT_REQUIRE(source.npoints_ == npoints_ && ncol > 0, "gto: the frozen orbitals' grid has other points");
+  if (!frozen_)
+    LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&frozen_), 4 * sizeof(double) * static_cast<std::size_t>(npoints_)));
+  if (frozen_source_ != source.id_) {   // element of the source's chunked array for every element of ours
+    std::vector<i64> at(npoints_), stride(npoints_), map(4 * static_cast<std::size_t>(npoints_));
+    for (const auto& c : source.chunks_)
+      for (i64 g = 0; g < c.n; ++g) {
+        at[source.perm_[c.p0 + g]] = 4 * static_cast<i64>(c.p0) + g;
+        stride[source.perm_[c.p0 + g]] = c.n;
+      }
+    for (const auto& c : chunks_)
+      for (int a = 0; a < 4; ++a)
+        for (i64 g = 0; g < c.n; ++g) {
+          const int q = perm_[c.p0 + g];
+          map[4 * static_cast<i64>(c.p0) + a * static_cast<i64>(c.n) + g] = at[q] + a * stride[q];
+        }
+    if (!frozen_map_)
+      LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&frozen_map_), map.size() * sizeof(i64)));
+    dev_.upload(frozen_map_, map.data(), map.size() * sizeof(i64));
+    frozen_source_ = source.id_;
+  }
+  auto& ar = source.dev_.arena();
+  ArenaScope sc(ar);
+  double* xd = ar.alloc<double>(static_cast<i64>(source.nao_) * ncol);
+  double* rho = ar.alloc_zero<double>(4LL * npoints_);
+  source.dev_.upload(xd, x, static_cast<std::size_t>(source.nao_) * ncol * sizeof(double));
+  source.density_device(xd, ncol, rho);
+  LDFT_CUDA(gpuStreamSynchronize(source.dev_.stream()));
+  double* to = frozen_;
+  const i64* map = frozen_map_;
+  parallel_for(dev_, 4LL * npoints_, [=] __device__(i64 i) { to[i] = rho[map[i]]; });
+  LDFT_CUDA(gpuStreamSynchronize(dev_.stream()));   // rho belongs to the other device's arena
+}
+
 void GtoGrid::density_values(const double* x, int ncol, double* rho) {
+  ArenaScope sc(dev_.arena());
+  double* out = dev_.arena().alloc_zero<double>(4LL * npoints_);
+  density_device(x, ncol, out);
+  std::vector<double> h(4 * static_cast<std::size_t>(npoints_));
+  dev_.download(h.data(), out, h.size() * sizeof(double));
+#pragma omp parallel for schedule(static)
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const i64 p0 = chunks_[c].p0, n = chunks_[c].n;
+    for (i64 g = 0; g < n; ++g)
+      for (int a = 0; a < 4; ++a) rho[4LL * perm_[p0 + g] + a] = h[4 * p0 + a * n + g];
+  }
+}
+
+// rho and grad rho of 2 X X^T, chunk-major (4 n values per chunk at 4 p0); out must be zero.
+void GtoGrid::density_device(const double* x, int ncol, double* out) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nm = nact_max_;
@@ -1385,7 +1442,6 @@ void GtoGrid::density_values(const double* x, int ncol, double* rho) {
   float* pf = ar.alloc<float>(4LL * nb * nm);
   float* xs = ar.alloc<float>(static_cast<i64>(nm) * ncol);
   float* px = ar.alloc<float>(4LL * nb * ncol);
-  double* out = ar.alloc_zero<double>(4LL * npoints_);
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
@@ -1406,14 +1462,6 @@ void GtoGrid::density_values(const double* x, int ncol, double* rho) {
       }
       for (int a = 0; a < 4; ++a) o[a * static_cast<i64>(n) + g] = 2.0 * r[a];
     });
-  }
-  std::vector<double> h(4 * static_cast<std::size_t>(npoints_));
-  dev_.download(h.data(), out, h.size() * sizeof(double));
-#pragma omp parallel for schedule(static)
-  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
-    const i64 p0 = chunks_[c].p0, n = chunks_[c].n;
-    for (i64 g = 0; g < n; ++g)
-      for (int a = 0; a < 4; ++a) rho[4LL * perm_[p0 + g] + a] = h[4 * p0 + a * n + g];
   }
 }
 

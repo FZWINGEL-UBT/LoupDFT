@@ -151,7 +151,8 @@ static_assert(3 * ((kMaxLPair + 3) / 2 + 1) <= 32);
 // One warp walks a stripe of the shell triangle for one nucleus. Lanes build
 // (axis,root) tables in parallel, then consume (Cartesian pair,root) products.
 __global__ void magnetic_kernel(GtoDf::DevBasis orb, const double* rys, const double* centres, double uniform_zeta,
-                                const double* zetas, const double* density, int pitch, double* partial) {
+                                const double* zetas, const double* density, const i64* list, i64 listed, int pitch,
+                                double* partial) {
   extern __shared__ double shared[];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int stripe = kWarps * blockIdx.x + warp, stripes = kWarps * gridDim.x;
@@ -160,9 +161,9 @@ __global__ void magnetic_kernel(GtoDf::DevBasis orb, const double* rys, const do
   const double zeta = zetas ? zetas[atom] : uniform_zeta;
   double* rw = shared + warp * pitch;
   const i64 nc = orb.ncart, nn = nc * nc;
-  const i64 pairs = i64(orb.nshell) * (orb.nshell + 1) / 2;
   double acc[kComponents] = {};
-  for (i64 pair = stripe; pair < pairs; pair += stripes) {
+  for (i64 at = stripe; at < listed; at += stripes) {
+    const i64 pair = list[at];
     const int ia = int(sqrt(2.0 * pair + 0.25) - 0.5), ib = pair - i64(ia) * (ia + 1) / 2;
     const Shell a = orb.shells[ia], b = orb.shells[ib];
     const int na = (a.l + 1) * (a.l + 2) / 2, nb = (b.l + 1) * (b.l + 2) / 2;
@@ -503,8 +504,42 @@ void NuclearShielding::contract(Device& dev, const GtoDf::DevBasis& orb, const d
   const int nr = (2 * lmax + 3) / 2 + 1;
   const int pitch = nr * (2 + 3 * (lmax + 1) * (lmax + 3));
   const int batch = std::min(128, end - begin);
+  // Shell pairs that can contribute: largest density element times the Gaussian product, with a margin for the
+  // derivative and moment factors. Distant pairs dominate the triangle of a large system.
   const i64 pairs = i64(orb.nshell) * (orb.nshell + 1) / 2;
-  const int blocks = std::min<i64>((pairs + kWarps - 1) / kWarps, std::min(2048, 16384 / batch));
+  i64* list = ar.alloc<i64>(pairs);
+  i64 listed = 0;
+  {
+    unsigned char* keep = ar.alloc<unsigned char>(pairs);
+    const i64 nc = orb.ncart;
+    const GtoDf::DevBasis basis = orb;
+    parallel_for(dev, pairs, [=] __device__(i64 pair) {
+      const int ia = int(sqrt(2.0 * pair + 0.25) - 0.5), ib = pair - i64(ia) * (ia + 1) / 2;
+      const Shell a = basis.shells[ia], b = basis.shells[ib];
+      double ab2 = 0, bound = 0, largest = 0;
+      for (int x = 0; x < 3; ++x) ab2 += (a.center[x] - b.center[x]) * (a.center[x] - b.center[x]);
+      for (int m = a.prim; m < a.prim + a.nprim; ++m)
+        for (int n = b.prim; n < b.prim + b.nprim; ++n) {
+          const double p = basis.exps[m] + basis.exps[n];
+          bound += fabs(a.fac * b.fac * basis.coefs[m] * basis.coefs[n]) *
+                   exp(-basis.exps[m] * basis.exps[n] / p * ab2) * (2 * p + 1 / p);
+        }
+      bound *= 6.283185307179586 * (1 + ab2);
+      for (int u = a.cart; u < a.cart + (a.l + 1) * (a.l + 2) / 2; ++u)
+        for (int v = b.cart; v < b.cart + (b.l + 1) * (b.l + 2) / 2; ++v)
+          for (int f = 0; f < 4; ++f)
+            largest = fmax(largest, fmax(fabs(cart[(f * nc + v) * nc + u]), fabs(cart[(f * nc + u) * nc + v])));
+      keep[pair] = bound * largest > 1e-13;
+    });
+    std::vector<unsigned char> host(pairs);
+    dev.download(host.data(), keep, pairs);
+    std::vector<i64> kept;
+    for (i64 q = 0; q < pairs; ++q)
+      if (host[q]) kept.push_back(q);
+    listed = static_cast<i64>(kept.size());
+    if (listed) dev.upload(list, kept.data(), listed * sizeof(i64));
+  }
+  const int blocks = std::max<i64>(1, std::min<i64>((listed + kWarps - 1) / kWarps, std::min(2048, 16384 / batch)));
   const int stripes = kWarps * blocks;
   double* partial = ar.alloc<double>(kComponents * batch * stripes);
   double* result = ar.alloc<double>(kComponents * batch);
@@ -518,7 +553,7 @@ void NuclearShielding::contract(Device& dev, const GtoDf::DevBasis& orb, const d
     // of atom zero records the boundary, even when some ranks have no atoms.
     if (a == 0 && contraction_start) *contraction_start = std::chrono::steady_clock::now();
     magnetic_kernel<<<dim3(blocks, count), 32 * kWarps, kWarps * pitch * sizeof(double), dev.stream()>>>(
-        orb, rys, xyz, zeta, widths, cart, pitch, partial);
+        orb, rys, xyz, zeta, widths, cart, list, listed, pitch, partial);
     LDFT_CUDA(gpuGetLastError());
     reduce_rows(dev, kComponents * count, stripes,
                 [=] __device__(i64 row, i64 col) { return partial[row * stripes + col]; }, result);

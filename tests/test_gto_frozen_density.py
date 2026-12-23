@@ -68,3 +68,40 @@ def test_density_values_and_frozen_potential(solved):
                                   _ptr(points)))
     keep = rho[0] > 1e-8
     assert abs(points.T - va)[:, keep].max() < 1e-6 * abs(va[:, keep]).max()
+
+
+def test_frozen_orbitals_from_another_basis(solved):
+    """The one-step route on the device against the density handed over by the host, for two sources in turn."""
+    from loupdft.gto_grad import _atom_of
+
+    mf, g, api = solved, solved.grids, lib()
+    orb = np.asfortranarray(np.sqrt(2.0) * np.asarray(mf.mo_coeff)[:, :mf.mol.nelectron // 2])
+    points = np.ascontiguousarray(np.column_stack([g.coords, g.weights]))
+    for basis in ("6-31g*", "sto-3g"):
+        water = NativeRKS(gto.M(atom=WATER, basis=basis, verbose=0), xc="pbe0", grid_level=0)
+        water.kernel()
+        c = np.asfortranarray(np.asarray(water.mo_coeff)[:, :5])
+        centres = np.ascontiguousarray(water.mol.atom_coords()[_atom_of(water.mol)])
+        check(api.ldft_gto_set_grid(water.fit._h, len(points), _ptr(points), _ptr(centres), ctypes.c_int(0)))
+        values = np.empty((len(points), 4))
+        check(api.ldft_gto_density_values(water.fit._h, _ptr(c), 5, _ptr(values)))
+        check(api.ldft_gto_set_frozen_density(mf.fit._h, _ptr(values)))
+        v0, e0, u0 = _vxc(mf, orb)
+        check(api.ldft_gto_set_frozen_density(mf.fit._h, None))
+        check(api.ldft_gto_set_frozen_orbitals(mf.fit._h, water.fit._h, _ptr(c), 5))
+        v1, e1, u1 = _vxc(mf, orb)
+        check(api.ldft_gto_set_frozen_density(mf.fit._h, None))
+        water.close()
+        assert abs(v1 - v0).max() < 1e-12 and abs(e1 - e0) < 1e-11 and abs(u1 - u0).max() < 1e-12
+
+
+def test_projected_field_with_external_fit(solved):
+    """An RI potential in the projected J/K field pass equals its own J pass."""
+    fit, mol = solved.fit, solved.mol
+    co = np.asarray(solved.mo_coeff)[:, :mol.nelectron // 2]
+    dm = 2 * co @ co.T
+    c = np.random.default_rng(1).normal(size=fit.naux_raw) * 1e-2
+    plain, both = fit._giao_jk_project(co, dm, 0.25), fit._giao_jk_project(co, dm, 0.25, c)
+    alone = fit.giao_jk(None, c_ext_far=c, need_k=False)[0]
+    assert abs(alone @ co).max() > 1e-4
+    assert abs(both - plain + alone @ co).max() < 1e-10 * max(1.0, abs(plain).max())

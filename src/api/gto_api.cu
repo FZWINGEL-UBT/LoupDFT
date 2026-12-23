@@ -1106,6 +1106,14 @@ int ldft_gto_set_frozen_density(ldft_gto* g, const double* rho) {
   });
 }
 
+int ldft_gto_set_frozen_orbitals(ldft_gto* g, ldft_gto* source, const double* x, int ncol) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(source && !g->mgpu && !source->mgpu && g->grid && source->grid,
+                 "gto: frozen orbitals need two grids on one GPU");
+    g->grid->set_frozen_orbitals(*source->grid, x, ncol);
+  });
+}
+
 int ldft_gto_pbe_points(ldft_gto* g, long long n, const double* rho, double* v) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(!g->mgpu, "gto: point potentials need one GPU");
@@ -1416,8 +1424,8 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
 }
 
 int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
-                             double hybrid, double* out) {
-  return giao_jk(g, co, nocc, d, centres, out, nullptr, true, hybrid);
+                             double hybrid, const double* c_ext_far, double* out) {
+  return giao_jk(g, co, nocc, d, centres, out, nullptr, true, hybrid, c_ext_far);
 }
 
 int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out) {

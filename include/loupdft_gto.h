@@ -186,6 +186,8 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
  * the same points (null: none); closed-shell XC then includes PBE[rho + rho_f] - PBE[rho] - PBE[rho_f]. */
 int ldft_gto_density_values(ldft_gto* g, const double* x, int ncol, double* rho);
 int ldft_gto_set_frozen_density(ldft_gto* g, const double* rho);
+/* Both in one step on the device: the density of 2 X X^T in source's basis (its grid: the same points as g's). */
+int ldft_gto_set_frozen_orbitals(ldft_gto* g, ldft_gto* source, const double* x, int ncol);
 /* PBE potential at n points; rho and v: n x 4 (rho, grad rho; de/drho, 2 de/dsigma grad rho). */
 int ldft_gto_pbe_points(ldft_gto* g, long long n, const double* rho, double* v);
 /* Split host work from activation. order[npoints] depends on xyz, rank count and block, not weights. */
@@ -347,11 +349,11 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
 /* In-core dense DF: contract fields with Co before reduction or download. Outputs are
  * column-major nao x nocc blocks. XC: x = sqrt(2) Co, out = Vxc^(1) Co (3 blocks).
  * J/K: D = 2 Co Co^T (formed on device if d is NULL), out = (-J^(1) + hybrid/2 K^(1)) Co,
- * three blocks; caches B Co.
+ * three blocks; caches B Co. c_ext_far (may be NULL): as for ldft_gto_giao_jk_ext.
  * Right: out = K[X Co^T] Co for each of nset blocks of X, using that same cache. */
 int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const double* x, int nocc, double* out);
 int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
-                             double hybrid, double* out);
+                             double hybrid, const double* c_ext_far, double* out);
 int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out);
 /* Cached B Co from the same orbitals. For three column-major nocc x nocc rotations L,
  * return K[2 Co L Co^T] Co in three column-major nao x nocc blocks (FP64). */

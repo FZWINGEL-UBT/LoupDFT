@@ -578,13 +578,16 @@ def _occupied_exchange(fit, co, left, cosx, single, cached, project=False):
         fit.set_k_single(False)
 
 
-def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings, extra_h1=None):
+def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings, extra_h1=None, c_ext_far=None):
     """Overlap one-electron terms with the device derivatives; transfer only occupied columns for in-core hybrids."""
     from concurrent.futures import ThreadPoolExecutor
 
     fit, hyb = mf.fit, mf.hyb
     cached = bool(hyb) and not cosx and fit._in_core_df
     project = cached and 0 < co.shape[1] <= fit.nao
+    if c_ext_far is not None and not project:   # the projected pass takes the RI potential along; otherwise one J pass
+        j_far = fit.giao_jk(None, c_ext_far=c_ext_far, need_k=False)[0]
+        extra_h1 = j_far if extra_h1 is None else extra_h1 + j_far
 
     def fields():
         if prepared is None:
@@ -626,7 +629,7 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings, extra_h1=None):
         timings["vxc_giao"] = time.perf_counter() - t if mf.kind is not None else 0.0
         t = time.perf_counter()
         if project:
-            jk_o = fit._giao_jk_project(co, dm, hyb)
+            jk_o = fit._giao_jk_project(co, dm, hyb, c_ext_far)
         else:
             minus_j, minus_k = fit._giao_jk_raw(co, dm, cached)
         timings["jk_giao"] = time.perf_counter() - t
@@ -936,12 +939,11 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             k_fits_native.append((fit_j, a_sr))
         if w_klr != 0.0 and fit_lr is not None:
             k_fits_native.append((fit_lr, w_klr))
-    # The projected DF interface uses a closed-shell single-fit density without current response or far-field RI shift.
-    native_rhs = (native and not is_uks and not is_tenxc and not use_current
-                  and giao_2e == "df" and c_ext_far is None)
+    # The projected DF interface uses a closed-shell single-fit density without current response.
+    native_rhs = native and not is_uks and not is_tenxc and not use_current and giao_2e == "df"
     if native_rhs:
         external_time = time.perf_counter() - t0
-        rhs, left = _native_df_rhs(mf, dm_tot, Co, Cv, eo, use_cosx, cphf_single, timings, extra_h1)
+        rhs, left = _native_df_rhs(mf, dm_tot, Co, Cv, eo, use_cosx, cphf_single, timings, extra_h1, c_ext_far)
         timings["int1e"] += external_time
     else:
         prepared = getattr(mf, "_prepared_fields", None) if native else None

@@ -1824,16 +1824,22 @@ class DensityFit:
                        _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
         return out[:, 0], out[:, 1]
 
-    def _giao_jk_project(self, co, dm, hybrid):
-        """Form (-J^(1) + hybrid/2 K^(1)) Co and keep the right factor for response."""
+    def _giao_jk_project(self, co, dm, hybrid, c_ext_far=None):
+        """Form (-J^(1) + hybrid/2 K^(1)) Co and keep the right factor for response. c_ext_far: see giao_jk."""
         from ctypes import c_double
         from ._lib import check, lib
 
         co = np.asfortranarray(co, float)
         out = np.empty((3, co.shape[1], self.nao))
         d = None if dm is None else _ptr(np.asfortranarray(dm, float))
+        cext = None
+        if c_ext_far is not None:
+            far = np.ascontiguousarray(c_ext_far, dtype=float).ravel()
+            if far.shape != (self.naux_raw,):
+                raise ValueError(f"c_ext_far length {far.size} != naux_raw {self.naux_raw}")
+            cext = _ptr(far)
         check(lib().ldft_gto_giao_jk_project(self._h, _ptr(co), co.shape[1], d, _ptr(self.centres()),
-                                             c_double(hybrid), _ptr(out)))
+                                             c_double(hybrid), cext, _ptr(out)))
         self._kright = co.shape[1]
         return out.swapaxes(1, 2)
 
