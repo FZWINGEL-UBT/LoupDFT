@@ -202,9 +202,10 @@ def test_v10_final_iteration_and_zero_axis():
     np.testing.assert_allclose(a @ u, rhs, rtol=0., atol=1.e-12)
 
 
-def test_v10_remote_molecule_and_probes():
+def test_v10_remote_molecule_and_probes(monkeypatch):
     from loupdft.tenxc_v9_magnetic import MagneticProbes
 
+    monkeypatch.setenv('LOUPDFT_GIAO_F32', '0')
     base = gto.M(atom='O 0 0 .11; H 0 .76 -.47; H 0 -.76 -.47', basis='6-31g', verbose=0)
     xyz = base.atom_coords()
     extra = xyz[1] + [.6, .2, .4]
