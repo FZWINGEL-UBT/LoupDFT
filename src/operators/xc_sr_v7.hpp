@@ -21,6 +21,7 @@
 
 #include "core/gpu_api.hpp"
 #include "operators/xc_sr.hpp"
+#include "operators/xc_bulk.hpp"
 #include "operators/xc_v9_coeff.hpp"
 
 namespace ldft::gto {
@@ -1045,7 +1046,7 @@ LDFT_HD inline void v9_rematch(double rs, double z, double coupling, double pw, 
 LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, double omega_lo, double omega_hi,
                                        double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau,
                                        int mr_mode_xc = kV72MrLegacy, double mr_beta = 1.0, double mr_eta = 0.0,
-                                       bool continue_alpha = false) {
+                                       bool continue_alpha = false, bool rematch_bulk = false) {
   e = d_rho = d_sigma = d_tau = 0.0;
   if (rho <= 1e-20) return;
   constexpr double kRsC = 0.62035049089940001667;
@@ -1081,6 +1082,7 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
 
   double eta_raw = 1.0 - g_lr;
   double deta_drs = -dg_drs;
+  double delta = 0., ddelta = 0.;
   if (has_mr) {
     double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
     const double mr_scale = is_ring ? 1.0 : c_mr_os;
@@ -1100,7 +1102,18 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
       const double dratio_drs = (dmr_drs * ec_pw - ec_mr * dec_pw) / (ec_pw * ec_pw);
       eta_raw -= mr_scale * ratio;
       deta_drs -= mr_scale * dratio_drs;
-      if (eta_raw <= 0.0) eta_raw = deta_drs = 0.0;
+      if (rematch_bulk) {
+        // This is a signed counterterm to (LR+MR), not a standalone
+        // correlation energy. Retaining its analytic continuation through
+        // eta=0 removes the inherited non-gas potential jump. MR cancels
+        // from the Pauli-gated residual at every positive density.
+        double lr, dlr, unused;
+        ueg_mr_os_log_diff<true>(rs, 0., 0., omega_lo, 2., lr, dlr, unused);
+        delta = ec_pw * g_lr - 2. * lr;
+        ddelta = dec_pw * g_lr + ec_pw * dg_drs - 2. * dlr;
+      } else if (eta_raw <= 0.0) {
+        eta_raw = deta_drs = 0.0;
+      }
       if (mr_mode_xc == kV9MrLogRpa) {
         double dz = 0.0;
         v9_rematch(rs, 0.0, mr_eta * mr_scale, ec_pw, dec_pw, 0.0, eta_raw, deta_drs, dz);
@@ -1115,6 +1128,8 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   d_rho = dr * eta + ec * deta_drho;
   d_sigma = ds * eta;
   d_tau = dt * eta;
+  if (rematch_bulk)
+    bulk_lr_rematch(rho, sigma, tau, kF, rs, delta, ddelta, e, d_rho, d_sigma, d_tau);
 }
 
 // Spin-polarized TenXC v7/v7.1/v7.2/v8 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.

@@ -151,7 +151,9 @@ Warm-process dense PBE0 GIAO NMR on **4× NVIDIA A100-SXM4-80GB** (distinct card
 
 ## TenXC Quadrature Node Partitioning (`response_gpus`)
 
-`TenXC`, `TenXC.screened`, and `DensityFit.ri_drpa` accept an explicit `response_gpus` list (see [TenXC Functional](../tenxc.md)):
+[TenXC v10](../tenxc.md) runs on **one GPU**. Leave `LOUPDFT_GTO_GPUS` unset and omit `scf_options["gpus"]`; the distributed `NativeRKS` examples above and `response_gpus` below are not v10 options.
+
+`TenXC`, `TenXC.screened`, and `DensityFit.ri_drpa` accept an explicit `response_gpus` list (see [TenXC API](../reference/api.md#tenxc-functional)):
 
 ```python
 from loupdft.tenxc import TenXC

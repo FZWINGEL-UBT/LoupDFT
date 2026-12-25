@@ -90,6 +90,19 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 
 ---
 
+## TenXC v10: molecular GIAO and SignedMid { #tenxc-v10-sources }
+
+The [v10 energy model](../tenxc.md#energy-model) combines these ingredients. The midpoint window, scalar screening projection and signed bulk subtraction are model choices, not identities proved by these papers.
+
+| Ingredient | Primary sources |
+| --- | --- |
+| Midpoint exchange and range separation | A. D. Becke, [*J. Chem. Phys.* **98**, 1372 (1993)](https://doi.org/10.1063/1.464304); H. Iikura et al., *J. Chem. Phys.* **115**, 3540 (2001). |
+| Semilocal functional and kinetic-density weighting | J. W. Furness et al., *J. Phys. Chem. Lett.* **11**, 8208 (2020); J. W. Furness & J. Sun, [*Phys. Rev. B* **99**, 041119(R) (2019)](https://doi.org/10.1103/PhysRevB.99.041119). |
+| Uniform gas and direct RPA | J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992); S. Paziani et al., *Phys. Rev. B* **73**, 155111 (2006); F. Furche, [*J. Chem. Phys.* **129**, 114105 (2008)](https://doi.org/10.1063/1.2977789). |
+| London orbitals and shielding bases | K. Wolinski, J. F. Hinton & P. Pulay, [*J. Am. Chem. Soc.* **112**, 8251 (1990)](https://doi.org/10.1021/ja00179a005); F. Jensen, [*J. Chem. Theory Comput.* **11**, 132–138 (2015)](https://doi.org/10.1021/ct5009526), `pcSseg` basis sets. |
+| Current-dependent kinetic energy (not included in v10) | J. F. Dobson, [*J. Chem. Phys.* **98**, 8870 (1993)](https://doi.org/10.1063/1.464444). |
+| NS372 reference and scoring | C. J. Schattenberg & M. Kaupp, [*J. Chem. Theory Comput.* **17**, 7602–7621 (2021)](https://doi.org/10.1021/acs.jctc.1c00919) and [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002). See the [protocol and data terms](../benchmarks.md#ns372-protocol). |
+
 ## Molecular & Periodic TenXC (v3–v7.1) and Fifth-Rung Correlation
 
 | Method / Component | Primary Citation(s) |

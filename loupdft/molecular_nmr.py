@@ -1339,6 +1339,33 @@ def _shielding_auxbasis(mol, auxbasis, overlap=None):
     return auxbasis
 
 
+def _v10_pcsseg_basis(basis, labels):
+    """Read plain, all-electron Jensen sets once per molecule; defer other inputs to PySCF."""
+    if not isinstance(basis, str) or basis.lower() not in ("pcsseg-2", "pcsseg-3"):
+        return None
+    from pyscf import gto
+    from pyscf.data.elements import ELEMENTS
+
+    if not labels or os.path.isfile(basis) or any(s == "X" or s not in ELEMENTS for s in labels):
+        return None
+    key = basis.lower().replace("-", "")
+    if any(key in getattr(gto.basis, alias, {}) for alias in
+           ("ALIAS", "USER_BASIS_ALIAS", "GTH_ALIAS", "USER_GTH_ALIAS")):
+        return None
+    try:
+        import basis_set_exchange as bse
+    except ImportError:
+        return None
+    elements = sorted(labels)
+    try:
+        text = bse.get_basis(basis, elements=elements, fmt="nwchem", header=False)
+    except KeyError:
+        return None  # An element is unavailable: preserve the per-element loader's error.
+    if "ECP" in text.upper():
+        return None
+    return {s: gto.basis.parse(text, s, optimize=False) for s in elements}
+
+
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
               charge=0, spin=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None,
               solvent=None, embedding=None, temperature=None, dm0=None, *, probes=None, magnetic=None, loop=None):
@@ -1360,9 +1387,23 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     a previous MD frame's converged density (positions must then be Kabsch-aligned to that frame).
     probes, magnetic, loop: native orbital shielding options as in giao_shielding. Probe coordinates
     are in bohr, independent of the units for positions; custom sites replace natm by nprobe.
+    xc="tenxc-v10" (also "tenxc_v10"): native closed-shell all-electron correlated response.
+    Uses the requested fit directly (no automatic substitution); "etb" explicitly generates a fit.
+    The returned TenXCV7 with return_mf=True is caller-owned: use it as a context manager or close it.
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
+    key_xc = xc.lower().replace(" ", "") if isinstance(xc, str) else None
+    v10 = key_xc in ("tenxc-v10", "tenxc_v10")
+    if v10:
+        if device != "native" or not auxbasis:
+            raise ValueError("TenXC v10 requires device='native' and an auxiliary basis")
+        if spin or temperature is not None:
+            raise ValueError("TenXC v10 requires spin=0 and does not support temperature")
+        if dm0 is not None or magnetic is not None or loop is not None:
+            raise ValueError("TenXC v10 does not support dm0, magnetic or loop")
+        if scf_options and "gpus" in scf_options:
+            raise ValueError("TenXC v10 uses a single GPU; scf_options['gpus'] is unsupported")
     extended = probes is not None or magnetic is not None or loop is not None
     if extended and (device != "native" or (spin and temperature is not None)):
         raise ValueError("probes, magnetic and loop require native orbital shielding")
@@ -1393,10 +1434,38 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     names = list(dict.fromkeys(per_atom))
     labels = [s + (str(k) if (k := names.index(b)) else "") for s, b in zip(symbols, per_atom)]
     kinds = {lab: (b, s) for lab, b, s in zip(labels, per_atom, symbols)}
-    ecp = {lab: e for lab in sorted(kinds) if (e := load_ecp(*kinds[lab]))}
+    orbitals = _v10_pcsseg_basis(basis, kinds) if v10 else None
+    if orbitals is None:
+        ecp = {lab: e for lab in sorted(kinds) if (e := load_ecp(*kinds[lab]))}
+        orbitals = {lab: load(*kinds[lab]) for lab in sorted(kinds)}
+    else:
+        ecp = {}
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(labels, np.asarray(positions, float))],
-                basis={lab: load(*kinds[lab]) for lab in sorted(kinds)}, ecp=ecp, charge=charge, spin=spin,
+                basis=orbitals, ecp=ecp, charge=charge, spin=spin,
                 unit="Angstrom", verbose=0)
+    if v10:
+        from contextlib import ExitStack
+        from .tenxc_v7 import TenXCV7
+
+        # Use the same fit as an explicit v10(mol) calculation. Do not preflight
+        # overlap or replace an explicitly selected auxiliary basis.
+        if auxbasis == "etb":
+            from pyscf import df
+            auxbasis = df.aug_etb(mol)
+        opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
+        opts.update(scf_options or {})
+        with ExitStack() as stack:
+            tx = stack.enter_context(TenXCV7.v10(mol, auxbasis=auxbasis, grid_level=grid_level,
+                                                  solvent=solvent, embedding=embedding, **opts))
+            tx.run_scf_only()
+            if not tx.converged:
+                raise RuntimeError(f"TenXC v10 SCF did not converge in {tx.result.n_iter} cycles")
+            sigma = tx.giao_shielding(probes=probes, tol=1e-9, max_cycle=80)
+            iso = np.trace(sigma, axis1=1, axis2=2) / 3
+            if return_mf:
+                stack.pop_all()
+                return sigma, iso, tx
+            return sigma, iso
     if dm0 is not None and device != "native":
         raise ValueError("shielding: dm0 requires device='native'")
     if callable(dm0):
@@ -1410,7 +1479,6 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         shared = not mol.spin and mol.nao >= 200 and auxbasis != "etb"
         s = mol.intor_symmetric("int1e_ovlp") if shared else None
         auxbasis = _shielding_auxbasis(mol, auxbasis, s)
-        key_xc = xc.lower().replace(" ", "")
         if key_xc in (
             "tenxc", "tenxc-full", "tenxc_v4", "tenxc-gks", "c-tenxc", "c-tenxc_v4", "tenxc-nocurrent",
             "tenxc_v6", "tenxc-v6", "tenxc-v6-full", "c-tenxc_v6", "c-tenxc-v6", "tenxc-v6-gks",

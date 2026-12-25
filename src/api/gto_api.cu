@@ -11,6 +11,7 @@
 #include "loupdft_gto.h"
 #include "operators/gto_arena_guard.hpp"
 #include "operators/gto_df.hpp"
+#include "operators/gto_window_response.cuh"
 #include "operators/gto_ldf.hpp"
 #include "operators/gto_grid.hpp"
 #include "operators/xc_sr_v7.hpp"
@@ -31,16 +32,23 @@
 #include "numerics/dense_solver.hpp"
 #include "core/arena.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
 using namespace ldft;
 
 struct ldft_gto {
+  // A window K borrows the entire immutable Coulomb pack and its device arena.
+  // Keep the owner alive even when a caller explicitly closes J before K.
+  std::atomic<int> references{1};
+  ldft_gto* window_owner = nullptr;
+  bool window_source = false;
   int ordinal = -1;
   int grid_points = 0, cosx_points = 0;
   std::unique_ptr<Device, Device::ReleaseTransient> dev;
   std::unique_ptr<gto::GtoDf> df;
+  std::unique_ptr<gto::WindowResponse> window_response;
   std::unique_ptr<gto::GtoLdf> ldf;
   std::unique_ptr<gto::GtoGrid> grid;
   std::unique_ptr<gto::GtoSnK> snk;
@@ -58,7 +66,7 @@ struct ldft_gto {
     LDFT_REQUIRE(v72_mr_mode_xc != gto::kV9MrLogRpa || (lo == 0.45 && hi == 2.60),
                  "gto_v9_xc: mr_eta requires omega_lo=0.45 and omega_hi=2.60");
     return {gto::kGtoSrR2ScanItyhV7, x, c, omega_x, lo, hi, mr, v72_x_sr2_scale, v72_omega_x2,
-            v72_mr_mode_xc, v72_mr_beta, v72_mr_eta};
+            v72_mr_mode_xc, v72_mr_beta, v72_mr_eta, window_source};
   }
   gto::HostBasis orb;  // Cartesian offsets set
   double* d_mat = nullptr;  // nao x nao scratch (persistent)
@@ -91,10 +99,22 @@ struct OnGpu {
   }
 };
 
-template <class F>
+template <bool allow_window = false, class F>
 int guarded_on(ldft_gto* g, F&& f) noexcept {
   return ldft::guarded([&] {
+    LDFT_REQUIRE(g, "gto: handle is closed");
+    if constexpr (!allow_window)
+      LDFT_REQUIRE(!g->window_owner, "gto: K-only shared window view does not support this operation");
     OnGpu bind(g->ordinal);
+    f();
+  });
+}
+
+// A window source owns the shared pack and rotated map, even between K views.
+template <class F>
+int guarded_fit_build(ldft_gto* g, F&& f) noexcept {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->window_source, "gto: cannot rebuild an immutable window source");
     f();
   });
 }
@@ -291,7 +311,19 @@ int ldft_gto_rank_layout(ldft_gto* g, int rank, int* gpu, int* fitted, int* raw,
 }
 
 void ldft_gto_free(ldft_gto* g) {
-  if (g) guarded_on(g, [&] { delete g; });
+  if (g) guarded_on<true>(g, [&] {
+    if (--g->references != 0) return;
+    auto* owner = g->window_owner;
+    auto drop_owner = [](ldft_gto* j) { if (--j->references == 0) delete j; };
+    std::unique_ptr<ldft_gto, decltype(drop_owner)> keep(owner, drop_owner);
+    std::unique_ptr<ldft_gto> view(g);
+    if (owner) {
+      // A raw API client can close K before explicitly dropping its lease.
+      // Detach only this view's fields; a sibling may still be using J.
+      g->df->window_fields(*owner->df, 0, 0);
+      g->dev->sync();
+    }
+  });
 }
 
 int ldft_gto_metric(ldft_gto* g, double* out) {
@@ -313,7 +345,7 @@ int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep,
 }
 
 int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted) {
-  return guarded_on(g, [&] {
+  return guarded_fit_build(g, [&] {
     LDFT_REQUIRE(g->mgpu || g->df, "gto: Cholesky build requires dense DF");
     *accepted = g->mgpu ? g->mgpu->build_cholesky(out, lindep) : g->df->build_cholesky(out, lindep);
   });
@@ -328,7 +360,7 @@ int ldft_gto_build_cholesky_giao(ldft_gto* g, double* out, double lindep, int* a
 }
 
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
-  return guarded_on(g, [&] {
+  return guarded_fit_build(g, [&] {
     LDFT_REQUIRE(w, "gto: missing fitting matrix");
     if (g->mgpu) return g->mgpu->build(w);
     LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
@@ -346,7 +378,7 @@ int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m) {
 }
 
 int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     if (g->mgpu) {
       *dense_bytes = static_cast<unsigned long long>(g->mgpu->npair()) * g->mgpu->naux() * sizeof(double);
       *sparse_bytes = g->mgpu->stored_fit_bytes();
@@ -362,7 +394,7 @@ int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned l
 
 int ldft_gto_arena_stats(ldft_gto* g, unsigned long long* used, unsigned long long* high_water,
                          unsigned long long* capacity) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     const Arena& ar = g->mgpu ? g->mgpu->root_device().arena() : g->dev->arena();
     if (used) *used = static_cast<unsigned long long>(ar.used());
     if (high_water) *high_water = static_cast<unsigned long long>(ar.high_water());
@@ -371,22 +403,71 @@ int ldft_gto_arena_stats(ldft_gto* g, unsigned long long* used, unsigned long lo
 }
 
 int ldft_gto_arena_reset_high_water(ldft_gto* g) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     Arena& ar = g->mgpu ? g->mgpu->root_device().arena() : g->dev->arena();
     ar.reset_high_water();
   });
 }
 
 int ldft_gto_build_exchange(ldft_gto* x, ldft_gto* j, double a, double cutoff, double tol, double* stats) {
-  return guarded_on(x, [&] {
-    LDFT_REQUIRE(j && j->df && x->df && x->ordinal == j->ordinal && stats,
+  return guarded_fit_build(x, [&] {
+    LDFT_REQUIRE(j && j->df && !j->window_owner && x->df && x->ordinal == j->ordinal && stats,
                  "gto: combined exchange requires two dense fits on the same GPU");
     x->df->build_exchange(*j->df, a, cutoff, tol, stats);
   });
 }
 
+int ldft_gto_build_window(ldft_gto* j, double a, double delta, double omega_x, double omega_f, double* w, double* scale) {
+  return guarded_fit_build(j, [&] {
+    LDFT_REQUIRE(j->df && !j->mgpu && w && scale, "gto: window requires a single dense Coulomb fit");
+    j->df->build_window(a, delta, omega_x, omega_f, w, scale);
+    j->window_source = true;
+  });
+}
+
+int ldft_gto_window_view(ldft_gto* x, ldft_gto* j, const double* scale) {
+  return guarded_fit_build(x, [&] {
+    LDFT_REQUIRE(j && j != x && j->window_source && x->df && x->ordinal == j->ordinal && scale,
+                 "gto: window exchange requires a window Coulomb fit on the same GPU");
+    x->df->window_view(*j->df, scale);
+    ++j->references;
+    x->window_owner = j;
+  });
+}
+
+int ldft_gto_window_fields(ldft_gto* x, int no, int* result) {
+  return guarded_on<true>(x, [&] {
+    LDFT_REQUIRE(x->window_owner && result && no >= 0 && no < x->df->nao(),
+                 "gto: London fields require a common-window K view and valid occupation");
+    auto& j = *x->window_owner;
+    *result = x->df->window_fields(*j.df, no, no && j.grid ? j.grid->fxc_inner_bytes(no) : 0);
+  });
+}
+
+int ldft_gto_window_response(ldft_gto* x, int no, int nv, const double* co, const double* cv, int* ready) {
+  return guarded_on<true>(x, [&] {
+    LDFT_REQUIRE(x->window_owner && ready, "gto: correction blocks require a common-window K view");
+    x->window_response.reset();
+    *ready = 0;
+    if (!no) return;
+    auto cache = std::make_unique<gto::WindowResponse>();
+    const auto& grid = x->window_owner->grid;
+    if (cache->prepare(*x->df, no, nv, co, cv, grid ? grid->fxc_inner_bytes(no) : 0)) {
+      x->window_response = std::move(cache);
+      *ready = 1;
+    }
+  });
+}
+
+int ldft_gto_window_product(ldft_gto* x, int nvo, int nset, int real, const float* u, float* out) {
+  return guarded_on<true>(x, [&] {
+    LDFT_REQUIRE(x->window_response, "gto: exchange response not prepared");
+    x->window_response->apply(*x->df, nvo, nset, real != 0, u, out);
+  });
+}
+
 int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff) {
-  return guarded_on(g, [&] {
+  return guarded_fit_build(g, [&] {
     if (g->mgpu) {
       LDFT_REQUIRE(naux_eff > 0 && naux_eff <= g->mgpu->naux_raw(), "gto: invalid compressed naux_eff " << naux_eff);
       g->mgpu->build(w, naux_eff);
@@ -622,7 +703,7 @@ int ldft_gto_set_direct(ldft_gto* g, int on) {
 }
 
 int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
-  return guarded_on(g, [&] { *ndev = g->mgpu ? g->mgpu->naux() : (g->df ? g->df->b_device_cols() : 0); });
+  return guarded_on<true>(g, [&] { *ndev = g->mgpu ? g->mgpu->naux() : (g->df ? g->df->b_device_cols() : 0); });
 }
 
 int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
@@ -640,7 +721,7 @@ int ldft_gpu_mem_info_on(int gpu, double* free_gib, double* total_gib) {
 }
 
 int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     g->single = on != 0;
     if (g->mgpu) {
       g->mgpu->set_exchange_single(on != 0);
@@ -696,7 +777,7 @@ int ldft_gto_set_j_mode(ldft_gto* g, int mode) {
 }
 
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     if (g->mgpu) {
       g->mgpu->set_exchange_right(y, ncol);
       return;
@@ -713,7 +794,7 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
 }
 
 int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     if (g->mgpu) {
       g->mgpu->exchange_right(x, 1, ldft::gto::GtoMgpu::RightOp::ScfDelta, k);
       return;
@@ -730,7 +811,7 @@ int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k) {
 }
 
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     if (g->mgpu) {
       using Op = ldft::gto::GtoMgpu::RightOp;
       g->mgpu->exchange_right(x, nset, anti ? Op::Antisymmetric : Op::Product, k);
@@ -751,7 +832,7 @@ int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, do
 }
 
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     if (g->mgpu) {
       g->mgpu->exchange(x, y, ncol, k);
       return;
@@ -1318,8 +1399,10 @@ int ldft_gto_giao_probes(ldft_gto* g, int nprobe, const double* centres, const d
 static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                    double* vk, bool cache, std::optional<double> hybrid = std::nullopt,
                    const double* c_ext_far = nullptr) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     const int n = g->orb.nsph;
+    LDFT_REQUIRE(!g->window_owner || (vk && !hybrid && !c_ext_far),
+                 "gto: shared window requires London K without external density");
     LDFT_REQUIRE(!cache || !g->df || g->df->naux() == g->df->naux_raw(),
                  "gto: GIAO JK cache requires uncompressed DF");
     LDFT_REQUIRE(!hybrid || (nocc > 0 && nocc <= n), "gto: invalid GIAO projection dimensions");
@@ -1351,7 +1434,7 @@ static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, con
     if (dce) g->dev->upload(dce, c_ext_far, static_cast<std::size_t>(nau) * sizeof(double));
     if (cache) g->df->set_exchange_right(dco, nocc);
     if (g->ldf) g->ldf->giao_jk(dco, dco ? nocc : 0, dd, xyz, dvj, dvk, dce);
-    else g->df->giao_jk(dco, dco ? nocc : 0, dd, xyz, dvj, dvk, cache, hybrid, dce);
+    else g->df->giao_jk(dco, dco ? nocc : 0, dd, xyz, dvj, dvk, cache, hybrid, dce, co);
     if (hybrid) {
       const i64 no = i64(n) * nocc;
       gemm_batched(*g->dev, 'N', 'N', n, nocc, n, 1.0, dvj, n, nn, dco, n, 0, 0.0, dvk, n, no, 3);
@@ -1787,7 +1870,7 @@ int ldft_gto_mp2_nmr_response(ldft_gto* g, int naux, int noc, int nv, const doub
 
 int ldft_gto_exchange_projected(ldft_gto* g, int nocc, const double* m0, const double* m1, const double* co,
                                 const double* co1, const double* centres, double* out, double* j1) {
-  return guarded_on(g, [&] {
+  return guarded_on<true>(g, [&] {
     LDFT_REQUIRE(g->df && !g->mgpu && m0 && out && nocc > 0 && nocc == g->df->exchange_right_cols(),
                  "gto: projected exchange requires single-GPU DF and a matching cached right factor");
     const bool mag = m1 != nullptr;
@@ -1818,7 +1901,7 @@ int ldft_gto_exchange_projected(ldft_gto* g, int nocc, const double* m0, const d
     std::vector<double> cen;
     if (mag) cen.assign(centres, centres + 3LL * n);
     double* dj = j1 ? ar.alloc<double>(3 * no) : nullptr;
-    g->df->exchange_projected(g->d_mat, dm1, dco, dco1, cen, result, dj);
+    g->df->exchange_projected(g->d_mat, dm1, dco, dco1, cen, result, dj, co);
     g->dev->download(out, result, size * sizeof(double));
     if (dj) g->dev->download(j1, dj, 3 * no * sizeof(double));
   });
@@ -2770,7 +2853,7 @@ int ldft_gto_fxc_inner_v8(ldft_gto* g, double x_scale, double c_scale, double om
   return guarded_on(g, [&] {
     LDFT_REQUIRE(!g->mgpu && g->grid && ready, "gto_v8: fxc_inner requires single-GPU grid and status");
     const auto xc = g->xc_v7(x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os);
-    *ready = g->grid->fxc_inner_configure(xc, co, occ);
+    *ready = g->grid->fxc_inner_configure(xc, co, (g->window_source || xc.x_sr2_scale == 0.) ? occ : 0);
   });
 }
 
@@ -2788,6 +2871,25 @@ int ldft_gto_fxc_project_v8(ldft_gto* g, double x_scale, double c_scale, double 
     LDFT_REQUIRE(!g->mgpu && g->grid && ready, "gto_v8: fxc_project requires single-GPU grid and status");
     const auto xc = g->xc_v7(x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os);
     *ready = g->grid->fxc_project(xc, dm, right, occ, magnetic != 0, h, v);
+  });
+}
+
+int ldft_gto_fxc_project_v10(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                             double omega_c_hi, double c_mr_os, const double* dm_or_cx, const double* right, int occ,
+                             int magnetic, double h, double* v, int* ready, double* points, int npts, double ratio) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->window_source && g->grid && ready && points, "gto_v10: missing shared-window grid");
+    *ready = 0;
+    auto& ar = g->dev->arena();
+    const auto bytes = 5LL * npts * sizeof(double);
+    if (npts <= 0 || npts != g->grid->npoints() || bytes + 256 > ar.capacity() - ar.used()) return;
+    ArenaScope scope(ar);
+    auto* delta = ar.alloc<double>(5LL * npts);
+    if (magnetic) g->dev->upload(delta, points, bytes);
+    else g->dev->zero(delta, bytes);  // Chunks without active AOs have identically zero response.
+    const auto xc = g->xc_v7(x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os);
+    *ready = g->grid->fxc_project(xc, dm_or_cx, right, occ, magnetic != 0, h, v, delta, ratio);
+    if (*ready && !magnetic) g->dev->download(points, delta, bytes);
   });
 }
 
@@ -3371,6 +3473,7 @@ int ldft_gto_v72_nmr_response(ldft_gto* g, const double* co_full, int nocc_full,
     opts.need_mag = (need_mag != 0);
     opts.ozaki_slices = ozaki_slices;
     opts.mr_mode = mr_mode;
+    opts.common_window = g->window_source;
     gto::v7_nmr_response_rks(*g->df, co_full, nocc_full, ncore, cv, nvirt, eo_act, ev, b0_ia, b1_ia, f1_oo_act, f1_vv,
                              points, npoints, omegas, weights, nomega, opts, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1,
                              m_v_lo, m_v_hi, out_e, m_k_aux);
@@ -3466,6 +3569,37 @@ int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
   });
 }
 
+int ldft_gto_v10_nmr_projected(ldft_gto* g, const double* co, int nocc, int ncore, const double* cv, int nv,
+                              const double* eo, const double* ev, const double* c1, const double* centres,
+                              const double* f1_oo, const double* f1_vv, const double* om, const double* wt, int nq,
+                              double lo, double hi, double c_mr, double beta, int ralda, int oz,
+                              double* p0_oo, double* p0_vv, double* p1_oo, double* p1_vv,
+                              double* l0_ai, double* l1_ai, double* l0_ic, double* l1_ic,
+                              double* energy, double* e_omega, double* de_dw) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df && !g->mgpu && g->window_source && nocc + nv == g->df->nao() &&
+                 nocc > ncore && ncore >= 0 && nv > 0 && nq > 0 && hi > lo && lo > 0.,
+                 "gto_v10_nmr_projected: requires an active common-window J fit");
+    LDFT_REQUIRE(co && cv && eo && ev && c1 && centres && om && wt && l0_ai && l1_ai &&
+                 (!ncore || (l0_ic && l1_ic)), "gto_v10_nmr_projected: missing projection buffers");
+    gto::V10NmrProjection projection{c1, centres, l0_ai, l1_ai, l0_ic, l1_ic};
+    gto::V7NmrOpts opts;
+    opts.omega_lo = lo;
+    opts.omega_hi = hi;
+    opts.c_mr_os = c_mr;
+    opts.sigma2 = beta;
+    opts.fxc_mode = gto::kDysonDrpa;
+    opts.ralda_mode = ralda;
+    opts.ozaki_slices = oz;
+    opts.mr_mode = gto::kMrLogRpa;
+    opts.common_window = true;
+    opts.projection = &projection;
+    gto::v7_nmr_response_rks(*g->df, co, nocc, ncore, cv, nv, eo, ev, nullptr, nullptr, f1_oo, f1_vv,
+                             nullptr, 0, om, wt, nq, opts, p0_oo, p0_vv, nullptr, p1_oo, p1_vv, nullptr,
+                             nullptr, nullptr, energy, nullptr, e_omega, de_dw);
+  });
+}
+
 int ldft_gto_v8_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                              const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
                              const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
@@ -3509,6 +3643,7 @@ int ldft_gto_v9_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, 
     opts.ozaki_slices = ozaki_slices;
     opts.mr_mode = mr_mode;
     opts.mr_eta = mr_eta;
+    opts.common_window = g->window_source;
     gto::v7_nmr_response_rks(*g->df, co_full, nocc_full, ncore, cv, nvirt, eo_act, ev, b0_ia, b1_ia, f1_oo_act, f1_vv,
                              points, npoints, omegas, weights, nomega, opts, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1,
                              m_v_lo, m_v_hi, out_e, m_k_aux, out_e_omega, out_de_dw);

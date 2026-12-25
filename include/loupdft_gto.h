@@ -95,6 +95,26 @@ int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
 // primary/retained/full residual ranks, discarded fraction, total and discarded trace,
 // discarded spectral norm, discarded Frobenius norm, retained packed bytes, derivative map bytes.
 int ldft_gto_build_exchange(ldft_gto* x, ldft_gto* j, double a, double cutoff, double tol, double* stats);
+/* Rotate W (in/out, row-major naux x naux) before building the Coulomb fit.
+   On success J's pack, rank and map are immutable: no fit builder may reuse
+   J as its destination, even when there are no live K views. */
+int ldft_gto_build_window(ldft_gto* j, double a, double delta, double omega_x, double omega_f, double* w, double* scale);
+/* Create a K-only view in a fresh matching dense handle. A successful view
+   retains J until the view is freed. On failure X borrows nothing and its
+   arena usage is restored; the caller can retry or free the handle. */
+int ldft_gto_window_view(ldft_gto* x, ldft_gto* j, const double* scale);
+/* Lease the London fields for one complete common-window magnetic response.
+   no>0 returns the cached column count (zero means recompute); no=0 releases a
+   successful lease and returns path bits: projected, adjoint, Ward, occupied,
+   tiled, transport, moments, orbital MO, orbital K, narrow rotation,
+   window roots and grouped chart, from least to most significant. */
+int ldft_gto_window_fields(ldft_gto* x, int no, int* result);
+/* Restricted common-window correction cache: magnetic K- and real K+ - 4J.
+   Co and Cv are column-major doubles. Corrections are float (nv,no,nset)
+   with one real or three magnetic sources. no=0 releases the cache.
+   Only the unmodified RI actions can certify a response solve. */
+int ldft_gto_window_response(ldft_gto* x, int no, int nv, const double* co, const double* cv, int* ready);
+int ldft_gto_window_product(ldft_gto* x, int nvo, int nset, int real, const float* u, float* out);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* Raw spherical auxiliary fit coefficients c_raw = M^-1 (P|D) (length naux_raw; uncompressed DF only). */
@@ -648,6 +668,12 @@ int ldft_gto_fxc_inner_apply_v8(ldft_gto* g, const double* dx, int occ, double* 
 int ldft_gto_fxc_project_v8(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
                             double omega_c_hi, double c_mr_os, const double* dm, const double* right, int occ,
                             int magnetic, double h, double* v, int* ready);
+/* Shared-window pair, same right/output convention. First supply normalized unrelaxed
+ * dm and receive 5*npts grid directions. Then supply normalized Cx (nao x occ)
+ * and the ratio ||dm_unrel||/||dm_rel|| with those same directions on the same grid. */
+int ldft_gto_fxc_project_v10(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                             double omega_c_hi, double c_mr_os, const double* dm_or_cx, const double* right, int occ,
+                             int magnetic, double h, double* v, int* ready, double* points, int npts, double ratio);
 int ldft_gto_xc_grad_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
                         double omega_c_hi, double c_mr_os, const double* x, int ncol, int natm, const double* atoms,
                         const int* ao_atom, const int* owner, const double* vol, const double* radii_a, double* grad,
@@ -806,6 +832,16 @@ int ldft_gto_v72_nmr_response(ldft_gto* g, const double* co_full, int nocc_full,
                              int include_dyson, int include_mros, int need_mag, int ozaki_slices, int mr_mode,
                              double* p0_oo, double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1,
                              double* m_v_lo, double* m_v_hi, double* m_k_aux, double* out_e);
+/* Single-pack restricted RI: B and Gamma stay on device. c1 contains three
+ * column-major C' blocks. Lagrangians share the ldft_gto_gamma_lagrangian_nmr layout. */
+int ldft_gto_v10_nmr_projected(ldft_gto* g, const double* co, int nocc, int ncore, const double* cv, int nv,
+                              const double* eo, const double* ev, const double* c1, const double* centres,
+                              const double* f1_oo, const double* f1_vv, const double* om, const double* wt, int nq,
+                              double lo, double hi, double c_mr, double beta, int ralda, int oz,
+                              double* p0_oo, double* p0_vv, double* p1_oo, double* p1_vv,
+                              double* l0_ai, double* l1_ai, double* l0_ic, double* l1_ic,
+                              double* energy, double* e_omega, double* de_dw);
+
 int ldft_gto_v8_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                              const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
                              const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,

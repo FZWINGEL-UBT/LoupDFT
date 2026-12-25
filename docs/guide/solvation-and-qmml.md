@@ -2,7 +2,7 @@
 
 LoupDFT provides a native GPU one-electron external-potential engine (`ext1e`), implicit continuum solvation models (SwIG C-PCM / COSMO / IEF-PCM / SS(V)PE / SMD and $O(N)$ ddCOSMO / ddPCM), explicit static and variational Thole-damped polarizable embedding (`loupdft.solvation`), and a cross-engine QM/MACE orchestrator (`loupdft.qmml`) coupling LoupDFT with LoupMD's `MACE-POLAR-1-M/-L` foundation models.
 
-All implicit solvent and explicit embedding models interoperate uniformly across closed-shell [`NativeRKS`](molecular-gto.md), open-shell [`NativeUKS`](molecular-gto.md#open-shell-uks-and-roks), analytic nuclear gradients, ASE geometry optimization (`NativeCalculator`, `optimize`, `optimize_shielding`), [molecular GIAO and Curie pNMR shielding](nmr.md#solvated-and-embedded-giao-nmr), and closed-shell [`TenXC.v4`](../tenxc.md) correlated GIAO NMR.
+All implicit solvent and explicit embedding models interoperate uniformly across closed-shell [`NativeRKS`](molecular-gto.md), open-shell [`NativeUKS`](molecular-gto.md#open-shell-uks-and-roks), analytic nuclear gradients, ASE geometry optimization (`NativeCalculator`, `optimize`, `optimize_shielding`), [molecular GIAO and Curie pNMR shielding](nmr.md#solvated-and-embedded-giao-nmr), and closed-shell [`TenXC.v4`](nmr.md#solvated-and-embedded-giao-nmr) correlated GIAO NMR. [TenXC v10](../limitations.md#tenxc-v10-scope) is vacuum-only.
 
 For full literature citations and exact working equations, see [Solvation & QM/MACE Sources](../PAPER_SOURCES_SOLVATION.md).
 
@@ -348,5 +348,5 @@ All solvation, embedding, and QM/MACE layers are gated in `tests/test_solvation_
 - [Solvation & QM/MACE Sources](../PAPER_SOURCES_SOLVATION.md) — Complete bibliography and exact working equations.
 - [Molecular GTO & DF-RKS / UKS](molecular-gto.md) — Underlying `NativeRKS`, `NativeUKS`, analytic gradients, and `molecular_opt`.
 - [NMR Shielding (GIPAW & GIAO)](nmr.md) — Solvated/embedded GIAO NMR, Curie pNMR, and correlated GIAO-TenXC NMR.
-- [TenXC Functional](../tenxc.md) — Fifth-rung `TenXC.v4` with solvation and embedding support.
+- [TenXC API](../reference/api.md#tenxc-functional) — `TenXC.v4` with solvation and embedding support.
 - [Python API](../reference/api.md) & [C ABI Headers](../reference/c-api.md) — Full `loupdft.solvation`, `loupdft.qmml`, and `include/loupdft_solv.h` references.

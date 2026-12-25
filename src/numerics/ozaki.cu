@@ -59,6 +59,80 @@ __global__ void add_diagonal(int m, int n, int kp, const int32_t* sum, i64 lds, 
   }
 }
 
+#if defined(LDFT_OZAKI_IMMA)
+// sm_86, seven signed digits, kp <= 2016. Sixteen warps own a square
+// of 64, four by four 16x16 register tiles. Keep all seven diagonals
+// live; no integer planes. NVIDIA PTX ISA: mma.m16n8k32 and cp.async,
+// as in ozaki_imma.cuh. XOR row bit 2 into byte bit 4 for ldmatrix.
+constexpr int transport_stage = 7 * 128 * 32;
+__global__ __launch_bounds__(512) void transport_product(int m, int n, int kp, const int8_t* a, const int8_t* b,
+                                                         const int* e, const int* f, double* c, int ldc) {
+  extern __shared__ __align__(128) int8_t stage[];
+  const unsigned base = __cvta_generic_to_shared(stage);
+  const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+  // Interleave four column tiles: adjacent blocks share a tall left
+  // panel, while the four square fragments fit the sm_86 L2 together.
+  const int first = int(blockIdx.y / 4) * 4;
+  const int width = min(4, int(gridDim.y) - first);
+  const int index = blockIdx.x + gridDim.x * (blockIdx.y - first);
+  const int i0 = index / width * 64, j0 = (first + index % width) * 64;
+  const int i = warp % 4 * 16, j = warp / 4 * 16;
+  const int r = t / 2 % 128, q = (t % 2) * 16;
+  const bool left = r >= 64;
+  const int row = (left ? i0 : j0) + r % 64;
+  auto fetch = [&](int w, int k) {
+    const bool valid = row < (left ? m : n) && k < kp;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int d = u * 2 + t / 256;
+      if (d < 7) {
+        const i64 offset = (i64(row) * 7 + d) * kp + k + q;
+        copy16(base + w * transport_stage + (d * 128 + r) * 32 + (q ^ ((r & 4) * 4)),
+               (left ? a : b) + (valid ? offset : 0), valid);
+      }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  int4 acc[7][2] = {};
+  fetch(0, 0);
+  fetch(1, 32);
+  int w = 0;
+  for (int k = 0; k < kp; k += 32) {
+    // All reads of the previous stage retire before it is refilled.
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    __syncthreads();
+    fetch(w == 0 ? 2 : w - 1, k + 64);
+    const unsigned src = base + w * transport_stage + 32 * (lane % 16) + ((lane / 16 * 16) ^ ((lane & 4) * 4));
+    int4 x[7];
+#pragma unroll
+    for (int d = 0; d < 7; ++d) x[d] = load_fragment(src + 32 * ((6 - d) * 128 + j));
+#pragma unroll
+    for (int d = 0; d < 7; ++d) {
+      const int4 y = load_fragment(src + 32 * (d * 128 + 64 + i));
+#pragma unroll
+      for (int u = 0; u < 7 - d; ++u) {
+        mma8(acc[u + d][0], x[u], y.x, y.z);
+        mma8(acc[u + d][1], x[u], y.y, y.w);
+      }
+    }
+    w = w == 2 ? 0 : w + 1;
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int row = i0 + i + h * 8 + 2 * (lane % 4) + l % 2, col = j0 + j + lane / 4 + l / 2 * 8;
+      if (row >= m || col >= n) continue;
+      const double v = ozaki_fold<7>([&](int p) {
+        const int4 s = acc[p][h];
+        return l == 0 ? s.x : l == 1 ? s.y : l == 2 ? s.z : s.w;
+      }, true);
+      ozaki_store(v, e[row] + f[col], 1., 0., c[row + col * ldc]);
+    }
+  }
+}
+#endif
+
 // Two warps per 16 x 16 tile, four outputs per lane. The short, unsplit FP64 dot products run in
 // ascending k order. Results normally match DGEMM exactly, but vendor reductions and epilogues
 // can use a different rounding order; bitwise equality is not guaranteed.
@@ -143,6 +217,27 @@ __global__ void row_exp_segmented(const double* src, i64 sl, int nr, int nl, int
   }
 }
 
+// One block per row for a few very long contiguous dots (e.g. occupied
+// NMR densities). Only the maximum exponent is reduced, never a sum.
+__global__ void row_exp_long(const double* src, i64 sr, int nl, int* e) {
+  __shared__ double partial[8];
+  const int t = threadIdx.x, r = blockIdx.x;
+  double m = 0.;
+  for (int l = t; l < nl; l += 256) m = fmax(m, fabs(src[r * sr + l]));
+  for (int o = 16; o > 0; o /= 2) m = fmax(m, shfl_xor32(m, o));
+  if (t % 32 == 0) partial[t / 32] = m;
+  __syncthreads();
+  if (t < 32) {
+    m = t < 8 ? partial[t] : 0.;
+    for (int o = 4; o > 0; o /= 2) m = fmax(m, shfl_xor32(m, o));
+    if (t == 0) {
+      int ex = 0;
+      if (m > 0.) frexp(m, &ex);
+      e[r] = ex;
+    }
+  }
+}
+
 __global__ void row_exp_warp(const double* src, i64 sr, int nr, int nl, int* e) {
   const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
   if (r >= nr) return;
@@ -189,6 +284,37 @@ __global__ void slice_kernel(const double* src, i64 sr, i64 sl, int nr, int nl, 
   }
 }
 
+// AO panels are tall, with the AO index strided. Read each double once,
+// transposing each 8-row panel so one warp owns its complete exponent
+// and all its signed digits. Shared padding avoids transpose conflicts.
+template <int MaxK>
+__global__ void panel_digits(const double* src, i64 sl, int nr, int k, int kp, int* e, int8_t* out) {
+  __shared__ double tile[8][MaxK + 5];
+  const int t = threadIdx.x, r0 = blockIdx.x * 8;
+  for (int l = t / 8; l < kp; l += 32) {
+    const int r = r0 + t % 8;
+    tile[t % 8][l] = r < nr && l < k ? src[r + l * sl] : 0.;
+  }
+  __syncthreads();
+  const int w = t / 32, lane = t % 32, r = r0 + w;
+  if (r >= nr) return;
+  double a[MaxK / 32], mx = 0.;
+#pragma unroll
+  for (int j = 0; j < MaxK / 32; ++j) {
+    a[j] = 32 * j < kp ? tile[w][32 * j + lane] : 0.;
+    mx = fmax(mx, fabs(a[j]));
+  }
+#pragma unroll
+  for (int i = 16; i; i >>= 1) mx = fmax(mx, shfl_xor32(mx, i));
+  int ex = 0;
+  if (mx > 0) frexp(mx, &ex);
+  if (!lane) e[r] = ex;
+  int8_t* dst = out + i64(r) * 8 * kp + lane;
+#pragma unroll
+  for (int j = 0; j < MaxK / 32; ++j)
+    if (32 * j < kp) ozaki_store_digits<8>(a[j], ex, 8, dst + j * 32, kp);
+}
+
 void row_exponents(const Device& dev, const double* src, i64 sr, i64 sl, int nr, int nl, int* e) {
   if (sr == 1 && nr <= 2048 && nl >= 256) {
     row_exp_segmented<<<(nr + 3) / 4, 128, 0, dev.stream()>>>(src, sl, nr, nl, e);
@@ -196,7 +322,10 @@ void row_exponents(const Device& dev, const double* src, i64 sr, i64 sl, int nr,
     row_exp_thread<<<(nr + 127) / 128, 128, 0, dev.stream()>>>(src, sl, nr, nl, e);
   } else {
     LDFT_REQUIRE(sl == 1, "ozaki: one of the strides must be 1");
-    row_exp_warp<<<(nr + 7) / 8, 256, 0, dev.stream()>>>(src, sr, nr, nl, e);
+    if (nr <= 128 && nl >= 1536)
+      row_exp_long<<<nr, 256, 0, dev.stream()>>>(src, sr, nl, e);
+    else
+      row_exp_warp<<<(nr + 7) / 8, 256, 0, dev.stream()>>>(src, sr, nr, nl, e);
   }
   LDFT_CUDA(gpuGetLastError());
 }
@@ -259,6 +388,24 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
       split = true;
     }
   }
+#if defined(LDFT_OZAKI_IMMA)
+  // Mid-size London moments: keep all six signed diagonals live, each
+  // split into four contiguous INT8 products. Each piece begins on a
+  // 16-byte boundary. Fall back unchanged if the arena cannot hold them.
+  bool field = false;
+  if (!generate && s == 6 && op_a == 'T' && op_b == 'N' && m > 128 && n > 128 && m <= 512 && n <= 512 &&
+      k >= 1536 && k <= 16384) {
+    const int padded = (k + 63) & ~63, m16 = (m + 15) & ~15;
+    const std::size_t need = s * padded * (m16 + n4) + 4 * s * sizeof(int32_t) * m16 * n4 + 4 * (m + n) + 4096;
+    if (room >= need) {
+      kp = padded;
+      field = true;
+      split = false;
+    }
+  }
+#else
+  constexpr bool field = false;
+#endif
   // every diagonal sum stays exact in int32: (s) kp 127^2 < 2^31
   if (static_cast<double>(s) * kp * 127.0 * 127.0 >= 2147483647.0) return false;
   const i64 skp = static_cast<i64>(s) * kp;
@@ -267,8 +414,13 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
 #if defined(LDFT_OZAKI_IMMA)
   // The register tile trades operand reuse for eliminating the integer
   // planes. Keep the wide tile for long dots and large working sets.
+  // One occupied tile (B_P C_occ) or one value/gradient AO panel
+  // (Phi D and Phi C) can exceed the area limit solely through height.
+  const bool panel = !generate && op_a == 'N' && op_b == 'N' &&
+                     (n <= 32 || (kp <= 512 && n <= k && m <= 16384)) &&
+                     0.9 * double(room - fixed) >= 32 * (skp + 4 * n4 + 8 * n + 68);
   const bool fused = s >= 6 && s <= 8 && kp % 32 == 0 && m >= 64 && n >= 16 && n <= 65535 * 32 &&
-                     (kp <= 192 || (kp <= 768 && i64(m) * n <= (1 << 20)));
+                     (kp <= 192 || (kp <= 768 && (panel || i64(m) * n <= (1 << 20))));
   const bool group_split = split && m <= 64 && n <= 64 && (s == 7 || s == 8);
 #else
   constexpr bool fused = false, group_split = false;
@@ -278,6 +430,17 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
   i64 mc = split ? m : static_cast<i64>(0.9 * static_cast<double>(room - fixed) / per_row);
   mc = std::min<i64>(mc, m);
   if (mc < std::min(m, 32)) return false;
+#if defined(LDFT_OZAKI_IMMA)
+  // Rotate a tall block by a square metric (e.g. the shared Coulomb
+  // columns). Chunk only free rows to fit a stack of exact dot planes:
+  // one FP64 reconstruction per output instead of s accumulator trips.
+  if (!fused && !generate && op_a == 'N' && op_b == 'N' && k == n && n >= 256 && n <= 2048 &&
+      s >= 6 && s <= 8 && mc * n4 > (1 << 21)) {
+    const i64 per = skp + sizeof(int) + i64(s) * n4 * sizeof(int32_t);
+    const i64 cap = std::min<i64>((1 << 21) / n4, (room - fixed) / per) / 128 * 128;
+    if (cap >= 1024) mc = std::min(mc, cap);
+  }
+#endif
   if (mc < m) mc = std::max<i64>(32, mc / 32 * 32);
   const i64 mcp = fused ? mc : (mc + 15) / 16 * 16;
 
@@ -294,9 +457,9 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
   int* e = ar.alloc<int>(mc);
   // For moderate products, keep the integer planes and reconstruct once in
   // registers instead of streaming an FP64 accumulator after every GEMM.
-  // Cap the stack at 64 MiB. Never shrink a row chunk to make it fit.
+  // Cap the stack at 64 MiB.
   const i64 plane = mcp * n4;
-  const i64 dots = plane * (split ? kParts : 1);
+  const i64 dots = plane * (field ? 4 : split ? kParts : 1);
   const bool staged = !fused && (!split || group_split) && s >= 6 && s <= 8 && dots <= (1LL << 21) &&
                       s * dots * sizeof(int32_t) + 256 <= ar.capacity() - ar.used();
   int32_t* sum = fused ? nullptr : ar.alloc<int32_t>(dots * (staged ? s : 1));
@@ -306,6 +469,15 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
     const int mi = static_cast<int>(std::min<i64>(mc, m - i0));
     if (generate) {
       generate(dev, context, static_cast<int>(i0), mi, kp, s, as, e);
+    } else if (s == 8 && a_sr == 1 && mi >= 1024 && kp <= 512) {
+      auto pack = [&]<int MaxK>() {
+        panel_digits<MaxK><<<(mi + 7) / 8, 256, 0, dev.stream()>>>(a + i0, a_sl, mi, k, kp, e, as);
+      };
+      if (kp <= 128) pack.template operator()<128>();
+      else if (kp <= 256) pack.template operator()<256>();
+      else if (kp <= 384) pack.template operator()<384>();
+      else pack.template operator()<512>();
+      LDFT_CUDA(gpuGetLastError());
     } else {
       const double* ai = a + i0 * a_sr;
       row_exponents(dev, ai, a_sr, a_sl, mi, k, e);
@@ -327,9 +499,12 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
     }
     // A single grid amortizes the partially filled wave at the end of
     // each diagonal. Leave long, already saturated products to cuBLAS.
-    const bool grouped = staged && (split || (mi >= 128 && n >= 128 && kp >= 192 && kp <= 2048));
+    const bool grouped = staged && (field || split || (mi >= 128 && n >= 128 && kp >= 192 && kp <= 2048));
     if (grouped) {
-      if (split) {
+      if (field) {
+        const dim3 tiles((mi + 127) / 128, (n + 127) / 128, 4 * s);
+        ozaki_planes<4, true><<<tiles, 256, 0, dev.stream()>>>(mi, n, kp, skp, as, bs, sum, mcp);
+      } else if (split) {
         const dim3 tiles((mi + 31) / 32, (n + 31) / 32, s * kParts);
         ozaki_planes<kParts><<<tiles, 128, 0, dev.stream()>>>(mi, n, kp, skp, as, bs, sum, mcp);
       } else {
@@ -386,7 +561,8 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
         add_diagonal<true, Parts, Count><<<grid, block, 0, dev.stream()>>>(
             mi, n, kp, sum, mcp, 0x1p-14, true, nullptr, e, f, alpha, beta, c + i0, ldc);
       };
-      if (split) {
+      if (field) fold.template operator()<4, 6>();
+      else if (split) {
         if (s == 7) fold.template operator()<kParts, 7>();
         else fold.template operator()<kParts, 8>();
       } else if (s == 6) fold.template operator()<1, 6>();
@@ -402,6 +578,79 @@ static bool ozaki_product(Device& dev, char op_a, char op_b, int m, int n, int k
 bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
                  const double* b, int ldb, double beta, double* c, int ldc, int slices) {
   return ozaki_product(dev, op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, slices, nullptr, nullptr);
+}
+
+bool OzakiTransport::prepare(Device& dev, int rows, int cols, int slab, const double* a, double* workspace) {
+#if defined(LDFT_OZAKI_IMMA)
+  // Replace only the existing grouped path, including the last slab.
+  // Preserve its stride, zero padding and FP64 fold.
+  if ((dev.compute_capability() != 86 && dev.compute_capability() != 89) ||
+      cols <= 768 || cols > 1182 || slab < 128 || slab % 128 ||
+      rows <= slab || (rows - 1) % slab + 1 < 128 || !ozaki_enabled(dev)) return false;
+  const int kp = (cols + 31) & ~31, n4 = (cols + 3) & ~3;
+  const i64 stride = 7 * kp, plane = i64(slab) * n4;
+  if (plane > (1 << 21)) return false;
+  const i64 packed = stride * (rows + n4) + sizeof(int) * (rows + cols);
+  if (packed > i64(rows) * cols * i64(sizeof(double))) return false;
+  // Either a replacement left slab or a replacement right square,
+  // never both. Check against the original full two-panel requirement.
+  auto& ar = dev.arena();
+  const i64 need = (stride + sizeof(int)) * (slab + n4) + 7 * plane * sizeof(int32_t) + 4096;
+  if (i64(ar.capacity() - ar.used()) < need) return false;
+  LDFT_CUDA(cudaFuncSetAttribute(transport_product, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * transport_stage));
+  m_ = rows;
+  n_ = cols;
+  slab_ = slab;
+  a_ = a;
+  as_ = reinterpret_cast<int8_t*>(workspace);
+  bs_ = as_ + stride * rows;
+  e_ = reinterpret_cast<int*>(bs_ + stride * n4);
+  f_ = e_ + rows;
+  row_exp_segmented<<<(rows + 3) / 4, 128, 0, dev.stream()>>>(a, rows, rows, cols, e_);
+  LDFT_CUDA(gpuGetLastError());
+  slices_of(dev, a, 1, rows, rows, cols, kp, e_, 7, false, as_);
+  return true;
+#else
+  return false;
+#endif
+}
+
+void OzakiTransport::apply(Device& dev, const double* left, char op_b, const double* right, double* dst) {
+#if defined(LDFT_OZAKI_IMMA)
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+  const int kp = (n_ + 31) & ~31, n4 = (n_ + 3) & ~3, stride = 7 * kp;
+  const bool fixed = left == a_, trans = op_b == 'T';
+  if (fixed && !trans) w_ = right;
+  LDFT_REQUIRE(fixed || (!trans && w_ == right), "ozaki: unsupported transport product");
+  int8_t* bs = trans ? ar.alloc<int8_t>(stride * n4) : bs_;
+  int* f = trans ? ar.alloc<int>(n_) : f_;
+  if (fixed) {
+    // W is invariant across directions; V^T is invariant across rows.
+    const int sr = trans ? 1 : n_, sl = trans ? n_ : 1;
+    if (n4 > n_) dev.zero(bs + stride * n_, stride * (n4 - n_));
+    row_exponents(dev, right, sr, sl, n_, n_, f);
+    slices_of(dev, right, sr, sl, n_, n_, kp, f, 7, true, bs);
+  }
+  int8_t* tmp = fixed ? nullptr : ar.alloc<int8_t>(i64(stride) * slab_);
+  int* ex = fixed ? nullptr : ar.alloc<int>(slab_);
+  // The resident left factor can launch the entire rectangle at once.
+  const int block = fixed ? m_ : slab_;
+  for (int p = 0; p < m_; p += block) {
+    const int mi = std::min(block, m_ - p);
+    const int8_t* as = fixed ? as_ : tmp;
+    const int* e = fixed ? e_ : ex;
+    if (!fixed) {
+      row_exponents(dev, left + p, 1, m_, mi, n_, ex);
+      slices_of(dev, left + p, 1, m_, mi, n_, kp, ex, 7, false, tmp);
+    }
+    const dim3 tiles((mi + 63) / 64, (n_ + 63) / 64);
+    transport_product<<<tiles, 512, 3 * transport_stage, dev.stream()>>>(mi, n_, kp, as, bs, e, f, dst + p, m_);
+    LDFT_CUDA(gpuGetLastError());
+  }
+#else
+  LDFT_REQUIRE(false, "ozaki: transport requires Ampere IMMA");
+#endif
 }
 
 static int default_ozaki_slices() {

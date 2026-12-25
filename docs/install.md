@@ -59,6 +59,21 @@ make -j8 BUILD="$HOME/build/loupdft" CUDA_ARCH=sm_89 \
 
 The CUDA build passes `-Werror cross-execution-space-call` to `nvcc` so any accidental host-only math call inside device code fails compilation rather than returning silent garbage at runtime.
 
+## TenXC v10 setup { #tenxc-v10-setup }
+
+From the cloned repository root, use an active Python 3.12 environment and **one CUDA GPU**. This standalone setup builds only for the architecture you choose. If you already built the matching library above, reuse it and set `LOUPDFT_LIB` to its actual path.
+
+```bash
+python3 -m pip install numpy scipy pyscf basis_set_exchange
+arch=sm_89                     # change for your GPU
+CUDA_ARCH="$arch" tools/build.sh
+export LOUPDFT_LIB="${LOUPDFT_BUILD:-$HOME/build/loupdft}/$arch/libloupdft.so"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+unset LOUPDFT_GTO_GPUS
+```
+
+Use Python and the shared library from the **same checkout**. PySCF supplies the molecule and basis machinery, and Basis Set Exchange supplies the `pcSseg` sets. The native route needs neither GPU4PySCF nor pseudopotentials, an external benchmark workbook or model weights. [Run water](quickstart.md#tenxc-v10-water) in the same shell and [compare the two uniform bases](tenxc.md#run-a-calculation).
+
 ## AMD ROCm / HIP build
 
 !!! warning "AMD hardware validation pending"

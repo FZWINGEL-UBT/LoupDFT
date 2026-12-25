@@ -2,9 +2,9 @@
 
 A GPU-native plane-wave Kohn-Sham DFT engine (one or several GPUs in one node) paired with a native GPU
 molecular Gaussian (GTO) engine, implicit solvation & polarizable QM/MACE coupling, crystal GIPAW /
-molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v7.1`** unified molecular
-(`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung
-functional (plus `TenXC.v6` / `System.tenxc_v6()` and legacy `v4`/`v5`). C++20 and CUDA, built layer by
+molecular GIAO / correlated TenXC / Curie pNMR shielding, and molecular and periodic fifth-rung
+functionals. [TenXC v10](docs/tenxc.md) is an opt-in model for closed-shell molecular energies and
+absolute shieldings, not a replacement for periodic or open-shell methods. C++20 and CUDA, built layer by
 layer from the blueprint in `Architecture.md.txt`; every operator was checked against an independent
 oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements, deviations
 from the blueprint and what the oracles taught.
@@ -112,7 +112,12 @@ before relying on it.
   (`pnmr_shielding`), and analytic GPU correlated GIAO-TenXC NMR (`TenXC.giao_shielding(correlated=True)`,
   $\kappa$-regularized SR-MP2, solvated/embedded correlated NMR, and open-shell UKS correlated hyperfine &
   Curie pNMR).
-- **Molecular & Periodic `TenXC v7.1` (`loupdft.tenxc_v7*`, `System.tenxc_v7`), `TenXC v6`, and legacy `v4`/`v5`:**
+- **Molecular TenXC v10** (`TenXCV7.v10`): one GPU, all-electron closed shells in vacuum,
+  common Coulomb fit, direct RPA and opposite-spin log rings. [Run water](https://fzwingel-ubt.github.io/LoupDFT/quickstart/#tenxc-v10-water)
+  or [compare the basis choices](https://fzwingel-ubt.github.io/LoupDFT/benchmarks/#tenxc-v10-basis-comparison).
+- **Molecular and periodic TenXC** (`loupdft.tenxc_v7*`, `System.tenxc_v7`, `TenXC.v6`, legacy `v4`/`v5`):
+  - *Molecular `TenXCV7.v8` and `TenXCV7.v8_tm`*: closed- and open-shell energies, correlated
+    GIAO for closed shells, and analytic nuclear gradients within the [supported scope](docs/limitations.md).
   - *Molecular `TenXCV7.v7_1` & `TenXCV7.v7_1_tm`* (`loupdft/tenxc_v7.py`, `tenxc_v7_nmr.py`, `tenxc_v7_grad.py`):
     strictly-$O(N^3)/O(N^4)$ three-range cusp-free fifth-rung functional (exact 3D-UEG-matched SR-r2SCAN,
     `Iso-PGG` LR-ph-Dyson with neutral-$X(i\omega)$ rALDA floor, $\sigma^2=4.0$ `OS-MP2_diff` default `v7_1`
@@ -223,6 +228,17 @@ pytest directly with `LOUPDFT_LIB` pointing at the library. Tests against Quantu
 
 ## Use
 
+For a molecule, [install the native CUDA build and basis packages](https://fzwingel-ubt.github.io/LoupDFT/install/#tenxc-v10-setup).
+Call `loupdft.molecular_nmr.shielding(symbols, positions, xc="tenxc-v10", device="native")`
+with positions in Å. This returns the full tensors and isotropic shieldings in ppm. The orbital basis
+defaults to `pcSseg-2` on all atoms. Prefer explicit `basis="pcSseg-3"` for absolute ¹H when feasible.
+A [per-atom basis list](https://fzwingel-ubt.github.io/LoupDFT/guide/nmr/#mixed-basis-for-protons)
+is opt-in only: putting `pcSseg-3` on H alone changes every site's response and can worsen heavy-site
+errors. There is no automatic switch. `TenXCV7.v10(mol)` keeps the molecule's basis. Plain
+`xc="tenxc"` still selects v4; the default functional remains PBE0.
+
+For a periodic calculation:
+
 ```python
 import numpy as np
 from loupdft.system import System
@@ -283,7 +299,7 @@ Fock matrix, DIIS history and orbitals on device by default. Check
 to keep iteration matrices on the host instead. A Python density hook,
 local exchange or `LOUPDFT_GTO_GPU_EIGH=0` also selects the host loop.
 
-For molecular GIAO shielding, pass `device="native", scf_options={"gpus": [0, 1]}`
+For multi-GPU `NativeRKS` GIAO shielding (not v10), pass `device="native", scf_options={"gpus": [0, 1]}`
 to `loupdft.molecular_nmr.shielding`. With in-core hybrid calculations the
 three field directions use GPU conjugate gradients by default on multiple
 GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
@@ -402,10 +418,10 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - **Blueprint items not built or opt-in only:** Householder tier 3 in the orthogonalisation ladder,
   default-on CUDA Graphs, a device Ewald sum (host OpenMP once per geometry), and pruned transforms for the
   meta-GGA stress (which uses library transforms).
-- **Analytic forces/stress for TenXC & periodic EXX/GKS:** Neither molecular `TenXC` nor periodic
-  EXX/GKS/`TenXC v5` provides analytic nuclear forces or stress yet. Periodic EXX/TenXC is currently
-  single-GPU, norm-conserving (reciprocal projectors), and full uniform k-mesh (`symmetry=False`) only;
-  standalone conventional plane-wave hybrid SCF with forces/stress (e.g. HSE06/PBE0 relaxations) is not
+- **Analytic forces/stress:** TenXC v10 does not provide nuclear gradients or periodic calculations.
+  For molecular gradients, see the supported `TenXC.v6` and `TenXCV7.v8` routes. For periodic
+  `System.tenxc_v7_forces_and_stress()`, use `SEX-1shot` without metallic smearing.
+  Standalone conventional plane-wave hybrid SCF with forces/stress (e.g. HSE06/PBE0 relaxations) is not
   built. Analytic molecular nuclear gradients (`nuc_grad`) cover single-GPU dense DF HF/LDA/PBE/PBE0
   (closed- and open-shell, including solvation/embedding), not COSX/LDF or molecular meta-GGAs (`r2SCAN`).
 - **Spin-orbit coupling (SOC), non-collinear magnetism, TDDFT, and 2-component pNMR:** Molecular pNMR uses
@@ -432,7 +448,7 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 The documentation is at <https://fzwingel-ubt.github.io/LoupDFT/>: install and build guides, plane-wave DFT,
 asymmetric slabs, molecular GTO (`NativeRKS`/`NativeUKS`), solvation, polarizable embedding & QM/MACE,
 crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, a dedicated
-[TenXC functional guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/), multi-GPU & ROCm/HIP,
+[TenXC v10 guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/), multi-GPU & ROCm/HIP,
 verification, benchmarks, limitations, and Python/C API references. Its sources live in `docs/` and build
 with `mkdocs build --strict` (`pip install -r tools/docs/requirements.txt`).
 

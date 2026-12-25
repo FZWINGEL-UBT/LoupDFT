@@ -54,6 +54,7 @@ LoupDFT follows a strict bottom-up gate discipline: no higher layer builds on an
 | Molecular GTO (`NativeRKS`/`NativeUKS`), gradients, solvation/PE & QM/MACE | PySCF (`libcint`, DF-RKS/UKS, PCM/ddCOSMO), Born limits, ORCA, central FD, $+178\ \mathrm{Bohr}$ gauge invariance |
 | Meta-GGA (`r2SCAN`/`c-r2SCAN0`) & correlated GIAO-TenXC NMR / pNMR | Complex & real finite-field oracles, GIAO-CCSD(T), $+178\ \mathrm{Bohr}$ gauge invariance |
 | Molecular `TenXC.v4` & Periodic `TenXC v5` | PySCF, legacy plasmon & `nspin=1/2` parity, Hankel rVV10, CCSD(T)/DMC solid & molecular panels |
+| Molecular `TenXC v10` | [Basis parity, reference stationarity and full response residuals](verification.md#tenxc-v10-verification) |
 | Memory, init, race, and sync safety | `compute-sanitizer` (`tools/sanitize.sh`) with `LOUPDFT_ARENA_CHECK=1` |
 
 ## Test suite organization
@@ -84,6 +85,12 @@ pytest -q tests/                         # full suite
 ```
 
 Quantum ESPRESSO oracle tests (`loupdft/qe.py`) run `pw.x` from `LOUPDFT_PW` (default `~/qe-7.6/source/bin/pw.x`, version controlled by `LOUPDFT_QE_VERSION`) and cache results in `LOUPDFT_QE_CACHE` (default `tests/_qe_cache`). On machines without `pw.x`, set `LOUPDFT_QE_CACHE_ONLY=1` and point `LOUPDFT_QE_CACHE` at a pre-recorded cache directory; without either `pw.x` or a cache, QE tests are skipped automatically.
+
+For the [TenXC v10 setup](install.md#tenxc-v10-setup), the focused GPU tests need no pseudopotential or NS372 files. With pytest installed in the same environment, run:
+
+```bash
+python3 -m pytest -q tests/test_tenxc_v10.py tests/test_tenxc_v10_signed_mid.py
+```
 
 ### Repository runner, benchmark, and verification scripts
 

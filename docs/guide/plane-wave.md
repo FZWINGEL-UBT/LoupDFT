@@ -331,13 +331,13 @@ In mode `3`, `Device::calibrate_gemm_emulation()` benchmarks native vs. emulated
 !!! note "Optional real-space projectors at $\Gamma$"
     For norm-conserving real $\Gamma$-point systems, `rs_projectors` (default `0.0`, reciprocal space) enables King–Smith Gaussian-masked real-space non-local projectors with sphere radius factor `rs_projectors` (e.g., `2.5`) and mask exponent `rs_mask` (default `2.0`). Forces, stress, and Hubbard projectors always remain in reciprocal space.
 
-## Periodic exact exchange, GKS, and TenXC v5–v7.1
+## Periodic exact exchange, GKS, and TenXC through v8 { #periodic-exact-exchange-gks-and-tenxc-v5v71 }
 
 Starting from a converged single-GPU norm-conserving `System` on a full uniform k-mesh (`symmetry=False`), LoupDFT provides post-SCF exact-exchange, nonlocal van der Waals, and fifth-rung correlation methods that never alter the parent SCF state or its forces:
 
 - **`s.exx(omega=0.42)`:** Frozen valence exact exchange (`e_x`, `e_x_lr`, `e_x_sr`) and Born–von Karman zero-mode corrections (`chi`, `chi_lr`, `chi_sr`) in Ha/cell for spin-paired insulators.
 - **`s.rvv10(b=10.0, c=0.0093)`:** $O(N \log N)$ periodic rVV10 nonlocal van der Waals correlation energy on the density FFT grid (`src/operators/periodic_rvv10.cu`).
-- **`s.tenxc_v7(...)` & `s.tenxc_v7_tm(...)` (recommended Periodic TenXC v7.1 presets):** Zero-outer-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, `0.35 eV` 8-insulator gap MAE and `0.00 eV` metallic safeguards on `ReO3`/`Li`) + pure LR-only Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG(c_s=1.0)` + resummed metallic `rSE(∞)` + SR-r²SCAN (`tenxc_v7_tm()` enables the optional zero-$\sigma^2$ `MR-OS-Ring` channel for correlated 3d oxides/metals; unresummed $\sigma^2=4$ MP2 is intentionally excluded in periodic solids). `3.1–7.1×` faster than `tenxc_v6()` on Si supercells and `4.8×` faster on Ice VIII.
+- **`s.tenxc_v7(...)` & `s.tenxc_v7_tm(...)` (v7.1 benchmark settings):** Zero-outer-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, `0.35 eV` 8-insulator gap MAE and `0.00 eV` metallic safeguards on `ReO3`/`Li`) + pure LR-only Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG(c_s=1.0)` + resummed metallic `rSE(∞)` + SR-r²SCAN (`tenxc_v7_tm()` enables the optional zero-$\sigma^2$ `MR-OS-Ring` channel for correlated 3d oxides/metals; unresummed $\sigma^2=4$ MP2 is intentionally excluded in periodic solids). `3.1–7.1×` faster than `tenxc_v6()` on Si supercells and `4.8×` faster on Ice VIII.
 - **`s.tenxc_v6(...)` & `s.tenxc_v5(...)` (also `s.tenxc()` and `s.tenxc_v4()`):** Dielectric-dependent hybrid GKS (`a_lr_scf="ddh"` $\to 1/\varepsilon_\infty$ for insulators, `0` for metals) + G-space LR-dRPA (`v5`) and Bloch-ISDF + 3D $k$-FFT SOSEX/AXK (`v6`, `21–81×` faster than legacy dense G-space SOSEX), with $q \to 0$ optical head/wings, Drude response, collinear spin (`nspin=1,2`), smearing, NLCC, rank-revealing ACE, and anisotropic $O(1/V_{\text{super}})$ LR-EXX quadrupole finite-size correction.
 
 ```python
@@ -348,14 +348,18 @@ with System(
 ) as s:
     s.scf()
     v7 = s.tenxc_v7()
-print("TenXC v7.1 total (Ha):", v7["e_tot"], "eps_inf:", v7["eps_inf_px"], "gap (eV):", v7["gap"] * 27.211386)
+print("Periodic TenXC total (Ha):", v7["e_tot"], "gap (eV):", v7["gap"] * 27.211386)
 ```
 
-Analytic forces and stress are not yet implemented for periodic EXX or `tenxc_v5()`–`tenxc_v7()`. See [TenXC Functional](../tenxc.md) for the complete formulation, parameter reference, and solid-state benchmarks.
+### Periodic TenXC forces and stress { #periodic-tenxc-derivatives }
+
+The v8 presets retain the `System.tenxc_v7()` and `System.tenxc_v7_tm()` names. The former uses `a_sr=0.0` and one-shot screened exchange by default; the latter includes the opposite-spin ring for transition metals. Both support `symmetry=True` with Bloch unfolding. See the [silicon example](../quickstart.md) and [solid-state timings](../benchmarks.md).
+
+Use `s.tenxc_v7_forces_and_stress()` for the supported one-shot calculation, **not** the parent `s.forces_and_stress()`. The returned `forces` and `stress` are in Ha/bohr and Ha/bohr³. Iterated screened exchange (`sex_mode="scf"`) and metallic smearing are outside the derivative scope. See [limitations](../limitations.md) for the supported spin and projector combinations. TenXC v10 is molecular only.
 
 ## Where to go next
 
-- Run periodic fifth-rung `System.tenxc_v7()` / `tenxc_v7_tm()` / `tenxc_v6()` / `tenxc_v5()`: [TenXC Functional](../tenxc.md)
+- Run periodic fifth-rung `System.tenxc_v7()` / `tenxc_v7_tm()` / `tenxc_v6()` / `tenxc_v5()`: [TenXC API](../reference/api.md#tenxc-functional)
 - Add Hubbard corrections on localized shells: [DFT+U](dft-plus-u.md)
 - Compute crystal GIPAW NMR shieldings: [NMR Shielding (GIPAW & GIAO)](nmr.md)
 - Tune eigensolvers, Kerker/dielectric/LDOS mixing, and precision schedules: [Eigensolvers & SCF Mixing](solvers-and-mixing.md)

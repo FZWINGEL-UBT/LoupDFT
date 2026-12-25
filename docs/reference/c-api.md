@@ -1,9 +1,9 @@
 # C ABI Headers
 
-`libloupdft.so` exports **four** `extern "C"` headers under `include/` (227 functions total):
+`libloupdft.so` exposes a C ABI through **four** `extern "C"` headers under `include/`:
 
 - `include/loupdft.h` (51 functions) — Plane-wave Kohn-Sham DFT, slab electrostatics, Periodic EXX / rVV10 / TenXC v4–v7.1 (`ldft_system_tenxc_v6`, `ldft_system_tenxc_v7`), GIPAW NMR, runtime/device pool management, and operator-level test hooks (`ldft_test_v7_ueg`).
-- `include/loupdft_gto.h` (151 functions) — Native GPU Gaussian-basis density fitting (DF / LDF / multi-GPU), device-resident SCF, COSX exchange, RKS/UKS/meta-GGA/VV10 XC grids, TenXC v4–v6 RPA/MP2/AC-SOSEX/AXK/THC correlation, **TenXC v7.1** (`ldft_gto_vxc*_v7`, `ldft_gto_v7_corr[_uks]`, `ldft_gto_thc_v7_corr[_uks]`, `ldft_gto_v7_nmr_response`), GIAO NMR, Dobson current-density response, GPU CPHF, analytic correlated GIAO-TenXC NMR, and analytic RKS/UKS nuclear gradients.
+- `include/loupdft_gto.h` (including [v10 common-fit operators](#v10-common-fit)) — Native GPU Gaussian-basis density fitting (DF / LDF / multi-GPU), device-resident SCF, COSX exchange, RKS/UKS/meta-GGA/VV10 XC grids, TenXC v4–v6 RPA/MP2/AC-SOSEX/AXK/THC correlation, **TenXC v7.1** (`ldft_gto_vxc*_v7`, `ldft_gto_v7_corr[_uks]`, `ldft_gto_thc_v7_corr[_uks]`, `ldft_gto_v7_nmr_response`), GIAO NMR, Dobson current-density response, GPU CPHF, analytic correlated GIAO-TenXC NMR, and analytic RKS/UKS nuclear gradients.
 - `include/loupdft_solv.h` (24 functions) — GPU one-electron external-potential engine (`ext1e`), auxiliary RI far-field contractions, local Gaussian Pauli walls, implicit continuum solvation (SwIG C-PCM / COSMO / IEF-PCM / SS(V)PE and $O(N)$ ddCOSMO / ddPCM), and variational Thole-damped Polarizable Embedding (PE).
 - `include/loupdft_molecular.h` (1 function) — Standalone closed-shell CHNO $\omega$B97M-D3BJ/def2-TZVPPD labeling entry point.
 
@@ -217,6 +217,14 @@ Opaque handle: `typedef struct ldft_gto ldft_gto;`
   - `ldft_gto_scf_begin`, `ldft_gto_scf_evaluate`, `ldft_gto_scf_advance`, `ldft_gto_scf_end`: In-core device-resident RKS loop keeping Fock/density/DIIS history and orbital diagonalizations on GPU (supports `xc = -1..11`, coarse-to-fine grid switch, TF32 coarse predictors, incremental FP32 updates, and guarded occupied-subspace recycling; zero AO matrices cross the host boundary between `begin` and `end`).
 - **DF Exchange:** `ldft_gto_exchange` ($K[XY^T]$), `ldft_gto_exchange_local` (localized occupied orbitals with AO domains), `ldft_gto_set_exchange_right`, `ldft_gto_exchange_right` (batched $n_{\text{set}}$ left factors with cached $B_P Y$ and optional antisymmetrization), `ldft_gto_exchange_delta` (incremental $K(X,Y) + K(X,Y)^T + K(X,X)$ for cached $Y$, FP32 products accumulated in FP64).
 - **COSX (`sn-K`):** `ldft_gto_snk_set_grid` (builds grid & returns numerical overlap $S_{\text{num}}$), `ldft_gto_snk_set_q` (overlap-fitting matrix $Q = S S_{\text{num}}^{-1}$), `ldft_gto_snk_exchange`, `ldft_gto_snk_update` ($D = XY^T + YX^T$ in one quadrature), `ldft_gto_snk_set_right`, `ldft_gto_snk_exchange_right`.
+
+### TenXC v10 common fit { #v10-common-fit }
+
+These are single-device operators, not a second high-level shielding API. The [Python driver](api.md#tenxc-v10-options) controls SCF, response and lifetime. See [`loupdft_gto.h`](https://github.com/FZWINGEL-UBT/LoupDFT/blob/main/include/loupdft_gto.h) for argument layouts.
+
+- `ldft_gto_build_window` rotates the fitting matrix before building the Coulomb fit. `ldft_gto_window_view` creates an exchange-only view. The immutable Coulomb pack remains alive until **both** handles are released. Do not rebuild a window source in place; create a fresh fit.
+- `ldft_gto_window_fields` leases London fields for one magnetic response. Release a successful lease with `no=0`. `ldft_gto_window_response` prepares the correction cache for the given occupied and virtual orbitals; release it with `no=0` as well. `ldft_gto_window_product` applies cached corrections, not the final FP64 convergence test.
+- `ldft_gto_fxc_project_v10` and `ldft_gto_v10_nmr_projected` provide projected XC and correlation response actions for the restricted model.
 
 ### XC Grids, UKS XC, VV10 & TenXC Correlation
 

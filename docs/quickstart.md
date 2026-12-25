@@ -1,6 +1,6 @@
 # Quickstart
 
-This page walks through eight minimal, verified workflows: plane-wave SCF with forces and stress, asymmetric slab dipole/2D truncation, the ASE calculator, native molecular `NativeRKS`/`NativeUKS` SCF, gradients and Curie pNMR, implicit solvation and QM/MACE coupling, crystal GIPAW and molecular GIAO NMR, molecular `TenXC.v4` + correlated GIAO-TenXC NMR, and periodic `System.tenxc_v5()`.
+Start with a plane-wave calculation or jump to [TenXC v10 molecular shielding](#tenxc-v10-water). The examples also cover slabs, ASE, molecular SCF and gradients, solvation, QM/MACE, crystal and molecular NMR, and molecular and periodic TenXC v8.
 
 Before running these examples, build `libloupdft.so` and set `PYTHONPATH` and `LOUPDFT_LIB` (or `LOUPDFT_ARCH`) as described in [Install & Build](install.md).
 
@@ -340,6 +340,25 @@ For polarizable embedding (`Embedding`), Mode B live coupled QM/ML-MD (`CoupledQ
 
 Pass `spin=2*S` and `temperature=298.15` to `shielding(...)` for open-shell Curie pNMR, or pass `solvent=ImplicitSolvent(...)` / `embedding=Embedding(...)` for solvated/embedded GIAO. If you already hold a converged `NativeRKS`, `NativeUKS`, `TenXC`, PySCF, or GPU4PySCF mean field `mf`, call `giao_shielding(mf)` or `pnmr_shielding(mf, temperature=298.15)` directly. See [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md).
 
+### TenXC v10: water on one GPU { #tenxc-v10-water }
+
+For a closed-shell molecule in vacuum, use [the native CUDA build](install.md#tenxc-v10-setup). The coordinates below are in Å. Omitting `basis` gives `pcSseg-2` on every atom. Request `return_mf=True` to inspect the correlated total energy and SCF iteration count alongside the NMR result:
+
+```python
+from loupdft.molecular_nmr import shielding
+
+symbols = ["O", "H", "H"]
+positions = [[0, 0, 0.11], [0, 0.76, -0.47], [0, -0.76, -0.47]]
+sigma, iso, tx = shielding(symbols, positions, xc="tenxc-v10", device="native",
+                           return_mf=True)
+with tx:
+    print("Energy (Ha):", tx.e_tot, "SCF cycles:", tx.result.n_iter)
+    for symbol, value in zip(symbols, iso):
+        print(f"{symbol}: {value:.3f} ppm")
+```
+
+`with tx:` releases the GPU fit. Without `return_mf=True`, unpack only `sigma, iso`; the driver releases the fit for you. These are **absolute shieldings**, not shifts. For absolute ¹H, consider `basis="pcSseg-3"` on all atoms. [Compare uniform bases](tenxc.md#run-a-calculation) or [opt into a per-atom list](guide/nmr.md#mixed-basis-for-protons). The `xc="tenxc"` and default PBE0 routes have not changed.
+
 ## 7. Molecular `TenXC v8` energy, GIAO NMR, and analytic nuclear gradients
 
 `TenXCV7.v8(mol)` is LoupDFT's strictly-$O(N^3)/O(N^4)$ molecular fifth-rung preset (closed-shell RKS and open-shell UKS, unified memory planner with automatic exact RI / fused tiled RI / $\Theta$-only AO-LS-THC) combining ITYH `sr-r2SCAN` exchange ($\omega_x = 0.35, a_{\mathrm{sr}} = 0.40$), universal $\beta$-scaled 3D-UEG short-range correlation, `Iso-PGG` LR-ph-Dyson ($\omega_{\mathrm{lo}} = 0.45$), zero-$\sigma^2$ resummed opposite-spin `Log-RPA` ($\omega_{\mathrm{hi}} = 2.60, \beta = 0.85$), and unitarily-invariant `1A-i` open-shell LR-AC-SOSEX. For open-shell 3d transition-metal complexes, use `TenXCV7.v8_tm(mol)` with a semilocal warm-start `dm0`:
@@ -371,7 +390,7 @@ with TenXCV7.v8(mol, lr_compress=0.0, conv_tol=1e-11, for_response=True) as tx:
     print("Max |grad| (Ha/Bohr):", abs(grad).max())
 ```
 
-See [TenXC v8 Functional](tenxc.md).
+See [TenXC API and preset selection](reference/api.md#tenxc-functional) and [gradient and stress limits](limitations.md#tenxc-functional-limits-molecular-v3v8-periodic-v4v8).
 
 ## 8. Periodic `TenXC v8` (`System.tenxc_v7`, `tenxc_v7_tm` & analytic forces/stress)
 
@@ -404,10 +423,10 @@ print(f"TenXC v8 E_tot = {v8['e_tot']:.8f} Ha/cell (gap={v8['gap'] * 27.211386:.
 print(f"Forces shape = {fs['forces'].shape}, Stress = {fs['stress']}")
 ```
 
-See [TenXC v8 Functional](tenxc.md).
+See [TenXC API and preset selection](reference/api.md#tenxc-functional) and [gradient and stress limits](limitations.md#tenxc-functional-limits-molecular-v3v8-periodic-v4v8).
 
 ## Where to go next
 
 - **Plane-wave physics and tuning:** [Plane-Wave DFT](guide/plane-wave.md), [DFT+U](guide/dft-plus-u.md), [Eigensolvers & SCF Mixing](guide/solvers-and-mixing.md), [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md), and [Workflows & ASE](guide/workflows-and-ase.md).
-- **Molecular, solvation & NMR guides:** [Molecular GTO (DF-RKS / UKS)](guide/molecular-gto.md), [Solvation, Embedding & QM/MACE](guide/solvation-and-qmml.md), [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md), and [TenXC Functional](tenxc.md).
+- **Molecular, solvation & NMR guides:** [Molecular GTO (DF-RKS / UKS)](guide/molecular-gto.md), [Solvation, Embedding & QM/MACE](guide/solvation-and-qmml.md), [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md), and [TenXC v10](tenxc.md).
 - **Internals, benchmarks, and reference:** [Architecture](architecture.md), [Performance Benchmarks](benchmarks.md), [Limitations & Roadmap](limitations.md), [Python API](reference/api.md), and [Environment Variables](reference/environment.md).

@@ -25,6 +25,14 @@
 
 namespace ldft::gto {
 
+// Optional fused RI projection. C' has three column-major blocks. The
+// Lagrangian blocks are row-major (nv,nocc) and (noc,ncore), as in GtoDf.
+struct V10NmrProjection {
+  const double* c1;
+  const double* centres;
+  double *l0_ai, *l1_ai, *l0_ic, *l1_ic;
+};
+
 struct V7NmrOpts {
   double omega_lo = 0.45;
   double omega_hi = 2.60;
@@ -40,6 +48,8 @@ struct V7NmrOpts {
   bool include_dyson = true;
   bool include_mros = true;
   bool need_mag = true;
+  bool common_window = false;  // Opt in only on the restricted single-pack J handle.
+  const V10NmrProjection* projection = nullptr;
   int ozaki_slices = 0;
   int mr_mode = kMrLegacy;  // kMrLegacy (0): legacy sigma2 convention;
                             // kMrRingDiff (3): v7.2 c*[R_OS(V_hi) - R_OS(V_lo)];

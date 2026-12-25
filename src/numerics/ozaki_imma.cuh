@@ -68,10 +68,14 @@ __device__ inline int panel_offset(int row, int k) { return row * 64 + (k ^ ((ro
 // One grid for all slice diagonals. Schedule longest dots first so shorter
 // ones can fill the last wave. A partition covers a contiguous subrange of
 // the same concatenated, overflow-bounded INT32 dot as the cuBLAS path.
-template <int Parts>
+template <int Parts, bool Wide = (Parts == 1), bool Half = false, bool Lower = false>
 __global__ void ozaki_planes(int m, int n, int kp, int ld, const int8_t* a, const int8_t* b, int* sum, int lds) {
-  constexpr int tile = Parts == 1 ? 128 : 32;
-  constexpr int rows = Parts == 1 ? 64 : 16, cols = Parts == 1 ? 32 : 16;
+  static_assert(!Half || Wide);
+  if constexpr (Lower) {
+    if (blockIdx.x < blockIdx.y) return;
+  }
+  constexpr int tile = Half ? 64 : Wide ? 128 : 32;
+  constexpr int rows = Half ? 32 : Wide ? 64 : 16, cols = Wide ? 32 : 16;
   constexpr int threads = 32 * (tile / rows) * (tile / cols);
   constexpr int bytes = 2 * tile * 64;
   __shared__ __align__(128) int8_t stages[3][bytes];
@@ -148,9 +152,17 @@ __global__ void ozaki_planes(int m, int n, int kp, int ld, const int8_t* a, cons
 // Short dots are dominated by output traffic. One warp owns 16 x 16
 // outputs, keeps all diagonals in registers, and reuses each 32-wide
 // fragment across all digit pairs. Never materialize the INT32 planes.
-template <int S>
+template <int S, bool Batch = false>
 __global__ void ozaki_short(int m, int n, int kp, const int8_t* a, const int8_t* b, const int* e, const int* f,
                             double alpha, double beta, double* c, i64 ldc) {
+  if constexpr (Batch) {
+    const i64 p = blockIdx.z;
+    a += p * m * S * kp;
+    b += p * n * S * kp;
+    e += p * m;
+    f += p * n;
+    c += p * ldc * n;
+  }
   // Four warps: each pair of lanes loads one 32-byte row per digit.
   constexpr int bytes = 64 * S * 32;
   __shared__ __align__(128) int8_t stages[2][bytes];

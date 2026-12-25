@@ -534,14 +534,17 @@ LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double
 // Satisfies: (1) exact r2SCAN at mu=0, (2) exact UEG attenuation at s=0, alpha=1,
 // (3) strictly positive GEA2 c2(nu) > 0 for all nu >= 0, (4) Lieb-Oxford bound F_x <= 1.174,
 // and (5) eliminates the -2.67 kcal/mol 1-electron H-atom over-stabilization of the PBE-HJS ratio.
-LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, double mu,
-                                         double& e, double& d_rho, double& d_sigma, double& d_tau,
-                                         bool continue_alpha = false) {
-  e = d_rho = d_sigma = d_tau = 0.0;
-  if (rho <= 1e-20) return;
+// Only the attenuation depends on the range. Keep the unattenuated
+// derivatives in registers for both legs of a two-scale window.
+struct ItyhExchange {
+  double rho, rho13, ex, dr, ds, dt;
+
+  LDFT_HD void screen(double mu, double& e, double& d_rho, double& d_sigma, double& d_tau) const;
+};
+
+LDFT_HD inline ItyhExchange ityh_exchange(double rho, double sigma, double tau, bool continue_alpha) {
+  if (rho <= 1e-20) return {};
   constexpr double kKfC = 3.0936677262801359310;      // (3 pi^2)^(1/3)
-  constexpr double kAbsCx = 0.73855876638202240588;   // (3/4) * (3/pi)^(1/3)
-  constexpr double kCy = 2.6586712358515984316;       // kKfC * sqrt(kAbsCx)
   const double rho13 = cbrt(rho);
   const double kF = kKfC * rho13;
   const double denom_s2 = 4.0 * kF * kF * rho * rho;
@@ -553,6 +556,12 @@ LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, d
   double ex = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_x(rho, sig_eff, tau_eff, ex, dr, ds, dt);
   r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt, continue_alpha);
+  return {rho, rho13, ex, dr, ds, dt};
+}
+
+LDFT_HD inline void ItyhExchange::screen(double mu, double& e, double& d_rho, double& d_sigma, double& d_tau) const {
+  constexpr double kAbsCx = 0.73855876638202240588;   // (3/4) * (3/pi)^(1/3)
+  constexpr double kCy = 2.6586712358515984316;       // kKfC * sqrt(kAbsCx)
   if (mu <= 0.0 || ex >= 0.0) {
     e = ex;
     d_rho = dr;
@@ -572,6 +581,12 @@ LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, d
   d_rho = dr * scale + (ex / rho) * ydf;
   d_sigma = ds * scale;
   d_tau = dt * scale;
+}
+
+LDFT_HD inline void xcg_sr_r2scan_x_ityh(double rho, double sigma, double tau, double mu,
+                                         double& e, double& d_rho, double& d_sigma, double& d_tau,
+                                         bool continue_alpha = false) {
+  ityh_exchange(rho, sigma, tau, continue_alpha).screen(mu, e, d_rho, d_sigma, d_tau);
 }
 
 // Unpolarized complementary short-range meta-GGA r2SCAN correlation:

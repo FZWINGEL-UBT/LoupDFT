@@ -5,6 +5,8 @@ LoupDFT computes GPU-native nuclear magnetic resonance (NMR) chemical shielding 
 - **Periodic crystals (and box-isolated molecules):** Gauge-Including Projector Augmented Waves (**GIPAW**) in the plane-wave engine via `System.nmr()` (`src/derived/nmr.cu`). Supports norm-conserving, ultrasoft, and PAW pseudopotentials with GIPAW reconstruction data, multi-GPU $\mathbf{k}$-point and single-$\mathbf{k}$ ($\Gamma$) scaling, and projected Newton shifted-subspace solves, verified against QE-GIPAW 7.5/7.6.
 - **Molecules:** Gauge-Including Atomic Orbitals (**GIAO** / London orbitals) in `loupdft.molecular_nmr` (`shielding()`, `giao_shielding()`, `hyperfine_coupling()`, `pnmr_shielding()`) and analytic GPU correlated fifth-rung NMR in `loupdft.tenxc_nmr` and `loupdft.tenxc_nmr_uks`. On `device="native"` (zero GPU4PySCF dependency), LoupDFT supports closed-shell `NativeRKS`, open-shell `NativeUKS` (including Fermi-contact/spin-dipole hyperfine tensors and Curie pNMR), meta-GGAs (`r2SCAN`, `c-r2SCAN0` with Dobson current response), range-separated hybrids, implicit continuum solvation (C-PCM / IEF-PCM / SMD / ddCOSMO / ddPCM), polarizable embedding (Thole PE and `MACE-POLAR`), and analytic correlated `TenXC.v4-FULL` NMR (including $\kappa$-regularized SR-MP2).
 
+For **closed-shell molecules in vacuum**, [TenXC v10](#native-tenxc-v10) computes correlated absolute shieldings on one GPU. Choose the [orbital basis](../tenxc.md#choose-an-orbital-basis) for the observable of interest. The solvation, pNMR and multi-GPU options on this page do not apply to v10.
+
 !!! tip "Solvated & QM/ML liquid-phase molecular NMR"
     Molecular GIAO shielding supports continuum solvation, variational Thole polarizable embedding, and coupled QM/`MACE-POLAR` snapshot workflows natively via `solvent=` and `embedding=` on `device="native"`. See [Implicit Solvation, Polarizable Embedding & QM/MACE](solvation-and-qmml.md) for the full solvation, embedding, and MD-averaged `SnapshotNMRPipeline` guide. Crystal GIPAW (`System.nmr()`) runs in periodic boundary conditions (or vacuum supercells for isolated molecules).
 
@@ -296,14 +298,43 @@ For full setup instructions, solvent parameters, and MD-averaged liquid-phase ch
 
 ### Analytic GPU correlated GIAO-TenXC NMR and UKS pNMR
 
-LoupDFT implements exact analytic GPU correlated GIAO NMR for fifth-rung `TenXC` (LR-dRPA + SR-OS/SS-MP2 + frozen-core active relaxation; see [TenXC Functional](../tenxc.md)) via the non-canonical symmetric-gauge complex Lagrangian formulation (Gauss, *J. Chem. Phys.* **99**, 3629 (1993); Loibl & Schütz, *J. Chem. Phys.* **137**, 084107 (2012); Burow, Bates, Furche & Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014); Stoychev, Auer & Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018)).
+#### Native TenXC v10 { #native-tenxc-v10 }
+
+Use `shielding(symbols, positions, xc="tenxc-v10", device="native")`. The two keywords select the model and backend independently: `xc="tenxc"` still means v4 and `device="gpu"` selects GPU4PySCF, **not** LoupDFT's native engine. The v10 preset uses one uncompressed Coulomb fit for the entire molecule. It requires `spin=0`, an even electron count, no effective core potentials and no solvent or embedding.
+
+[Run the uniform-basis example](../tenxc.md#run-a-calculation) first. `pcSseg-2` is the default; `basis="pcSseg-3"` applies to **all** atoms and is preferable for absolute proton shieldings when feasible.
+
+#### Mixed basis for protons { #mixed-basis-for-protons }
+
+To explore the cost of improving **¹H only**, pass a list of basis names aligned with `symbols` and `positions`. There is no automatic selection or special mixed-basis name. For O, H, H the list is `["pcSseg-2", "pcSseg-3", "pcSseg-3"]`. For any atom order, build it from the element symbols:
+
+```python
+from loupdft.molecular_nmr import shielding
+
+symbols = ["O", "H", "H"]
+positions = [[0, 0, 0.11], [0, 0.76, -0.47], [0, -0.76, -0.47]]
+basis = ["pcSseg-3" if s == "H" else "pcSseg-2" for s in symbols]
+sigma, iso = shielding(symbols, positions, xc="tenxc-v10", device="native",
+                        basis=basis, auxbasis="def2-universal-jkfit")
+for i, symbol in enumerate(symbols):
+    if symbol == "H":
+        print(f"H at index {i}: {iso[i]:.4f} ppm")
+```
+
+Only **printing** is restricted to protons. The output contains every nucleus, including oxygen. The larger functions on hydrogen change the orbitals and magnetic response of the **whole molecule**. In the [eight-molecule diagnostic](../benchmarks.md#mixed-basis-diagnostic), sulfur in H₂S became less accurate and phosphorus in HCP remained problematic. Do not mix heavy-site entries from one calculation with proton entries from another as if they were a single tensor set. Use a uniform basis and check convergence when heavy sites matter.
+
+For a prebuilt molecule, use [`TenXCV7.v10(mol)`](../tenxc.md#explicit-molecule-energy-and-residuals); it keeps the orbital basis you built. `probes=` replaces the nuclei as observation sites. See [API options and errors](../reference/api.md#tenxc-v10-options).
+
+#### Other correlated molecular methods
+
+The `TenXC` driver (LR-dRPA + SR-OS/SS-MP2 + frozen-core active relaxation; see [TenXC API](../reference/api.md#tenxc-functional)) uses the non-canonical symmetric-gauge complex Lagrangian formulation (Gauss, *J. Chem. Phys.* **99**, 3629 (1993); Loibl & Schütz, *J. Chem. Phys.* **137**, 084107 (2012); Burow, Bates, Furche & Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014); Stoychev, Auer & Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018)).
 
 #### Native GPU correlated GIAO-TenXC v7.1 (`loupdft.tenxc_v7_nmr`)
 
 Invoke via `TenXCV7.v7_1(mol).giao_shielding()` (or `TenXCV7.v7_1_tm(mol).giao_shielding()` for small-gap 3d-TM complexes):
 
 - **Zero 4-index tensors ($O(N^3)$ MR-OS-MP2 response + GPU Iso-PGG Dyson response):** Native CUDA kernels in `src/operators/gto_v7_nmr.cu` (`ldft_gto_v7_mr_os_mp2_nmr_response`, `ldft_gto_v7_dyson_iso_pgg_nmr_response`, `ldft_gto_v7_mr_os_ring_nmr_response`) match the exact 4-point finite-field oracle to `< 1.3e-6 ppm` (`HF 19F`), `< 2e-5 ppm` gauge invariance (`+100 Bohr`), and `< 1e-9 ppm` parity against the independent `loup_parquet_nmr` prototype (`tests/test_tenxc_v7_nmr.py`).
-- **Benchmark accuracy & speed (`pcSseg-2` vs. `GIAO-CCSD(T)` & gas-phase experiment):** **`TenXC v8`** achieves **`4.67 ppm` Heavy MAE / `0.126 ppm` `¹H` MAE** across Main-16 in **`43.5 s`** (`168×` faster than `GIAO-CCSD(T)` and beating `GIAO-CCSD` `5.71 ppm`), **`4.48 ppm` `¹³C` / `16.65 ppm` `¹⁵N`** across 5 gas-phase experimental hetero-aromatic rings (`2.4×` better than `PBE0`), **`137.9 s`** on `Caffeine/pcSseg-1` (`sm_89`; `159.3 s` `sm_86`), and **`226.2 s`** on `Cr(CO)6/pcSseg-2` (`sm_89`). See [TenXC v8 Functional](../tenxc.md) for full tables.
+- **Benchmark accuracy & speed (`pcSseg-2` vs. `GIAO-CCSD(T)` & gas-phase experiment):** **`TenXC v8`** achieves **`4.67 ppm` Heavy MAE / `0.126 ppm` `¹H` MAE** across Main-16 in **`43.5 s`** (`168×` faster than `GIAO-CCSD(T)` and beating `GIAO-CCSD` `5.71 ppm`), **`4.48 ppm` `¹³C` / `16.65 ppm` `¹⁵N`** across 5 gas-phase experimental hetero-aromatic rings (`2.4×` better than `PBE0`), **`137.9 s`** on `Caffeine/pcSseg-1` (`sm_89`; `159.3 s` `sm_86`), and **`226.2 s`** on `Cr(CO)6/pcSseg-2` (`sm_89`). See [v8 timing and memory tables](../benchmarks.md#tenxc-v8-v72-speed-vram-improvements-molecular-periodic).
 
 #### Closed-shell correlated GIAO-TenXC v4/v6 (`loupdft.tenxc_nmr`)
 
@@ -340,10 +371,17 @@ Open-shell unrestricted `TenXC` exposes four correlated response entry points (a
 
 Reuses GPU `_k_sym`, `_k_anti`, `_giao_k_sym`, `gamma_lagrangian_nmr`, and `giao_nuclei`. Verified on RTX A4000 (`tests/test_tenxc_nmr_uks.py`): closed-shell UKS==RKS parity `<1e-6 ppm` (CO), complex finite-field GIAO oracle `<1e-3 ppm` ($\text{CN}^\bullet$), real finite-field hyperfine oracle `<1e-4 MHz` ($\text{BeH}^\bullet$, $\text{CN}^\bullet$), $+178\ \text{Bohr}$ gauge invariance `<2e-5 ppm` ($\text{NO}_2^\bullet$ `spin=1`, $\text{O}_2$ `spin=2`), and exact $1/T$ Curie scaling.
 
+#### Native orbital probes and experimental response models
+
+For a point or Gaussian probe use `MagneticProbes(centres, zeta=...)` from `loupdft.tenxc_v9_magnetic`. Centres are in **bohr** in the input frame, even when molecular positions are in Å. Set `zeta=0` for a point or use positive exponents in bohr⁻². Probes replace the observation sites without moving the atoms.
+
+For native closed-shell PBE0 only in this example, `loop=LoopConfig(strength=1.0, radii=(0.6, 1.2), cutoff=5.0)` from `loupdft.tenxc_v9_loops` modifies the response equations, not the zero-field SCF. The radii and cutoff are in bohr. It requires in-core hybrid device CPHF and complete occupied-first orbitals. `magnetic=MagneticModel(p=1.5, q=0.3, compensated={"current": 0.01})` from `loupdft.tenxc_v9_magnetic` instead uses the resulting total response. These parameters are illustrative. With `giao_shielding(mf, magnetic=model, return_parts=True)` inspect `parts["magnetic"]` for the base, correction and design. Neither option applies to v10. See [reproducibility instructions](../verification.md#ns372-reproduction).
+
 ### Supported functionals, bases, and backends
 
 | Backend (`device=`) | Supported functionals & spin | Basis sets, ECPs & environment | Two-electron GIAO (`giao_2e`) |
 | --- | --- | --- | --- |
+| `"native"` · [TenXC v10](../tenxc.md#run-a-calculation) | `xc="tenxc-v10"`; closed-shell, single GPU | `pcSseg-2` by default; opt into `basis="pcSseg-3"`; all-electron, vacuum only | Full correlated RI response with `def2-universal-jkfit` by default |
 | `"native"` (recommended) | `hf`, `lda`, `pbe`, `pbe0`; meta-GGAs (`r2scan`, `c-r2scan`, `r2scan0`, `c-r2scan0`, `r2scan50`, `c-r2scan50`); `TenXC.v4` (`tenxc`, `tenxc-full`, `tenxc-gks`, `c-tenxc`, `tenxc-nocurrent`); closed-shell (`NativeRKS`) & open-shell (`NativeUKS`) + hyperfine / Curie pNMR | PySCF library or `basis_set_exchange` (e.g., `pcSseg-2`), scalar ECPs (`ECPscalar_ignuc`), requires auxiliary basis (`def2-universal-jkfit`, `"etb"`, etc.); full `solvent=` & `embedding=` hooks | GPU dense or local DF (`GtoDf::giao_jk` / `GtoLdf::giao_jk`, including compressed RSH $\omega > 0$), or CPU `"exact"` |
 | `"gpu"` (GPU4PySCF) | Closed-shell & open-shell UKS: HF, LDA, GGA, global hybrids ($\omega = 0$, no meta-GGAs) | PySCF / `basis_set_exchange`, scalar ECPs, vacuum only | `"df"` (GPU raised-basis 3c) or `"exact"` (CPU libcint 4c) |
 | `"cpu"` (PySCF) | Closed-shell & open-shell UKS: HF, LDA, GGA, global hybrids ($\omega = 0$, no meta-GGAs) | PySCF / `basis_set_exchange`, scalar ECPs, vacuum only | `"df"` (default for DF mean fields) or `"exact"` |
@@ -569,7 +607,8 @@ Historical single-card comparisons against CPU PySCF and GPU4PySCF on workstatio
 - [Molecular GTO & DF-RKS / UKS](molecular-gto.md) — Underlying `DensityFit`, `NativeRKS`, `NativeUKS`, LDF, COSX, CIAH SOSCF, gradients, and geometry optimization.
 - [Implicit Solvation, Polarizable Embedding & QM/MACE](solvation-and-qmml.md) — SwIG PCM/SMD, ddCOSMO/ddPCM, Thole PE, `MACE-POLAR` coupling, and MD-averaged `SnapshotNMRPipeline`.
 - [Multi-GPU & ROCm/HIP](multi-gpu-and-rocm.md) — Multi-GPU execution model, NCCL/RCCL scaling, and HIP status.
-- [TenXC Functional](../tenxc.md) — Fifth-rung functional sharing the GPU GTO and correlated NMR infrastructure.
+- [TenXC v10](../tenxc.md) — Closed-shell molecular energy, GIAO tensors, basis selection and response residuals.
+- [Other TenXC presets](../reference/api.md#tenxc-functional) — Molecular and periodic drivers and their supported derivatives.
 - [Oracle Verification](../verification.md) & [Performance Benchmarks](../benchmarks.md) — Complete test gates and benchmark tables.
 - [Limitations & Roadmap](../limitations.md) — Full list of unsupported features across LoupDFT.
 - [Python API](../reference/api.md), [Environment Variables](../reference/environment.md), [Literature & Citations](../reference/papers.md), and [Solvation & QM/ML Literature](../PAPER_SOURCES_SOLVATION.md).
