@@ -154,22 +154,25 @@ Velocity-Verlet NVE with `restart_xl=5, restart_xl_steps=3` (`d7b78e7` / `367058
 
 ## TenXC v10: basis comparison { #tenxc-v10-basis-comparison }
 
-For **absolute proton shieldings**, prefer uniform `pcSseg-3` if feasible. Uniform `pcSseg-2` is the [one-call default](tenxc.md#run-a-calculation). It used the smaller orbital space and had a slightly lower heavy-site mean absolute error (MAE) here. No basis was best for every observable.
+For **absolute proton shieldings with TenXC v10**, prefer uniform `pcSseg-3` if feasible. Uniform `pcSseg-2` is the [one-call default](tenxc.md#run-a-calculation). It used the smaller orbital space and had a slightly lower heavy-site mean absolute error (MAE) here. No basis was best for every observable.
 
 ### Uniform bases: 117 molecules, 372 sites
 
-| Orbital basis (all atoms) | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | S13 (372 sites, %) |
-| --- | ---: | ---: | ---: |
-| `pcSseg-2` | 0.135 | 3.196 | 0.6056 |
-| `pcSseg-3` | 0.049 | 3.405 | 0.4955 |
+| Method | Basis | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native PBE0 | `pcSseg-2` | 0.150 | 25.286 | 16.907 | 3.0664 | 28.923 |
+| TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 77.968 |
+| TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.730 |
 
-**Why do the rankings differ?** S13 averages the absolute error of each site divided by the full retained reference range for its isotope, times 100. A given error in ppm therefore weighs more for a narrow-range isotope. The ppm columns are unscaled. Both bases use the same `pcSseg-3` reference, so the smaller-basis comparison includes basis mismatch.
+All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` errors include basis mismatch. No full-panel PBE0/`pcSseg-3` run is reported here. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes.
 
-The ¹H MAEs above measure **absolute shielding**, not relative spacings. In a separate calculation of differences between distinct proton sites within each molecule (62 pairs in 29 molecules), contrast MAEs were 0.0807 and 0.0387 ppm in table order. Differencing removes a common offset. Neither metric is an experimental chemical-shift error.
+**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs were **0.0953 ppm** for PBE0/`pcSseg-2`, **0.0807 ppm** for TenXC v10/`pcSseg-2` and **0.0387 ppm** for TenXC v10/`pcSseg-3`.
+
+**Timing.** Summed whole-call estimates on one RTX 4000 Ada average both mirrored orders after warm-up. PBE0 used a **separate matched-protocol run**, not a same-process timing pair with TenXC v10. Both methods used `def2-universal-jkfit`, main grid level 3, SCF tolerances `1e-10`/`1e-7`, centroid GIAO and no fitted offsets. TenXC v10 used coarse/Dyson grids 0/1, frozen core, 16 frequencies and response `tol=1e-9`.
 
 ### Mixed basis: eight-molecule diagnostic { #mixed-basis-diagnostic }
 
-These are **eight reused development molecules**, not a third result for the full panel. All three rows use the same nine proton and fourteen non-hydrogen assignments.
+This exploratory comparison uses **eight reused development molecules**, not the full panel. All three rows use TenXC v10 on the same nine proton and fourteen non-hydrogen assignments.
 
 | Orbital basis | ¹H MAE (ppm) | Non-H MAE (ppm) | Summed time (s) |
 | --- | ---: | ---: | ---: |
@@ -184,7 +187,7 @@ Times are sums of per-molecule estimates on **one RTX 4000 Ada**, averaging both
 ### Protocol and attribution { #ns372-protocol }
 
 - Source: Schattenberg & Kaupp, [NS372 paper](https://doi.org/10.1021/acs.jctc.1c00919) and [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The tables are derived aggregate errors, not reproduced reference data. Use the original S23 geometries, S2 absolute GIAO-CCSD(T)/`pcSseg-3` shieldings and S13 inclusion rules. Average trace/3 over equivalent atoms first; each retained assignment counts once.
-- Calculations: gas-phase [SignedMid](tenxc.md#energy-model), centroid GIAO origin, `def2-universal-jkfit`, main/coarse/Dyson grid levels 3/0/1, frozen core in correlation, 16 frequencies, SCF energy/gradient tolerances `1e-10`/`1e-7`, response `tol=1e-9`. No fitted offsets. The panel includes 20 development molecules; it is **not blind validation**.
+- Calculations: gas-phase native PBE0 and [TenXC v10 (SignedMid)](tenxc.md#energy-model) with the settings above. The panel includes 20 development molecules; it is **not blind validation**. Neither the absolute shielding errors nor the ¹H contrasts measure agreement with experimental chemical shifts.
 - The [water example](tenxc.md#run-a-calculation) uses independent illustrative coordinates. [Numerical verification](verification.md#tenxc-v10-verification) checks the solver, not agreement with a reference chemistry method.
 
 ---
