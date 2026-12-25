@@ -714,9 +714,25 @@ class NativeRKS:
             h = np.asfortranarray(self.h + v_ext)
             self.hook_updates, c_occ = 1, np.empty((n, nocc), order="F")
 
+        def weighted():
+            # Energy-weighted density C (C^T F C) C^T of the evaluated orbitals, for embeddings that respond to it
+            c, fc = (np.empty((n, nocc), order="F") for _ in range(2))
+            check(api.ldft_gto_scf_occupied(handle, _ptr(c)))
+            check(api.ldft_gto_scf_occupied_fock(handle, _ptr(fc)))
+            m = c.T @ fc
+            self.embedding.set_energy_weighted(c @ (0.5 * (m + m.T)) @ c.T)
+
+        wants_w = lagged and hasattr(self.embedding, "set_energy_weighted")
+        # Embeddings with a cheap, strongly coupled response follow every density: the SCF then sees one consistent
+        # functional instead of a potential that jumps
+        each = wants_w and bool(getattr(self.embedding, "follow_each_cycle", False))
+        wants_c = lagged and hasattr(self.embedding, "set_occupied")   # C with D = 2 C C^T of the next hook call
+
         def hooks_now(is_final=False):
             check(api.ldft_gto_scf_occupied(handle, _ptr(c_occ)))
             self.hook_updates += 1
+            if wants_c:
+                self.embedding.set_occupied(c_occ)
             dm = 2.0 * (c_occ @ c_occ.T)
             e, v = self._hook_energy_vmat(dm, is_final=is_final)
             return e - float(np.einsum("ij,ij->", dm, v)), v
@@ -726,9 +742,11 @@ class NativeRKS:
             v_ext = v
             check(api.ldft_gto_scf_set_core(handle, _ptr(np.asfortranarray(self.h + v))))
 
-        def tight_evaluation():
+        def tight_evaluation(weights=wants_w):
             # Rebuild at this density with tight PCM and full-precision J/K/XC. Replace
             # Tr(D V) in the native energy with the physical hook energy at the same D.
+            if weights:
+                weighted()
             correction, v = hooks_now(is_final=True)
             change = np.max(np.abs(v - v_ext))
             use(v)
@@ -756,6 +774,10 @@ class NativeRKS:
                 if self.verbose:
                     print(f"SCF {it:3d} E {metrics[0]:.12f} |[F,D]| {metrics[1]:.2e}", flush=True)
                 decision = int(metrics[3])
+                if each and mode != single and not coarse and metrics[1] < self.conv_tol_grad:
+                    # The energy contains the linear term of a moving potential; the residual and the checks of the
+                    # potential below decide instead
+                    decision |= 4
                 if can_freeze:
                     # Only near the noise floor, refresh on consecutive fine-grid densities.
                     # Neither the lagged residual nor the native linear energy measures
@@ -784,7 +806,7 @@ class NativeRKS:
                     ready = bool(decision & 4) and change < self.hook_tol and metrics[1] < self.conv_tol_grad
                     if ready or cap:
                         check(api.ldft_gto_scf_canonicalize(handle))
-                        final_energy, change = tight_evaluation()
+                        final_energy, change = tight_evaluation(weights=False)  # F C is gone, the density the same
                         self.converged = bool(ready and change < self.hook_tol and metrics[1] < self.conv_tol_grad
                                               and abs(final_energy - energy) < self.conv_tol)
                         if self.converged or cap:
@@ -802,15 +824,19 @@ class NativeRKS:
                     if mode == reference:
                         mode = incremental
                 if it < self.max_cycle:
+                    refresh = (lagged and seen is not None
+                               and bool(0.1 * seen > metrics[1] > 10.0 * self.conv_tol_grad))
+                    if seen is None or refresh:
+                        seen = metrics[1]
+                    if wants_w and (refresh or each):
+                        weighted()
                     damping = self.damping if it <= self.damp_cycles and self.damping > 0 else 0.0
                     check(api.ldft_gto_scf_advance(handle, int(bool(decision)), int(it >= self.diis_start),
                                                    c_double(damping), c_double(self.level_shift)))
-                    if lagged:
-                        if seen is None:
-                            seen = metrics[1]
-                        elif 0.1 * seen > metrics[1] > 10.0 * self.conv_tol_grad:
-                            seen = metrics[1]
-                            use(hooks_now()[1])  # the orbitals of the next evaluation: no extra Fock build
+                    if refresh or each:
+                        if each:
+                            self.embedding.full_refresh = refresh
+                        use(hooks_now()[1])  # the orbitals of the next evaluation: no extra Fock build
             outputs = (_ptr(eps), _ptr(coeff), byref(k_time))
         finally:
             # Release the separate DIIS arena even if host grid construction failed.

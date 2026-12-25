@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -898,6 +899,29 @@ class PolarMacePolarizer:
 # Helper Builders for PySCF Mole, NativeRKS / NativeUKS, and Embedding
 # =============================================================================
 
+@lru_cache(maxsize=256)
+def _load_basis(basis: str, el: str):
+    from pyscf import gto
+    try:
+        return gto.basis.load(basis, el)
+    except Exception:
+        import basis_set_exchange as bse
+        return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+
+
+@lru_cache(maxsize=256)
+def _load_ecp(basis: str, el: str):
+    from pyscf import gto
+    try:
+        return gto.basis.load_ecp(basis, el)
+    except Exception:
+        try:
+            import basis_set_exchange as bse
+            return gto.basis.parse_ecp(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+        except Exception:
+            return []
+
+
 def _build_pyscf_mol(
     symbols: Sequence[str],
     positions_ang: np.ndarray,
@@ -907,29 +931,12 @@ def _build_pyscf_mol(
 ):
     from pyscf import gto
 
-    def _load(el: str):
-        try:
-            return gto.basis.load(basis, el)
-        except Exception:
-            import basis_set_exchange as bse
-            return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
-
-    def _load_ecp(el: str):
-        try:
-            return gto.basis.load_ecp(basis, el)
-        except Exception:
-            try:
-                import basis_set_exchange as bse
-                return gto.basis.parse_ecp(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
-            except Exception:
-                return []
-
     els = sorted(set(symbols))
-    ecp = {el: e for el in els if (e := _load_ecp(el))}
+    ecp = {el: e for el in els if (e := _load_ecp(basis, el))}
     pos = np.asarray(positions_ang, dtype=np.float64)
     return gto.M(
         atom=[(s, tuple(float(v) for v in p)) for s, p in zip(symbols, pos)],
-        basis={el: _load(el) for el in els},
+        basis={el: _load_basis(basis, el) for el in els},
         ecp=ecp,
         charge=int(charge),
         spin=int(spin),
@@ -1038,14 +1045,37 @@ class SnapshotNMRConfig:
     adaptive_pcm: bool = False
     # Net charges of ionic solvent molecules by formula (solvent_box.formula), e.g. {"H3O": 1, "ClO4": -1}
     solvent_charges: Optional[Dict[str, int]] = None
+    # Waters within responsive_r_cut_ang of the solute respond to it with their frozen orbitals (responsive_water.py)
+    # instead of acting as MACE-POLAR charges. Level 3A with charge_split and projector, closed shell, one GPU.
+    responsive_water: bool = False
+    responsive_r_cut_ang: float = 6.0 * 0.52917721092
+
+    def _responsive_problem(self) -> Optional[str]:
+        """What keeps responsive_water from working with these settings; None: nothing."""
+        if str(self.level).lower() not in ("3a", "polar_mace", "mace_polar"):
+            return "level must be '3a'"
+        if not (self.charge_split and self.projector and self.projector_scale == 1.0 and self.pauli_wall_map is None):
+            return "charge_split and an unscaled projector are needed"
+        if self.xc.lower() not in ("pbe", "pbe0"):
+            return "xc must be pbe or pbe0"
+        if self.spin != 0:
+            return "the solute must be closed-shell"
+        if not self.scf_options.get("lagged_hooks"):
+            return "scf_options needs lagged_hooks=True"
+        if not self.freeze_polarizer:
+            return "freeze_polarizer=True is needed"
+        if len(str(self.scf_options.get("gpus") or "").strip("[]() ").split(",")) > 1:
+            return "only one GPU is supported"
+        return None
 
     @classmethod
     def preset(cls, name: str = "full_mace", solvent: str = "water", **overrides) -> "SnapshotNMRConfig":
         """A tested combination of settings by name; keyword arguments replace single fields.
 
         ``full_mace``: solute QM, all solvent within 8 A as MACE-POLAR multipoles with frozen-orbital repulsion,
-        vacuum outside. ``periodic``: the same with the whole box and its images. ``hybrid``: ``full_mace`` plus a
-        dielectric beyond the droplet. ``hbond_qm``: ``hybrid`` with the solvent molecules within 2.1 A of the solute
+        vacuum outside; waters near the solute respond to it with their orbitals (``responsive_water``, on where the
+        other settings allow it). ``periodic``: without responding waters, the whole box and its images. ``hybrid``:
+        8 A of solvent as in ``periodic`` plus a dielectric beyond the droplet. ``hbond_qm``: ``hybrid`` with the solvent molecules within 2.1 A of the solute
         in the QM region. ``reference``: the same with 2.5 A, the level the others were compared against.
 
         ``solvent`` names the dielectric (any entry of ``solvation.SOLVENT_DB``); the explicit molecules are whatever
@@ -1061,7 +1091,10 @@ class SnapshotNMRConfig:
                  "hbond_qm": dict(dielectric, r_qm_shell=2.1), "reference": dict(dielectric, r_qm_shell=2.5)}
         if name not in extra:
             raise ValueError(f"unknown preset {name!r}; available: {', '.join(extra)}")
-        return cls(**{**base, **extra[name], **overrides})
+        cfg = cls(**{**base, **extra[name], **overrides})
+        if name == "full_mace" and "responsive_water" not in overrides:
+            cfg.responsive_water = cfg._responsive_problem() is None
+        return cfg
 
 
 class SnapshotNMRPipeline:
@@ -1080,6 +1113,8 @@ class SnapshotNMRPipeline:
 
     def __init__(self, config: Optional[SnapshotNMRConfig] = None, *, polar_ff: Any = None):
         self.config = config or SnapshotNMRConfig()
+        if self.config.responsive_water and self.config._responsive_problem():
+            raise ValueError(f"responsive_water: {self.config._responsive_problem()}")
         lvl = str(self.config.level).strip().lower()
         aliases = {
             "0": "0", "implicit": "0",
@@ -1342,6 +1377,12 @@ class SnapshotNMRPipeline:
                                              charges=cfg.solvent_charges,
                                              near=np.asarray(droplet.qm_positions) * ANG_TO_BOHR, **kw)
                 emb_obj.projector, emb_obj._proj_index = pair
+                waters = getattr(pair[0], "parts", [pair[0]])[0]
+                if cfg.responsive_water and waters is not None and waters.template is None:
+                    from .responsive_water import ResponsiveWaters
+                    emb_obj.attach_responsive(ResponsiveWaters(
+                        waters.coords, pair[1][:waters.coords.size // 3], xc=cfg.xc, basis=kw["basis"],
+                        r_cut=cfg.responsive_r_cut_ang * ANG_TO_BOHR))
         if cfg.periodic:
             from .periodic_images import PeriodicImages
             if self.level not in ("2", "3a") or emb_obj is None or droplet.cell is None:
@@ -1427,8 +1468,11 @@ class SnapshotNMRPipeline:
         mf = NativeUKS(mol, **opts) if cfg.spin != 0 else NativeRKS(mol, **opts)
 
         mf._purpose = "nmr"
+        responsive = getattr(emb_obj, "responsive", None)
         dm0 = reorthonormalize_dm0(prev_mf, mol) if cfg.use_kabsch_warmstart else None
         try:
+            if responsive is not None:
+                responsive.reserve(mol, mf.gpus[0] if mf.gpus else "")
             e_tot = float(mf.kernel(dm0=dm0))
             if not mf.converged:
                 raise RuntimeError(f"SCF failed to converge in {getattr(mf, 'cycles', '?')} cycles")
@@ -1480,6 +1524,8 @@ class SnapshotNMRPipeline:
         finally:
             if polarizer_obj is not None:
                 polarizer_obj.close()
+            if responsive is not None:
+                responsive.close()
             mf.close()
             if solvent_obj is not None and hasattr(solvent_obj, "close"):
                 solvent_obj.close()

@@ -2643,7 +2643,7 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
   // BC' [m][o][P]: on the device, or (work_host_) in pinned host memory fetched per auxiliary block below
   struct Pinned {
     Device& dev;
-    double* p = nullptr;
+    void* p = nullptr;
     ~Pinned() {
       if (p) {
         gpuStreamSynchronize(dev.stream());
@@ -2652,27 +2652,58 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
     }
   } bch{dev_};
   double* bcp = (do_k && !work_host_) ? ar.alloc<double>(sbc * nau) : nullptr;
+  // The K products below use BC' in FP32 by default: keep the host copy in that precision (half the pinned memory).
+  const char* host_f32_env = std::getenv("LOUPDFT_GIAO_F32");
+  const bool host_f32 = host_f32_env ? std::atoi(host_f32_env) != 0 : kGiaoF32Default;
   if (do_k) {
     if (work_host_) {
       void* hp = nullptr;
-      const std::size_t hb = static_cast<std::size_t>(sbc) * nau * sizeof(double);
+      const std::size_t word = host_f32 ? sizeof(float) : sizeof(double);
+      const std::size_t hb = static_cast<std::size_t>(sbc) * nau * word;
       if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
         throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) + " GiB of host memory for BC'");
-      bch.p = static_cast<double*>(hp);
+      bch.p = hp;
+      pt.mark("bcp_pin");
+      // The host cache of B Y from the SCF has the room for B Co: one pass over B instead of one per occupied chunk.
+      const bool from_cache = !direct_ && by_ && by_host_ && nocc <= by_cap_ && neff == nau;
+      if (from_cache) {
+        set_exchange_right(co, nocc);
+        LDFT_CUDA(gpuStreamSynchronize(dev_.stream()));
+      }
       // occupied chunks: a = B Co_chunk [m][o][P], a W, to the host as columns o0 .. of [m][o][P]
       const double room = static_cast<double>(ar.capacity() - ar.used());
-      int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.3 * room / (8.0 * ns * nau))));
+      int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.25 * room / (8.0 * ns * nau))));
       if (const char* e = std::getenv("LOUPDFT_GTO_OCHUNK")) oc = std::max(1, std::min(oc, std::atoi(e)));  // tests
       for (int o0 = 0; o0 < nocc; o0 += oc) {
         ArenaScope s2(ar);
         const int oq = std::min(oc, nocc - o0);
         double* a = ar.alloc<double>(static_cast<i64>(ns) * oq * nau);
-        co_aux(co + static_cast<i64>(o0) * ns, oq, a);
+        if (from_cache) {
+          ArenaScope s3(ar);
+          double* t = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * oq);
+          for (int p0 = 0; p0 < nau; p0 += pblk_) {
+            const int pb = std::min(pblk_, nau - p0);
+            const i64 rows = static_cast<i64>(ns) * pb;
+            LDFT_CUDA(gpuMemcpyAsync(t, by_ + static_cast<i64>(p0) * sbc + rows * o0,
+                                     static_cast<std::size_t>(rows) * oq * sizeof(double), gpuMemcpyHostToDevice,
+                                     dev_.stream()));
+            perm_block(t, a, p0, pb, oq);
+          }
+        } else {
+          co_aux(co + static_cast<i64>(o0) * ns, oq, a);
+        }
+        pt.mark("bcp_bc");
         mul_w(a, static_cast<i64>(ns) * oq, false);
-        LDFT_CUDA(gpuMemcpy2DAsync(bch.p + static_cast<i64>(o0) * ns, sbc * sizeof(double), a,
-                                   static_cast<std::size_t>(ns) * oq * sizeof(double),
-                                   static_cast<std::size_t>(ns) * oq * sizeof(double), nau, gpuMemcpyDeviceToHost,
-                                   dev_.stream()));
+        pt.mark("bcp_w");
+        const std::size_t width = static_cast<std::size_t>(ns) * oq * word;
+        const void* src = a;
+        if (host_f32) {
+          float* af = ar.alloc<float>(static_cast<i64>(ns) * oq * nau);
+          cast_d2f(dev_, static_cast<i64>(ns) * oq * nau, a, af);
+          src = af;
+        }
+        LDFT_CUDA(gpuMemcpy2DAsync(static_cast<char*>(bch.p) + static_cast<i64>(o0) * ns * word, sbc * word, src, width,
+                                   width, nau, gpuMemcpyDeviceToHost, dev_.stream()));
       }
     } else if (direct_) {
       ArenaScope s2(ar);
@@ -2726,11 +2757,12 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
   const std::size_t room = ar.capacity() - ar.used();
   const bool giao_f32 = single_giao();
   const double per_p = do_k ? ((giao_f32 ? 4.0 : 8.0) * (3.0 * nn + (nocc <= ns ? 1.0 : 2.0) * sbc) +
-                               (giao_f32 ? 4.0 * sbc : 0.0) + (bch.p ? 8.0 * sbc : 0.0))
+                               (giao_f32 ? 4.0 * sbc : 0.0) + (bch.p ? (host_f32 ? 12.0 : 8.0) * sbc : 0.0))
                             : 0.0;
   const GiaoStreamPlan plan = make_giao_stream_plan(orb_h_, orb_, aux_h_, aux_, room, per_p);
   const bool chunked = (plan.bchunks.size() > 1);
   double* bslot = (do_k && bch.p) ? ar.alloc<double>(sbc * plan.pmax) : nullptr;
+  float* fslot = (do_k && bch.p && host_f32) ? ar.alloc<float>(sbc * plan.pmax) : nullptr;
   double* x = ar.alloc<double>(3 * plan.sxc_alloc * plan.cmax_x);
   GiaoPanel panel(dev_, orb_, aux_, plan.pmax, co, do_k ? nocc : 0, rn, cfit, row_index_);
   const bool save = fields_ && window_scale_ && do_k && fields_->centres.empty();
@@ -2764,9 +2796,15 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
     auto get_bblk = [&](int p_sub0, int qb) -> const double* {
       if (!do_k) return nullptr;
       if (bch.p) {
-        LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p_sub0) * sbc,
-                                 static_cast<std::size_t>(sbc) * qb * sizeof(double), gpuMemcpyHostToDevice,
-                                 dev_.stream()));
+        const std::size_t word = fslot ? sizeof(float) : sizeof(double);
+        LDFT_CUDA(gpuMemcpyAsync(fslot ? static_cast<void*>(fslot) : bslot,
+                                 static_cast<char*>(bch.p) + static_cast<i64>(p_sub0) * sbc * word,
+                                 static_cast<std::size_t>(sbc) * qb * word, gpuMemcpyHostToDevice, dev_.stream()));
+        if (fslot) {
+          const float* f = fslot;
+          double* b = bslot;
+          parallel_for(dev_, sbc * qb, [=] __device__(i64 i) { b[i] = f[i]; });
+        }
         return bslot;
       }
       return bcp + static_cast<i64>(p_sub0) * sbc;

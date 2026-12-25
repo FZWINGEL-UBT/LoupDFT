@@ -34,6 +34,8 @@ class GtoScf {
   void set_core(const double* h) { dev_.upload(h_, h, nn_ * sizeof(double)); }
   void occupied(double* c) const { dev_.download(c, c_, no_ * sizeof(double)); }
   void canonicalize();
+  // F C of the last evaluate. Valid until advance, which reuses the buffer.
+  void occupied_fock(double* fc) const { dev_.download(fc, x_, no_ * sizeof(double)); }
   void finish(double* eps, double* c, double* k_time);
   // Internal diagonalization helper; nvcc requires public device-lambda owners.
   const double* recycled_occupied(bool refresh);

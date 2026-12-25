@@ -141,6 +141,7 @@ class FrozenOrbitalProjector:
         self.xc, self.basis = xc, basis
         self.r_cut, self.scale = float(r_cut), float(scale)
         self.near = np.empty(0, dtype=int)
+        self.skip = ()   # molecules left out
         self.mol = self.v = self._engine = None
 
     def _template(self):
@@ -190,7 +191,7 @@ class FrozenOrbitalProjector:
         reference the kernels are tested against."""
         self.mol, self._engine = mol, engine
         r = np.linalg.norm(self.coords.reshape(-1, 1, 3) - mol.atom_coords()[None], axis=-1).min(axis=1)
-        self.near = np.where(r.reshape(-1, self.natm).min(axis=1) < self.r_cut)[0]
+        self.near = np.setdiff1d(np.where(r.reshape(-1, self.natm).min(axis=1) < self.r_cut)[0], self.skip)
         if len(self.near) == 0:
             self.v = np.zeros((mol.nao, mol.nao))
             return self

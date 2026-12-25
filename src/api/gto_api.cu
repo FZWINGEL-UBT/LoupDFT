@@ -577,6 +577,13 @@ int ldft_gto_scf_canonicalize(ldft_gto* g) {
   });
 }
 
+int ldft_gto_scf_occupied_fock(ldft_gto* g, double* fc) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && fc, "gto: SCF Fock matrix without an active solve");
+    g->scf->occupied_fock(fc);
+  });
+}
+
 int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->scf, "gto: SCF end without an active solve");
@@ -1173,6 +1180,44 @@ int ldft_gto_vxc_giao_rs(ldft_gto* g, int kind, double x_scale, double c_scale, 
   return vxc_giao(g, kind, x_scale, c_scale, omega, x, y, ncol, v, false);
 }
 
+int ldft_gto_set_frozen_density(ldft_gto* g, const double* rho) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid, "gto: a frozen density needs a grid on one GPU");
+    g->grid->set_frozen_density(rho);
+  });
+}
+
+int ldft_gto_set_frozen_orbitals(ldft_gto* g, ldft_gto* source, const double* x, int ncol) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(source && !g->mgpu && !source->mgpu && g->grid && source->grid,
+                 "gto: frozen orbitals need two grids on one GPU");
+    g->grid->set_frozen_orbitals(*source->grid, x, ncol);
+  });
+}
+
+int ldft_gto_pbe_points(ldft_gto* g, long long n, const double* rho, double* v) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: point potentials need one GPU");
+    ArenaScope sc(g->dev->arena());
+    double* r = g->dev->arena().alloc<double>(4 * n);
+    double* p = g->dev->arena().alloc<double>(4 * n);
+    g->dev->upload(r, rho, 4 * n * sizeof(double));
+    gto::pbe_points(*g->dev, n, r, p);
+    g->dev->download(v, p, 4 * n * sizeof(double));
+  });
+}
+
+int ldft_gto_density_values(ldft_gto* g, const double* x, int ncol, double* rho) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid && ncol > 0, "gto: density values need a grid on one GPU and orbitals");
+    ArenaScope sc(g->dev->arena());
+    const i64 count = static_cast<i64>(g->grid->nao()) * ncol;
+    double* d = g->dev->arena().alloc<double>(count);
+    g->dev->upload(d, x, count * sizeof(double));
+    g->grid->density_values(d, ncol, rho);
+  });
+}
+
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v) {
   return vxc_giao(g, kind, x_scale, c_scale, 0.0, x, y, ncol, v, false);
@@ -1462,8 +1507,8 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
 }
 
 int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
-                             double hybrid, double* out) {
-  return giao_jk(g, co, nocc, d, centres, out, nullptr, true, hybrid);
+                             double hybrid, const double* c_ext_far, double* out) {
+  return giao_jk(g, co, nocc, d, centres, out, nullptr, true, hybrid, c_ext_far);
 }
 
 int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out) {

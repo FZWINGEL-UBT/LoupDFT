@@ -2,6 +2,7 @@
 #include "operators/gto_grid.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -1027,7 +1028,8 @@ void density_and_potential_uks(Device& dev, const GtoXc& xc, int n, int na_occ, 
 // v[0] = w vrho, v[1 + a] = w 2 vsigma d_a rho, v[4] = 0.25 w vtau (mgga; symmetrized acc+acc^T gives 0.5 w vtau).
 template <class T>
 void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const T* px, const T* py,
-                           const double* pts, double* v, double* ew, double* nw, const double* base, double* rg) {
+                           const double* pts, double* v, double* ew, double* nw, const double* base, double* rg,
+                           const double* frozen = nullptr) {
   const i64 ld = 4LL * n;
   const bool mgga = is_gto_mgga(xc.kind);
   auto point = [=] __device__(i64 g) {
@@ -1062,6 +1064,24 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
     v[g] = w * vr;
     for (int a = 0; a < 3; ++a) v[(a + 1) * static_cast<i64>(n) + g] = 2.0 * w * vs * gr[a];
     if (mgga) v[4LL * n + g] = 0.25 * w * vt;
+    if (frozen && frozen[g] > 1e-14) {
+      const GtoXc pbe{};
+      const double rf = frozen[g];
+      double gf[3], sf = 0.0, st = 0.0;
+      for (int a = 0; a < 3; ++a) {
+        gf[a] = frozen[(a + 1) * static_cast<i64>(n) + g];
+        sf += gf[a] * gf[a];
+        st += (gr[a] + gf[a]) * (gr[a] + gf[a]);
+      }
+      double ea, ra, sa, eb, rb, sb, et, rt, tt, unused;
+      xc_eval(pbe, r, sigma, 0.0, ea, ra, sa, unused);
+      xc_eval(pbe, rf, sf, 0.0, eb, rb, sb, unused);
+      xc_eval(pbe, r + rf, st, 0.0, et, rt, tt, unused);
+      v[g] += w * (rt - ra);
+      for (int a = 0; a < 3; ++a)
+        v[(a + 1) * static_cast<i64>(n) + g] += 2.0 * w * (tt * (gr[a] + gf[a]) - sa * gr[a]);
+      e += et - ea - eb;
+    }
     ew[g] = w * e;
     nw[g] = w * r;
   };
@@ -1390,10 +1410,17 @@ void GtoGrid::eval_ao(int c, double* phi) {
   });
 }
 
+long long GtoGrid::next_id() {
+  static std::atomic<long long> next{0};
+  return next++;
+}
+
 GtoGrid::~GtoGrid() {
+  if (frozen_map_) (void)gpuFree(frozen_map_);
   if (phi_cache_ && !phi_tail_.data) (void)gpuFree(phi_cache_);
   if (pv_ref_uks_) (void)gpuFree(pv_ref_uks_);
   if (rg_ref_uks_) (void)gpuFree(rg_ref_uks_);
+  if (frozen_) (void)gpuFree(frozen_);
   if (wt_c_) (void)gpuFree(wt_c_);
   if (wt_ca_) (void)gpuFree(wt_ca_);
   if (wt_cb_) (void)gpuFree(wt_cb_);
@@ -1536,8 +1563,118 @@ void GtoGrid::density(int c, const GtoXc& xc, const T* phi, const double* x, con
       if (pt) pt->mark("dens_gemm");
     }
   }
-  density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg);
+  density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg,
+                        frozen_ ? frozen_ + 4LL * chunks_[c].p0 : nullptr);
   if (pt) pt->mark("dens_xc");
+}
+
+void pbe_points(Device& dev, long long n, const double* rho, double* v) {
+  parallel_for(dev, n, [=] __device__(i64 g) {
+    const double* r = rho + 4 * g;
+    double e = 0.0, vr = 0.0, vs = 0.0, vt = 0.0;
+    if (r[0] > 1e-14) xc_eval(GtoXc{}, r[0], r[1] * r[1] + r[2] * r[2] + r[3] * r[3], 0.0, e, vr, vs, vt);
+    v[4 * g] = vr;
+    for (int a = 1; a < 4; ++a) v[4 * g + a] = 2.0 * vs * r[a];
+  });
+}
+
+void GtoGrid::set_frozen_density(const double* rho) {
+  if (!rho) {
+    if (frozen_) (void)gpuFree(frozen_);
+    frozen_ = nullptr;
+    return;
+  }
+  if (!frozen_)
+    LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&frozen_), 4 * sizeof(double) * static_cast<std::size_t>(npoints_)));
+  std::vector<double> h(4 * static_cast<std::size_t>(npoints_));
+#pragma omp parallel for schedule(static)
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const i64 p0 = chunks_[c].p0, n = chunks_[c].n;
+    for (i64 g = 0; g < n; ++g)
+      for (int a = 0; a < 4; ++a) h[4 * p0 + a * n + g] = rho[4LL * perm_[p0 + g] + a];
+  }
+  dev_.upload(frozen_, h.data(), h.size() * sizeof(double));
+}
+
+void GtoGrid::set_frozen_orbitals(GtoGrid& source, const double* x, int ncol) {
+  LDFT_REQUIRE(source.npoints_ == npoints_ && ncol > 0, "gto: the frozen orbitals' grid has other points");
+  if (!frozen_)
+    LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&frozen_), 4 * sizeof(double) * static_cast<std::size_t>(npoints_)));
+  if (frozen_source_ != source.id_) {   // element of the source's chunked array for every element of ours
+    std::vector<i64> at(npoints_), stride(npoints_), map(4 * static_cast<std::size_t>(npoints_));
+    for (const auto& c : source.chunks_)
+      for (i64 g = 0; g < c.n; ++g) {
+        at[source.perm_[c.p0 + g]] = 4 * static_cast<i64>(c.p0) + g;
+        stride[source.perm_[c.p0 + g]] = c.n;
+      }
+    for (const auto& c : chunks_)
+      for (int a = 0; a < 4; ++a)
+        for (i64 g = 0; g < c.n; ++g) {
+          const int q = perm_[c.p0 + g];
+          map[4 * static_cast<i64>(c.p0) + a * static_cast<i64>(c.n) + g] = at[q] + a * stride[q];
+        }
+    if (!frozen_map_)
+      LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&frozen_map_), map.size() * sizeof(i64)));
+    dev_.upload(frozen_map_, map.data(), map.size() * sizeof(i64));
+    frozen_source_ = source.id_;
+  }
+  auto& ar = source.dev_.arena();
+  ArenaScope sc(ar);
+  double* xd = ar.alloc<double>(static_cast<i64>(source.nao_) * ncol);
+  double* rho = ar.alloc_zero<double>(4LL * npoints_);
+  source.dev_.upload(xd, x, static_cast<std::size_t>(source.nao_) * ncol * sizeof(double));
+  source.density_device(xd, ncol, rho);
+  LDFT_CUDA(gpuStreamSynchronize(source.dev_.stream()));
+  double* to = frozen_;
+  const i64* map = frozen_map_;
+  parallel_for(dev_, 4LL * npoints_, [=] __device__(i64 i) { to[i] = rho[map[i]]; });
+  LDFT_CUDA(gpuStreamSynchronize(dev_.stream()));   // rho belongs to the other device's arena
+}
+
+void GtoGrid::density_values(const double* x, int ncol, double* rho) {
+  ArenaScope sc(dev_.arena());
+  double* out = dev_.arena().alloc_zero<double>(4LL * npoints_);
+  density_device(x, ncol, out);
+  std::vector<double> h(4 * static_cast<std::size_t>(npoints_));
+  dev_.download(h.data(), out, h.size() * sizeof(double));
+#pragma omp parallel for schedule(static)
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const i64 p0 = chunks_[c].p0, n = chunks_[c].n;
+    for (i64 g = 0; g < n; ++g)
+      for (int a = 0; a < 4; ++a) rho[4LL * perm_[p0 + g] + a] = h[4 * p0 + a * n + g];
+  }
+}
+
+// rho and grad rho of 2 X X^T, chunk-major (4 n values per chunk at 4 p0); out must be zero.
+void GtoGrid::density_device(const double* x, int ncol, double* out) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  float* pf = ar.alloc<float>(4LL * nb * nm);
+  float* xs = ar.alloc<float>(static_cast<i64>(nm) * ncol);
+  float* px = ar.alloc<float>(4LL * nb * ncol);
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s, true);
+    parallel_for(dev_, ld * na, [=] __device__(i64 i) { pf[i] = static_cast<float>(phi[i]); });
+    gather_rows(c, x, ncol, xs);
+    gemm_batched(dev_, 'N', 'N', static_cast<int>(ld), ncol, na, 1.0f, pf, static_cast<int>(ld), 0, xs, na, 0, 0.0f, px,
+                 static_cast<int>(ld), 0, 1);
+    double* o = out + 4LL * chunks_[c].p0;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double r[4] = {0.0, 0.0, 0.0, 0.0};
+      for (int k = 0; k < ncol; ++k) {
+        const float* p = px + k * ld;
+        const double p0 = p[g];
+        r[0] += p0 * p0;
+        for (int a = 1; a < 4; ++a) r[a] += 2.0 * p0 * p[a * static_cast<i64>(n) + g];
+      }
+      for (int a = 0; a < 4; ++a) o[a * static_cast<i64>(n) + g] = 2.0 * r[a];
+    });
+  }
 }
 
 // The analytic gradient calls the double specialization from gto_grid_grad.cu.

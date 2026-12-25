@@ -45,3 +45,14 @@ def test_mixture_and_dilute_acid():
     new = reassign_protons(sym, x, atoms.cell.array, mol, 3)
     assert new[h] == waters[0] and formula(sym[new == m]) == "H2O" and formula(sym[new == waters[0]]) == "H3O"
     assert np.array_equal(np.delete(new, h), np.delete(mol, h))
+
+
+def test_no_empty_shell_around_the_solute():
+    """Waters touch a solute that fills an awkward share of the grid (they used to start 6 A away)."""
+    x = np.stack(np.meshgrid(*[np.arange(4) * 3.0] * 3, indexing="ij"), -1).reshape(-1, 3)
+    for edge in (30.0, 33.0, 36.0):
+        box, _ = build_solvent_box(["C"] * len(x), x, [Component.named("water")], edge, seed=1)
+        p, size = box.get_positions(), box.cell.lengths()[0]
+        d = p[len(x)::3][:, None] - p[None, :len(x)]
+        near = np.linalg.norm(d - size * np.round(d / size), axis=-1).min(1)
+        assert 1.5 < near.min() < 3.5 and (near < 5.0).sum() > 60
