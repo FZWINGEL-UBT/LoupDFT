@@ -6,7 +6,7 @@ description: TenXC v10 molecular energies and absolute GIAO shieldings — setup
 
 **TenXC v10 (SignedMid)** is an experimental model for closed-shell, all-electron molecules in vacuum on **one GPU**. It computes a correlated energy and its magnetic response. The results are **absolute orbital shieldings**, not chemical shifts; no reference compound, fitted offset or calibration data enter the calculation.
 
-[Run water](#run-a-calculation) · [Choose a basis](#choose-an-orbital-basis) · [Inspect convergence](#explicit-molecule-energy-and-residuals) · [Read the model](#energy-model)
+[Run water](#run-a-calculation) · [Choose a basis](#choose-an-orbital-basis) · [Inspect convergence](#explicit-molecule-energy-and-residuals) · [Read the model](#energy-model) · [Benchmarks](#nmr-benchmarks)
 
 ## Run a calculation
 
@@ -120,6 +120,33 @@ where $u=\tau-\tau_W$, $v=\tau_{\rm gas}+\tau_W$, $\tau_W=|\nabla n|^2/(8n)$ and
 - Use native uncompressed RI and the complete correlated response. No open shells, effective core potentials, external grids, solvent, embedding, tensor hypercontraction, nuclear gradients (including SCF-only), periodic forces or stress are provided by this preset.
 
 [Verification and troubleshooting](verification.md#tenxc-v10-verification) · [Scope and alternatives](limitations.md#tenxc-v10-scope)
+
+## NMR benchmarks { #nmr-benchmarks }
+
+### Uniform bases (NS372: 117 molecules, 372 sites)
+
+| Orbital basis (all atoms) | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 77.968 |
+| `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.730 |
+
+Both bases are evaluated against the same `pcSseg-3` reference, so `pcSseg-2` includes basis mismatch. S13 averages $100 \times |\sigma - \sigma_{\mathrm{ref}}|$ divided by each isotope's fixed retained reference range, giving narrow-range isotopes higher weight per ppm than the unscaled MAE columns. For within-molecule ¹H spacings (62 distinct proton-site pairs in 29 molecules), contrast MAEs were `0.0807` (`pcSseg-2`) and `0.0387` (`pcSseg-3`) ppm.
+
+Summed times are matched whole-call estimates on one RTX 4000 Ada (`def2-universal-jkfit`, main/coarse/Dyson grids 3/0/1, frozen core, 16 frequencies, SCF `1e-10`/`1e-7`, response `tol=1e-9`, centroid GIAO, no fitted offsets), averaging both mirrored orders after warm-up.
+
+### Mixed basis diagnostic (8 reused development molecules)
+
+These eight reused development molecules (9 ¹H / 14 non-H sites) are an exploratory diagnostic, **not** a third result for the 117-molecule panel.
+
+| Orbital basis | ¹H MAE (ppm) | Non-H MAE (ppm) | Summed time (s) |
+| --- | ---: | ---: | ---: |
+| Uniform `pcSseg-2` | 0.10969 | 3.471 | 2.969 |
+| `pcSseg-3` on H, `pcSseg-2` elsewhere | 0.05422 | 3.637 | 4.076 |
+| Uniform `pcSseg-3` | 0.03650 | 3.170 | 6.595 |
+
+Assigning `pcSseg-3` to hydrogen alters the coupled molecular response and increased non-H MAE (sulfur in H₂S worsened and phosphorus in HCP remained problematic). Times cover fresh PySCF `gto.M` construction with an element-to-basis mapping, SCF and native NMR on one RTX 4000 Ada (averaging both mirrored orders after warm-up); they do **not** time `shielding`'s high-level loader or predict full-panel throughput.
+
+**Protocol and attribution.** Derived aggregate metrics against GIAO-CCSD(T)/`pcSseg-3` from Schattenberg & Kaupp ([article](https://doi.org/10.1021/acs.jctc.1c00919), [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)); no raw SI data are reproduced. The 117-molecule panel includes 20 development molecules (not blind validation), and these absolute shielding errors against calculated references are not experimental chemical-shift claims. See the [full protocol and attribution](benchmarks.md#ns372-protocol).
 
 ## Sources
 
