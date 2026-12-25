@@ -161,18 +161,23 @@ For **absolute proton shieldings with TenXC v10**, prefer uniform `pcSseg-3` if 
 | Method | Basis | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Native PBE0 | `pcSseg-2` | 0.150 | 25.286 | 16.907 | 3.0664 | 28.923 |
+| Native PBE0 | `pcSseg-3` | 0.195 | 25.772 | 17.247 | 3.2274 | 71.438* |
 | TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 77.968 |
 | TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.730 |
 
-All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` errors include basis mismatch. No full-panel PBE0/`pcSseg-3` run is reported here. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes.
+**Timing.** Unmarked times are summed whole-call estimates on one **RTX 4000 Ada**. PBE0/`pcSseg-2` used a separate matched-protocol run, not a same-process timing pair with TenXC v10.
 
-**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs were **0.0953 ppm** for PBE0/`pcSseg-2`, **0.0807 ppm** for TenXC v10/`pcSseg-2` and **0.0387 ppm** for TenXC v10/`pcSseg-3`.
+\* PBE0/`pcSseg-3` took **71.438 s** on one **RTX A4000** with exclusive use. All timings average mirrored forward and reverse orders after warm-up. **Do not compute speed ratios across the two GPUs.**
 
-**Timing.** Summed whole-call estimates on one RTX 4000 Ada average both mirrored orders after warm-up. PBE0 used a **separate matched-protocol run**, not a same-process timing pair with TenXC v10. Both methods used `def2-universal-jkfit`, main grid level 3, SCF tolerances `1e-10`/`1e-7`, centroid GIAO and no fitted offsets. TenXC v10 used coarse/Dyson grids 0/1, frozen core, 16 frequencies and response `tol=1e-9`.
+All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` errors include basis mismatch. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes.
+
+**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs for `pcSseg-2` and `pcSseg-3`, respectively, were **0.0953 ppm** and **0.0950 ppm** for PBE0, and **0.0807 ppm** and **0.0387 ppm** for TenXC v10.
+
+**Settings.** All rows used `def2-universal-jkfit`, main grid level 3, SCF tolerances `1e-10`/`1e-7`, centroid GIAO and no fitted offsets. TenXC v10 used coarse/Dyson grids 0/1, frozen core, 16 frequencies and response `tol=1e-9`.
 
 ### Mixed basis: eight-molecule diagnostic { #mixed-basis-diagnostic }
 
-This exploratory comparison uses **eight reused development molecules**, not the full panel. All three rows use TenXC v10 on the same nine proton and fourteen non-hydrogen assignments.
+This exploratory **TenXC v10 only** comparison covers 9 ¹H and 14 non-H sites in eight reused development molecules, not the full 117-molecule panel.
 
 | Orbital basis | ¹H MAE (ppm) | Non-H MAE (ppm) | Summed time (s) |
 | --- | ---: | ---: | ---: |
