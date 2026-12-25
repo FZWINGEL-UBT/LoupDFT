@@ -42,4 +42,19 @@ using OzakiRowGenerator = void (*)(Device&, const void*, int row0, int rows, int
 bool ozaki_generated_left(Device& dev, int m, int n, int k, OzakiRowGenerator generate, const void* context,
                           const double* b, int ldb, double beta, double* c, int ldc, int slices);
 
+// Seven-slice rectangular products on one stream. prepare stores A's
+// digits once in the caller's m*n double workspace. The first product
+// at each frequency is A W; reuse W on D W, and A on A V^T.
+class OzakiTransport {
+ public:
+  bool prepare(Device& dev, int rows, int cols, int slab, const double* a, double* workspace);
+  void apply(Device& dev, const double* left, char op_b, const double* right, double* dst);
+
+ private:
+  int m_, n_, slab_;
+  const double *a_, *w_ = nullptr;
+  std::int8_t *as_, *bs_;
+  int *e_, *f_;
+};
+
 }  // namespace ldft

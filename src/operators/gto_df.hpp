@@ -16,6 +16,7 @@
 //   before its final sign).
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -148,12 +149,21 @@ class GtoDf {
   int nao() const { return orb_.nsph; }
   int naux() const { return naux_eff_; }
   int naux_raw() const { return aux_.nsph; }
+  int unpack_columns() const { return pblk_; }
+  const double* window_scale() const { return window_scale_; }
   double omega() const { return omega_; }
   Device& device() { return dev_; }
   const double* orbital_c2s() const { return orb_.c2s; }
   // Half-transformed MO-pair tensor B_{P,ia} (column-major naux x (nocc * nvirt), index P + naux * (a + nvirt * i))
   // on the device for occupied block co (nao x nocc) and virtual block cv (nao x nvirt).
   void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
+  // Common-window NMR: form all seven ordinary transitions in one unpack.
+  // london enters as the raw projection [x,ia,P]; outputs are [x,P,ia].
+  // With a valid moments loan, b0 enters holding the raw occupied
+  // London projection. Save B0 and all three B1 blocks [I,P,active]
+  // into that same loan for the adjoint, without storing AO fields.
+  void nmr_transitions(const double* co, int nocc, int ncore, const double* cv, int nv,
+                       const double* c1, const double* london, double* b0, double* b1, Arena::Tail moments) const;
   // Same MO-pair tensor with FP32 products and storage.
   void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
   // Single-unpack FP32 MO-pair tensor written into host memory (naux x (nocc * nvirt) col-major) using bounded
@@ -166,6 +176,18 @@ class GtoDf {
   void build(const double* w, int naux_eff);
   // TenXC: two raw kernels, one packed exchange factor. The Coulomb handle stays independent.
   void build_exchange(GtoDf& j, double a, double cutoff, double tol, double* stats);
+  void build_window(double a, double delta, double omega_x, double omega_f, double* w, double* scale);
+  void window_view(GtoDf& j, const double* scale);
+  // Native admission evidence shared only by the two handles of a
+  // response. Report a path when it actually runs, not on allocation.
+  enum FieldPath { Projected = 1, Adjoint = 2, Ward = 4, Occupied = 8, Tiled = 16, Transport = 32,
+                   Moments = 64, OrbitalMO = 128, OrbitalK = 256, Narrow = 512,
+                   WindowRoots = 1024, GroupedChart = 2048 };
+  void mark_field_path(FieldPath path) const {
+    if (fields_) fields_->paths |= path;
+  }
+  int window_fields(GtoDf& j, int no, std::size_t zbytes);
+  const double* projected_fields(const std::vector<double>& centres, bool partial = false) const;
   bool combined_exchange() const { return exchange_j_ != nullptr; }
   void grad_exchange(const double* x, int ncol, const double* pc, double* ho, double* ha);
   void coulomb(const double* d, double* j);
@@ -204,13 +226,20 @@ class GtoDf {
   // With hybrid, instead return the combined field in vj and leave vk as scratch.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
                bool reuse_right = false, std::optional<double> hybrid = std::nullopt,
-               const double* c_ext_far = nullptr);
+               const double* c_ext_far = nullptr, const double* host_co = nullptr);
+  // Optional second right projection, unweighted [P,x,I,active].
+  struct OccupiedLondon {
+    const double* co;
+    int nocc;
+    double* raw;
+  };
   // First-order AO-GIAO derivative of the MO-transformed 3-index tensor:
   //   G^x_{R, l r} = sum_{P, mu, nu} W_{R, P} C_L[mu, l] (+1/2 [(R_mu - R_nu) x (mu r nu | P)]_x) C_R[nu, r]
   // for x in {0, 1, 2}, cl (device nao x nL col-major), cr (device nao x nR col-major), centres (host nao x 3).
   // g_out (device 3 * naux_eff * nL * nR, overwritten): index R + naux_eff * (r + nR * (l + nL * x)).
   void giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
-                      double* g_out);
+                      double* g_out, Arena::Tail fields = {}, const OccupiedLondon* occupied = nullptr,
+                      const double* host_cl = nullptr);
   // Single-pass exact FP64 GIAO exchange K^(1),x[M] (3 x nao x nao, column-major, antisymmetric; same sign
   // convention as giao_jk) for an arbitrary real symmetric AO matrix M (device nao x nao), without eigendecomposition.
   // Supports omega >= 0 and spectrally compressed stored dense DF.
@@ -219,7 +248,7 @@ class GtoDf {
   // no assumption of a positive or low-rank M. Device arrays, column-major blocks, output overwritten.
   // Optional j1 receives the explicit London derivative J^(1)[M0] Co only (no orbital motion).
   void exchange_projected(const double* m0, const double* m1, const double* co, const double* co1,
-                          const std::vector<double>& centres, double* out, double* j1);
+                          const std::vector<double>& centres, double* out, double* j1, const double* host_co);
   // AO-contracted GPU 3-index correlated NMR Lagrangian contractions L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order)
   // without forming the O(naux * nv^2) virtual-virtual B_{P,ab} tensor (Gauss, JCP 99, 3629 (1993); Loibl & Schutz,
   // JCP 137, 084107 (2012)). All matrix pointers are device buffers (co/co_act/c_core/cv/c1 col-major; gam0/gam1
@@ -227,11 +256,11 @@ class GtoDf {
   void gamma_lagrangian_nmr(const double* co, int nocc, const double* co_act, int noc, const double* c_core, int ncore,
                             const double* cv, int nv, const double* c1, const double* gam0, const double* gam1,
                             const std::vector<double>& centres, double* l0_ai, double* l1_ai, double* l0_ic,
-                            double* l1_ic, bool need_mag = true);
+                            double* l1_ic, bool need_mag = true, Arena::Tail fields = {}, Arena::Tail moments = {});
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
   int npair() const { return nao() * (nao() + 1) / 2; }
   std::size_t stored_fit_bytes() const {
-    if (direct_) return 0;
+    if (direct_ || window_scale_) return 0;
     const std::size_t elem = b_f32_ ? sizeof(float) : sizeof(double);
     return elem * npair_ * naux() + (row_index_ ? sizeof(int) * npair() : 0);
   }
@@ -318,11 +347,12 @@ class GtoDf {
   void grad_exchange_contract(const double* gam, const double* lam, double omega, double* ho, double* ha);
   void giao_jk_pass(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                     double* vk, bool reuse_right, std::optional<double> hybrid, const double* c_ext_far,
-                    const double* w, double omega);
+                    const double* w, double omega, const double* host_co = nullptr);
   void giao_k_mat_pass(const double* dm, const std::vector<double>& centres, double* vk, const double* w,
                        double omega);
   void giao_mo_pass(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
-                    double* g_out, const double* w, double omega);
+                    double* g_out, const double* w, double omega, Arena::Tail fields = {},
+                    const OccupiedLondon* occupied = nullptr, const double* host_cl = nullptr);
 
  private:
 
@@ -334,6 +364,7 @@ class GtoDf {
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T
   bool w_lower_ = false;  // W lower triangular (Cholesky L^-1)
+  double* window_scale_ = nullptr;  // K-only borrowed B; sqrt exchange weight per auxiliary column
   GtoDf* exchange_j_ = nullptr;
   double exchange_a_ = 0;
   int lr_rank_ = 0;
@@ -410,6 +441,21 @@ class GtoDf {
   double* dj_d_ = nullptr;
   double* dj_c_ = nullptr;
   int by_cols_ = 0, by_cap_ = 0;
+  // One response at a time: the view fills the triangle, then the
+  // Coulomb projection, its adjoint and the projected K action read it.
+  bool saved_orbitals(const std::vector<double>& centres, const double* coeff, int count) const;
+  struct WindowFields {
+    double* packed = nullptr;
+    double* raw = nullptr;
+    int columns = 0;
+    int paths = 0;
+    int no = 0;
+    std::vector<double> coeff;
+    std::vector<double> centres;
+    bool skip = false;
+    ~WindowFields();
+  };
+  std::shared_ptr<WindowFields> fields_;
   struct LondonCache {
     Arena::Tail tail;
     double omega = 0.0;
@@ -454,7 +500,14 @@ class GiaoPanel {
   // chunk (do_mirror=false), then finish_k(..., need_mirror=true) once after all chunks complete.
   void accumulate_fields(int p0, int pb, int c0, const double* cart, i64 component_stride, double* vj,
                          int b_sph0, int b_sph1, i64 pair_off, i64 pair_stride, bool do_mirror) const;
-  void finish_k(int pb, const double* bco, double* vk, bool need_mirror = false, PhaseTimer* timer = nullptr) const;
+  void finish_k(int pb, const double* bco, double* vk, bool need_mirror = false,
+                PhaseTimer* timer = nullptr, int p0 = 0) const;
+  void save_fields(double* packed, int columns) { packed_ = packed; columns_ = columns; }
+  bool save_orbitals(double* raw) {
+    if (cof_ || !raw) return false;
+    raw_ = raw;
+    return true;
+  }
 
  private:
   Device& dev_;
@@ -463,6 +516,8 @@ class GiaoPanel {
   const int* row_index_;
   int nocc_;
   double *fields_ = nullptr, *gt_ = nullptr, *gc_ = nullptr;
+  double *packed_ = nullptr, *raw_ = nullptr;
+  int columns_ = 0;
   float *cof_ = nullptr, *bpf_ = nullptr, *vkf_ = nullptr;
 };
 

@@ -136,7 +136,7 @@ def _complex_ff_scf(tx, atom_idx, b_axis, m_axis, b_val, m_val, precomp):
 
     Share the AO integrals and semilocal XC primitives, not the CPHF or Z-vector solutions.
     """
-    mol = tx.mol
+    mol = tx._integral_mol
     fit_j = tx.fit_j
     nao = mol.nao
     nocc = mol.nelectron // 2
@@ -257,8 +257,9 @@ def _complex_v7_energy_bm(
 ):
     """Complex finite-field energy with fixed quadrature and Dyson kernel for the legacy modes."""
     e_scf, eps, c_cur, b_j_ao, _ = _complex_ff_scf(tx, atom_idx, b_axis, m_axis, b_val, m_val, precomp)
-    nocc = tx.mol.nelectron // 2
-    ncore = min(num_core_orbitals(tx.mol) if tx.frozen_core else 0, max(0, nocc - 1))
+    mol = tx._integral_mol
+    nocc = mol.nelectron // 2
+    ncore = min(num_core_orbitals(mol) if tx.frozen_core else 0, max(0, nocc - 1))
     co_act = c_cur[:, ncore:nocc]
     cv = c_cur[:, nocc:]
     eo_act = eps[ncore:nocc]
@@ -369,7 +370,7 @@ def _prepare_complex_ff(tx: TenXCV7, *, fixed_dyson=True):
     """Precompute field-independent tensors and, only for legacy modes, fixed K and frequencies."""
     if hasattr(tx, "_ensure_fit_x"):
         tx._ensure_fit_x()
-    mol = tx.mol
+    mol = tx._integral_mol
     fit_j = tx.fit_j
     nao = mol.nao
     nocc = mol.nelectron // 2
@@ -402,8 +403,21 @@ def _prepare_complex_ff(tx: TenXCV7, *, fixed_dyson=True):
     eye = np.eye(nao, dtype=np.float64)
     b0_ao = fit_j.mo_tensor(eye, eye).transpose(2, 0, 1).copy()
     g1_ao = fit_j.giao_mo_tensor(eye, eye).transpose(0, 3, 1, 2).copy()
-    b0_x_ao = tx.fit_x.mo_tensor(eye, eye).transpose(2, 0, 1).copy()
-    g1_x_ao = tx.fit_x.giao_mo_tensor(eye, eye).transpose(0, 3, 1, 2).copy()
+    if getattr(tx, "_v10", False):
+        # The common K-only view has no AO tensor. Independently factor
+        # (M_x - a I)/(1-a) using the PySCF metrics in the actual J basis.
+        w = _get_w_col(fit_j)
+        with auxmol.with_range_coulomb(tx.omega_x):
+            v = (1. - tx.a_sr) * auxmol.intor("int2c2e")
+        with auxmol.with_range_coulomb(tx.omega_f):
+            v += tx.delta_srx * auxmol.intor("int2c2e")
+        m = (w.T @ v @ w - tx.delta_srx * np.eye(w.shape[1])) / (1. - tx.a_sr)
+        r = np.linalg.cholesky(.5 * (m + m.T)).T
+        b0_x_ao = np.einsum("pq,quv->puv", r, b0_ao, optimize=True)
+        g1_x_ao = np.einsum("pq,xquv->xpuv", r, g1_ao, optimize=True)
+    else:
+        b0_x_ao = tx.fit_x.mo_tensor(eye, eye).transpose(2, 0, 1).copy()
+        g1_x_ao = tx.fit_x.giao_mo_tensor(eye, eye).transpose(0, 3, 1, 2).copy()
 
     # Precompute exact fxc_giao tensor T[x, p, q, u, v] = dV_xc1[x, u, v] / dD_R[p, q] at D_0
     Co0 = tx.result.mo_coeff[:, :nocc]
@@ -1971,8 +1985,9 @@ def test_v8_nmr_giao_ao_pair_chunking_and_thc_auto(monkeypatch):
 
 
 def _ff_transitions(tx, eps, c, bj):
-    nocc = tx.mol.nelectron // 2
-    ncore = num_core_orbitals(tx.mol) if tx.frozen_core else 0
+    mol = tx._integral_mol
+    nocc = mol.nelectron // 2
+    ncore = min(num_core_orbitals(mol) if tx.frozen_core else 0, max(0, nocc - 1))
     b = np.einsum("ui,puv,va->pia", c[:, ncore:nocc].conj(), bj, c[:, nocc:], optimize=True)
     gaps = (eps[None, nocc:] - eps[ncore:nocc, None]).ravel()
     dmin = max(1e-4, float(gaps.min()))
@@ -2085,8 +2100,9 @@ def _preset_field_energies(tx, precomp, component, bv, mv, eta, grids):
     assert residual < 1e-12, f"complex SCF residual={residual:.3g} at B={bv}, m={mv}"
     b, gaps, dmin, dmax = _ff_transitions(tx, eps, c, bj)
     v_lo, v_hi = precomp["v_lo"], precomp["v_hi"]
+    mol = tx._integral_mol
     k = _build_k_aux_complex_giao_ref(
-        tx.mol, tx.auxmol_j, precomp["w_col"], c[:, :tx.mol.nelectron // 2], tx._dyson_pts,
+        mol, tx.auxmol_j, precomp["w_col"], c[:, :mol.nelectron // 2], tx._dyson_pts,
         tx.omega_lo, tx.fxc_mode, tx.pgg_rho_cut, v_lo, b_axis=b_ax, b_val=bv,
     )
     energies = [e_scf]
@@ -2098,13 +2114,14 @@ def _preset_field_energies(tx, precomp, component, bv, mv, eta, grids):
             pi = 4.0 * ((b / (gaps + 1j * omega)) @ bh).real
             scale = weight / (2.0 * np.pi)
             dyson += scale * _eval_dyson_sh_ref(pi, k, v_lo)
-            log += scale * (_log_rpa_field_ref(pi, v_hi, 0.85, eta) - _log_rpa_field_ref(pi, v_lo, 0.85, eta))
+            log += scale * (_log_rpa_field_ref(pi, v_hi, tx.mr_beta, eta)
+                            - _log_rpa_field_ref(pi, v_lo, tx.mr_beta, eta))
         energies.extend((dyson, log))
     return np.array(energies)
 
 
-@pytest.mark.parametrize("eta", [0.0, 0.1], ids=["v8", "v9-eta0.1"])
-def test_nmr_full_preset_vs_mixed_finite_field(eta, monkeypatch):
+@pytest.mark.parametrize(("eta", "common"), [(0., False), (.1, False), (0., True)], ids=["v8", "v9-eta0.1", "v10"])
+def test_nmr_full_preset_vs_mixed_finite_field(eta, common, monkeypatch):
     """Mixed B,m derivative of reoptimized GKS + Dyson + Log, including both moving endpoints."""
     for key in ("GIAO_F32", "CPHF_F32", "NMR_UK_THR", "NMR_MAG_OZ", "PGG_NMR_OZ"):
         monkeypatch.setenv("LOUPDFT_" + key, "0")
@@ -2119,7 +2136,12 @@ def test_nmr_full_preset_vs_mixed_finite_field(eta, monkeypatch):
         single_switch=None, coarse_grid_level=None, use_thc=False, for_response=True,
         conv_tol=1e-13, conv_tol_grad=1e-11,
     )
-    with (TenXCV7.v9(mol, mr_eta=eta, **kw) if eta else TenXCV7.v8(mol, **kw)) as tx:
+    if common:
+        mol = mol.set_geom_(mol.atom_coords() + [100., -37., 53.], unit="Bohr", inplace=False)
+        model = TenXCV7.v10(mol, auxbasis="def2-universal-jkfit", **kw)
+    else:
+        model = TenXCV7.v9(mol, mr_eta=eta, **kw) if eta else TenXCV7.v8(mol, **kw)
+    with model as tx:
         tx.run_scf_only()
         assert tx.result.converged
         response = dict(correlated=True, current_mgga=False, use_thc=False, ralda_mode=2, tol=1e-11)
@@ -2127,8 +2149,15 @@ def test_nmr_full_preset_vs_mixed_finite_field(eta, monkeypatch):
         for n in grids:
             tx.nomega = n
             analytic[n] = giao_shielding(tx, **response, return_parts=True)
-        fixed = giao_shielding(tx, **response, include_quad_deriv=False)
-        assert max(abs(analytic[grids[-1]][0][c] - fixed[c]) for c in checks) > 1e-4
+            if common:
+                parts = analytic[n][1]
+                assert abs(tx.result.e_tot - (tx.e_scf + parts["ec_dyson"] + parts["ec_mr_os"])) < 1e-12
+        if common:
+            with pytest.raises(NotImplementedError, match="native RI"):
+                giao_shielding(tx, **response, include_quad_deriv=False)
+        else:
+            fixed = giao_shielding(tx, **response, include_quad_deriv=False)
+            assert max(abs(analytic[grids[-1]][0][c] - fixed[c]) for c in checks) > 1e-4
 
         tx._sync_v72_xc(tx.fit_j)
         try:

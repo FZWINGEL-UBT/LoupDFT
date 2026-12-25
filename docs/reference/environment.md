@@ -79,6 +79,8 @@ Setting any explicit placement override (`LOUPDFT_GTO_HOST_B`, `LOUPDFT_GTO_HOST
 
 ## Seminumerical Exchange (COSX), Molecular GIAO NMR & Correlated TenXC NMR
 
+**TenXC v10:** use [Python options](api.md#tenxc-v10-options) for basis selection, not environment variables. Leave `LOUPDFT_GTO_GPUS` unset for a single current GPU. Multi-GPU specifications are rejected. `shielding` passes `tol=1e-9` explicitly on this route, so `LOUPDFT_NMR_TOL` does not set its response threshold. Adjust the response budget on `tx.giao_shielding` separately from the SCF limit.
+
 | Variable | Default | Source | Behavior |
 | --- | --- | --- | --- |
 | `LOUPDFT_GTO_COSX_GRID` | unset (`1` explicit / `"tuned"` auto) | `loupdft/gto_scf.py` | Selects COSX grid when `cosx_grid_level=None`: `"tuned"` (pruned `(20,50)` H / `(25,194)` heavy) or an integer PySCF grid level (e.g., `0`, `1`). |
@@ -116,5 +118,5 @@ Setting any explicit placement override (`LOUPDFT_GTO_HOST_B`, `LOUPDFT_GTO_HOST
 | `HIP_ARCH` | `"gfx90a,gfx942,gfx1100"` (`"gfx90a"` in `package_rocm_nmr.sh`) | `Makefile`, `tools/build_hip.sh`, `tools/package_rocm_nmr.sh` | Comma-separated AMD GPU offload targets for `GPU=hip` builds. |
 | `ROCM_PATH` | `"/opt/rocm"` | `Makefile`, `tools/build_hip.sh`, `tools/package_rocm_nmr.sh` | ROCm toolchain prefix used to locate `hipcc`, headers, and libraries. |
 | `LOUPDFT_BUILD` | `~/build/loupdft` | `tools/build.sh`, `tools/build_hip.sh`, `tools/modal_mgpu_pack.sh`, `tools/package_rocm_nmr.sh` | Root output directory for object files and `libloupdft.so` (`~/build/loupdft-mgpu` and `~/build/loupdft-rocm-nmr` in the packager scripts). |
-| `LOUPDFT_PYENV` | `/mnt/homes/zwingel/environments/mace_cueq_latest` | `tools/ws_run.sh`, `tools/ws_test.sh`, `tools/ws_job.sh` | Python virtual environment root used by remote workstation runner scripts. |
+| `LOUPDFT_PYENV` | Workstation-specific; see the runner scripts | `tools/ws_run.sh`, `tools/ws_test.sh`, `tools/ws_job.sh` | Set this to the Python virtual environment root on the remote workstation to override the script default. |
 | `JOBS`, `LOUPDFT_PY`, `COMPUTE_SANITIZER` | `12`, `~/environments/loupdft/bin/python`, `/usr/local/cuda/bin/compute-sanitizer` | `tools/build*.sh`, `tools/t.sh`, `tools/sanitize.sh`, `tools/package_rocm_nmr.sh` | Parallel build job count, Python interpreter path for test wrappers, and CUDA Compute Sanitizer binary path. |

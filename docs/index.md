@@ -7,7 +7,9 @@ hide:
 
 # LoupDFT
 
-A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wave Kohn-Sham self-consistent cycle on one or several GPUs in a node, paired with a native GPU Gaussian-type orbital (GTO) molecular engine (`NativeRKS`/`NativeUKS`), GPU implicit solvation, polarizable embedding and QM/MACE coupling, crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v8`** unified molecular (`TenXCV7.v8`, `TenXCV7.v8_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung functional.
+LoupDFT computes energies, forces and magnetic properties on GPUs. Use plane waves for periodic solids or Gaussian orbitals for molecules, with Python and ASE interfaces to a C++20/CUDA engine.
+
+For **absolute molecular NMR shieldings**, try [TenXC v10](tenxc.md) on one GPU. Start with a closed-shell molecule in vacuum and choose a uniform basis or explicitly assign one basis per atom.
 
 <div class="loupdft-badges">
   <span class="loupdft-badge">C++20 / CUDA</span>
@@ -19,7 +21,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
 <div class="loupdft-actions" markdown>
 [Install &amp; Build](install.md){ .md-button .md-button--primary }
 [Quickstart](quickstart.md){ .md-button }
-[TenXC Functional](tenxc.md){ .md-button }
+[TenXC v10](tenxc.md){ .md-button }
 [Architecture](architecture.md){ .md-button }
 </div>
 
@@ -70,7 +72,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
     atoms.calc.close()
     ```
 
-See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SCF, asymmetric slab dipole/2D truncation, ASE, native molecular `NativeRKS`/`NativeUKS` SCF and gradients, implicit solvation & QM/MACE, crystal GIPAW / molecular GIAO / Curie pNMR, molecular `TenXCV7.v8` / `v8_tm` (+ GIAO NMR & analytic RI/THC nuclear gradients), and periodic `System.tenxc_v7()` (+ analytic forces & stress).
+For a molecular example with no pseudopotentials, [run TenXC v10 on water](quickstart.md#tenxc-v10-water). The [Quickstart](quickstart.md) also covers slabs, ASE, native molecular SCF and gradients, solvation and QM/MACE, crystal GIPAW, molecular GIAO and Curie pNMR, and periodic TenXC forces and stress.
 
 ## Core capabilities
 
@@ -100,19 +102,19 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     [NMR Shielding Guide](guide/nmr.md)
 
--   **TenXC v8 Functional (Unified Molecular & Periodic)**
+-   **TenXC: select a model by task**
 
     ---
 
-    Strictly-$O(N^3)/O(N^4)$ GPU-native fifth-rung functional: molecular **`TenXCV7.v8`** & **`TenXCV7.v8_tm`** (`Iso-PGG` LR-ph-Dyson + zero-$\sigma^2$ `Log-RPA` OS-MR + unitarily-invariant `1A-i` LR-AC-SOSEX, unified tiled-RI/THC engine, exact `ralda_mode=2` GIAO NMR & RI/THC analytic nuclear gradients) and periodic **`System.tenxc_v7()` / `tenxc_v7_tm()`** (`a_sr=0.0` `SEX-1shot`/Pulay `SEX-SCF` + Level-1/Level-2 IBZ+ISDF `5×–8×` acceleration + production `nspin=1/2` analytic forces & stress).
+    For correlated molecular shieldings, pass `xc="tenxc-v10", device="native"` to `shielding`. The default is `pcSseg-2`; consider uniform `pcSseg-3` for absolute ¹H. For molecular gradients use the supported `TenXCV7.v8` presets. For solids use `System.tenxc_v7()` or `tenxc_v7_tm()`.
 
-    [TenXC v8 Deep Dive](tenxc.md)
+    [TenXC v10 model](tenxc.md#energy-model) · [Basis comparison](benchmarks.md#tenxc-v10-basis-comparison) · [Preset guide](reference/api.md#tenxc-functional)
 
 -   **Multi-GPU & ROCm / HIP**
 
     ---
 
-    Single-node multi-GPU execution for plane-wave SCF (`k`-split / band-split), crystal GIPAW NMR, distributed molecular DF SCF and GPU-CPHF GIAO NMR (with device-resident SCF, TF32 predictors + FP64 replacement, and idle NCCL/RCCL reuse), and explicit TenXC `response_gpus` partitioning — plus a compile-verified AMD ROCm/HIP build (`tools/build_hip.sh`) and MI210 verification packager (`tools/package_rocm_nmr.sh`; hardware parity pending).
+    Single-node multi-GPU execution for plane-wave SCF (`k`-split / band-split), crystal GIPAW NMR, distributed molecular DF SCF and GPU-CPHF GIAO NMR (with device-resident SCF, TF32 predictors + FP64 replacement, and idle NCCL/RCCL reuse), and explicit `TenXC.screened` response partitioning (not v10) — plus a compile-verified AMD ROCm/HIP build (`tools/build_hip.sh`) and MI210 verification packager (`tools/package_rocm_nmr.sh`; hardware parity pending).
 
     [Multi-GPU &amp; ROCm Guide](guide/multi-gpu-and-rocm.md)
 
@@ -120,7 +122,7 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     ---
 
-    Every layer is gated against independent oracles (NumPy `pyref`, Libxc 7, Quantum ESPRESSO 7.5/7.6, QE-GIPAW, PySCF/ORCA, GIAO-CCSD(T), complex/real finite differences, and `compute-sanitizer`) and timed end to end on RTX 4000 Ada and 1–4× A100 SXM4 hardware.
+    Compare numerical checks against independent codes and finite differences with shielding errors against GIAO-CCSD(T). Performance tables identify the method and hardware; PBE0 multi-GPU timings are not predictions for TenXC v10.
 
     [Benchmarks](benchmarks.md) &middot; [Verification](verification.md)
 
@@ -154,7 +156,7 @@ End-to-end dense **PBE0 GIAO NMR** on **1–4× NVIDIA A100 SXM4 (80 GB)** with 
 | `Ala4 / pcSseg-3` (2238 AO, 1 sample) | 19.53 s | 10.08 s | **5.32 s** | 22.92 GiB |
 | `Ala8 / pcSseg-2` (2064 AO, 3865 aux, 1 sample) | *(host work planned)* | 15.40 s | **7.86 s** | 36.00 GiB |
 
-On **molecular `TenXC v8`**, **`TenXCV7.v8`** cuts Blind-15 GMTKN55 WTMAD-2 to **3.797** (`-14.6%`, `393/393`, `0` exclusions) and `W4-11*` CBS MAE to **4.68 kcal/mol** (`-58.5%`), achieves **4.67 ppm Heavy / 0.126 ppm ¹H** MAE on Main-16 `pcSseg-2` GIAO NMR in **43.5 s** (**168× faster** than `GIAO-CCSD(T)` and beating `GIAO-CCSD` `5.71 ppm`), and hits **4.48 ppm ¹³C / 16.65 ppm ¹⁵N** vs. gas-phase experimental aromatic NMR (`2.4×` better than `PBE0`). On one RTX 4000 Ada (`sm_89`, 20 GiB), `TenXCV7.v8` runs 110-atom `C36H74/def2-SVP` in **27.22 s** (`7.15 GiB`), 146-atom `C48H98/def2-SVP` in **51.55 s** (`8.40 GiB` — **3.33× faster** & `-53.9%` VRAM vs. `v7.1`, and **8.4× faster** than 24-core Xeon CPU `PBE0` at `431.3 s`), keeps 218-atom `C72H146/def2-SVP` resident (**182.7 s / 15.63 GiB**), and runs `Caffeine/pcSseg-1` GIAO NMR in **137.9 s** (`sm_89`; `159.3 s` `sm_86`). On **periodic `TenXC v8`** (`System.tenxc_v7()`), `a_sr=0.0` `SEX-1shot` + Level-1/Level-2 IBZ+ISDF reaches **0.269 eV** Orig-8 band-gap MAE with exact **0.00 eV** metallic safeguards, runs `Si 4×4×4` in **1.17 s** (**19.7× faster** than 24-core QE 7.6 `PBE0`), `LiCoO2 3×3×3` in **6.37 s**, and `LiMn2O4 2×2×2` in **25.89 s**, and passes **12/12** production `nspin=1/2` UKS/ISDF/Ring analytic force & stress FD gates (`< 1.6e-7`). Full tables and timings are collected in [Performance Benchmarks](benchmarks.md) and [TenXC v8](tenxc.md).
+On **molecular `TenXC v8`**, **`TenXCV7.v8`** cuts Blind-15 GMTKN55 WTMAD-2 to **3.797** (`-14.6%`, `393/393`, `0` exclusions) and `W4-11*` CBS MAE to **4.68 kcal/mol** (`-58.5%`), achieves **4.67 ppm Heavy / 0.126 ppm ¹H** MAE on Main-16 `pcSseg-2` GIAO NMR in **43.5 s** (**168× faster** than `GIAO-CCSD(T)` and beating `GIAO-CCSD` `5.71 ppm`), and hits **4.48 ppm ¹³C / 16.65 ppm ¹⁵N** vs. gas-phase experimental aromatic NMR (`2.4×` better than `PBE0`). On one RTX 4000 Ada (`sm_89`, 20 GiB), `TenXCV7.v8` runs 110-atom `C36H74/def2-SVP` in **27.22 s** (`7.15 GiB`), 146-atom `C48H98/def2-SVP` in **51.55 s** (`8.40 GiB` — **3.33× faster** & `-53.9%` VRAM vs. `v7.1`, and **8.4× faster** than 24-core Xeon CPU `PBE0` at `431.3 s`), keeps 218-atom `C72H146/def2-SVP` resident (**182.7 s / 15.63 GiB**), and runs `Caffeine/pcSseg-1` GIAO NMR in **137.9 s** (`sm_89`; `159.3 s` `sm_86`). On **periodic `TenXC v8`** (`System.tenxc_v7()`), `a_sr=0.0` `SEX-1shot` + Level-1/Level-2 IBZ+ISDF reaches **0.269 eV** Orig-8 band-gap MAE with exact **0.00 eV** metallic safeguards, runs `Si 4×4×4` in **1.17 s** (**19.7× faster** than 24-core QE 7.6 `PBE0`), `LiCoO2 3×3×3` in **6.37 s**, and `LiMn2O4 2×2×2` in **25.89 s**, and passes **12/12** production `nspin=1/2` UKS/ISDF/Ring analytic force & stress FD gates (`< 1.6e-7`). See [performance tables](benchmarks.md) and [verification](verification.md) for these models. The [v10 shielding comparison](benchmarks.md#tenxc-v10-basis-comparison) uses a separate protocol.
 
 ## The Loup ecosystem
 

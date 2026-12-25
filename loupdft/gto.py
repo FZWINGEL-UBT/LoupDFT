@@ -423,7 +423,8 @@ class DensityFit:
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
                  _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None,
-                 _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None, _exchange=None):
+                 _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None, _exchange=None,
+                 _window=None, _window_j=None):
         import ctypes
 
         from ._lib import check, lib
@@ -433,6 +434,15 @@ class DensityFit:
         self.gpus = parse_gpus(gpus)
         distributed = len(self.gpus) > 1
         self.exchange_stats = None
+        if _window is not None or _window_j is not None:
+            if (distributed or self.omega or compress or fit_method != "dense" or _exchange is not None
+                    or _wfit_pre is not None or (_window is not None and _window_j is not None)):
+                raise ValueError("the common Coulomb window needs uncompressed dense single-GPU RI")
+        if _window_j is not None:
+            if (not _window_j._h or not hasattr(_window_j, "_window_scale") or _window_j.mol is not mol
+                    or _window_j.auxmol is not auxmol or not _window_j._in_core_df or _window_j.gpus != self.gpus):
+                raise ValueError("window K must share J's basis and resident columns")
+            self._window_j = _window_j
         if _exchange is not None:
             full, a, tol, cutoff = _exchange
             if (distributed or full.mol is not mol or full.auxmol is not auxmol
@@ -645,8 +655,8 @@ class DensityFit:
         wfit = None
         cholesky = os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0"
         # Amortize the solver setup only for large, uncompressed Coulomb fits.
-        device_factor = (cholesky and self.fit_method == "dense" and self.naux >= 512
-                         and compress <= 0.0 and self.omega == 0.0)
+        device_factor = (cholesky and _window is None and _window_j is None and self.fit_method == "dense"
+                         and self.naux >= 512 and compress <= 0.0 and self.omega == 0.0)
         built = False
         self._fused_giao = False
         self._prepared_core = None
@@ -654,6 +664,11 @@ class DensityFit:
         if unpack_override is not None:
             os.environ["LOUPDFT_GTO_UNPACK_MB"] = unpack_override
         try:
+            if _window_j is not None:
+                if self.direct or self.work_host:
+                    raise MemoryError("common window requires resident exchange work")
+                check(lib().ldft_gto_window_view(self._h, _window_j._h, _ptr(_window_j._window_scale)))
+                built = True
             if _exchange is not None:
                 values = np.empty(10)
                 check(lib().ldft_gto_build_exchange(self._h, full._h, ctypes.c_double(a),
@@ -744,6 +759,8 @@ class DensityFit:
                 if wfit is None:
                     w, v = np.linalg.eigh(m)
                     keep = w > lindep
+                    if _window is not None and not np.all(keep):
+                        raise ValueError("common window requires full-rank Coulomb support")
                     if self.fit_method == "local":
                         x = v[:, keep] / np.sqrt(w[keep])
                         wfit = np.ascontiguousarray(x @ v[:, keep].T)
@@ -752,6 +769,12 @@ class DensityFit:
                         wfit[: int(np.sum(keep)), :] = (v[:, keep] / np.sqrt(w[keep])).T
                 if self.fit_method == "local":
                     check(lib().ldft_gto_build_ldf(self._h, _ptr(wfit), _ptr(m)))
+                elif _window is not None:
+                    if self.direct or self.work_host or self.b_device_cols < self.naux:
+                        raise MemoryError("common window requires a resident Coulomb fit")
+                    self._window_scale = np.empty(self.naux)
+                    check(lib().ldft_gto_build_window(self._h, *(ctypes.c_double(v) for v in _window),
+                                                       _ptr(wfit), _ptr(self._window_scale)))
                 else:
                     check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
         finally:

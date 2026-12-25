@@ -7,7 +7,7 @@ Generated from the source docstrings of the `loupdft` package. Importing `loupdf
 
 ## Plane-Wave Core
 
-Periodic Kohn-Sham SCF, slab electrostatics (`dipole_correction`, `coulomb_truncation="2d"`), crystal GIPAW NMR (`System.nmr()`), periodic rVV10 (`System.rvv10()`), and Periodic EXX / GKS / TenXC v4–v7.1 (`System.exx()`, `System.tenxc()`, `System.tenxc_v4()`, `System.tenxc_v5()`, `System.tenxc_v6()`, `System.tenxc_v7()`, `System.tenxc_v7_tm()`) are exposed on `System` and the ASE `LoupDFT` calculator.
+Periodic Kohn-Sham SCF, slab electrostatics (`dipole_correction`, `coulomb_truncation="2d"`), crystal GIPAW NMR (`System.nmr()`), periodic rVV10 (`System.rvv10()`), and Periodic EXX / GKS / TenXC through v8 (`System.exx()`, `System.tenxc()`, `System.tenxc_v4()`, `System.tenxc_v5()`, `System.tenxc_v6()`, `System.tenxc_v7()`, `System.tenxc_v7_tm()`) are exposed on `System` and the ASE `LoupDFT` calculator.
 
 ::: loupdft.system.System
     options:
@@ -275,6 +275,23 @@ Bidirectional coupling between LoupDFT molecular SCF / GIAO NMR and LoupMD `MACE
 
 Crystal GIPAW NMR is invoked on a periodic `System` via `System.nmr()` (documented under [Plane-Wave Core](#plane-wave-core)). Closed-shell and open-shell molecular GIAO NMR shielding (including meta-GGA / Dobson current-density `c-r2SCAN0`, solvation/embedding, hyperfine couplings, and Kurland-McGarvey / Curie pNMR) lives in `loupdft.molecular_nmr`. For correlated GIAO-TenXC NMR, see [Correlated GIAO-TenXC NMR](#correlated-giao-tenxc-nmr).
 
+### TenXC v10 options { #tenxc-v10-options }
+
+Call `shielding(symbols, positions, xc="tenxc-v10", device="native")` (alias `"tenxc_v10"`). The function's general defaults are `xc="pbe0"` and `device="gpu"`; neither opts into v10. `xc="tenxc"` selects v4.
+
+| Input | Meaning on the v10 route |
+| --- | --- |
+| `symbols`, `positions` | One element and one Cartesian triple in Å per atom, in matching order. `charge=0` by default; ions must remain closed shell. |
+| `basis` | Omit for uniform `pcSseg-2`. Use `"pcSseg-3"` for a uniform larger basis or a [list of names](../guide/nmr.md#mixed-basis-for-protons) of length `len(symbols)`. Do not pass an element dictionary here. |
+| `auxbasis` | `def2-universal-jkfit` by default. `None` is invalid. `"etb"` generates an even-tempered fit; no automatic replacement based on overlap. |
+| `grid_level`, `conv_tol`, `scf_options` | Main grid 3, energy tolerance `1e-10` Ha, `conv_tol_grad=1e-7`. Pass constructor options such as `{"max_cycle": 120, "nomega": 24}` in `scf_options`. The response has its own fixed `tol=1e-9`, `max_cycle=80` in this wrapper. |
+| `probes` | Optional `MagneticProbes` from `loupdft.tenxc_v9_magnetic`. Centres in bohr in the original molecular frame, `zeta` in bohr⁻² (zero for a point). These replace, rather than append to, the nuclear sites. |
+| `return_mf` | Default `False`: return `(sigma, iso)` and release the fit. `True`: return `(sigma, iso, tx)`; [use `with tx:`](../quickstart.md#tenxc-v10-water) or call `tx.close()`. |
+
+`sigma` has shape `(nsite, 3, 3)` in **site, field, dipole** order. `iso` has shape `(nsite,)` and equals trace/3. Both are absolute shieldings in ppm. Without probes `nsite` is the number of input atoms, not the number of symmetry-distinct sites.
+
+**Errors.** A wrong list length, incompatible backend, missing fit, ECP, nonzero `spin`, `temperature`, `dm0`, `magnetic`, `loop`, `solvent`, `embedding` or `scf_options["gpus"]` is rejected with `ValueError`. A multi-GPU request via `LOUPDFT_GTO_GPUS` raises `NotImplementedError`. SCF nonconvergence or an exhausted or stalled response raises `RuntimeError`; [inspect convergence](../verification.md#tenxc-v10-verification) rather than interpreting partial results.
+
 ::: loupdft.molecular_nmr.shielding
     options:
       heading_level: 3
@@ -309,7 +326,19 @@ Crystal GIPAW NMR is invoked on a periodic `System` via `System.nmr()` (document
 
 ## TenXC Functional
 
-See [TenXC Functional](../tenxc.md) for the mathematical formulation, verified accuracy & GPU speed benchmarks (`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`, `TenXCV7.v7_0`, Periodic `System.tenxc_v7()` / `tenxc_v7_tm()`, `TenXC.v6`, `System.tenxc_v6()`, and legacy `TenXC.v4` / `TenXC.screened` / `System.tenxc_v5()`).
+Choose the **preset**, not the module number. `loupdft.tenxc_v7.TenXCV7` is a shared driver; its gradient, spin and response options are not interchangeable across presets.
+
+| Task | Entry point | Scope |
+| --- | --- | --- |
+| Closed-shell molecular energy or absolute GIAO tensors | [`TenXCV7.v10(mol)`](../tenxc.md#explicit-molecule-energy-and-residuals) | Keeps the prebuilt PySCF molecule and basis. Use `kernel()` for energy, or `run_scf_only()` then `tx.giao_shielding()` for full response. Check convergence before using results. No gradients. |
+| Molecular energy, gradients, closed-shell correlated GIAO | `TenXCV7.v8`, `TenXCV7.v8_tm`, `v7_2`, `v7_1` and corresponding TM presets | For v8 GIAO use `lr_compress=0.0, for_response=True`, then converged SCF and `tx.giao_shielding(ralda_mode=2)`. Tier-2 gradients require RKS. See the [quickstart](../quickstart.md) and [limits](../limitations.md). |
+| Molecular v9 experiments | `TenXCV7.v9(mol, mr_eta=...)` | Requires explicit `abs(mr_eta) < 9/32`; zero recovers v8. `exchange_residual_tol` bounds the discarded fraction of the residual AO-pair Gram trace, not a ppm error. |
+| Solvation, open shells and other molecular models | `TenXC.v4`, `TenXC.v6`, `TenXC.screened` | Check the [NMR guide](../guide/nmr.md#supported-functionals-bases-and-backends) for model-specific options; `TenXC.screened` is restricted to closed shells. |
+| Periodic energies and gaps | `System.tenxc_v7()`, `tenxc_v7_tm()`, `tenxc_v6()`, `tenxc_v5()` | For forces and stress on supported v8 calculations use `System.tenxc_v7_forces_and_stress()`. See [periodic scope](../guide/plane-wave.md#periodic-tenxc-derivatives). |
+
+When matching the high-level v10 route explicitly, set **both** `conv_tol=1e-10` and `conv_tol_grad=1e-7` and use the same auxiliary basis. `tx.run_scf_only()` gives the reference energy, not the final correlated total. A successful `tx.giao_shielding(return_parts=True)` returns `(sigma, parts)` and updates `tx.e_tot` in Ha. Rebuild and rerun SCF if you change the molecule, orbital or auxiliary basis, or grid levels.
+
+For [v9 comparison tools and reproducibility](../verification.md#ns372-reproduction), use the corresponding presets, not v10.
 
 ::: loupdft.tenxc_v7.TenXCV7
     options:
@@ -383,6 +412,8 @@ See [TenXC Functional](../tenxc.md) for the mathematical formulation, verified a
       heading_level: 3
 
 ## Correlated GIAO-TenXC NMR
+
+For v10 use the [one-call API](#tenxc-v10-options) or `TenXCV7.v10(mol)` above. The open-shell and hyperfine functions below do not apply to v10.
 
 Exact analytic GPU correlated GIAO shielding, relaxed 1-RDM, correlated Fermi-contact / spin-dipole hyperfine couplings, and correlated Curie paramagnetic NMR for closed-shell (`loupdft.tenxc_nmr`) and spin-unrestricted open-shell (`loupdft.tenxc_nmr_uks`) TenXC calculations.
 

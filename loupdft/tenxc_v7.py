@@ -1,6 +1,9 @@
-"""TenXC v7: Three-Range Cusp-Free Universal Density Functional Engine (Rev 2.0).
+"""Molecular TenXC presets, including the closed-shell ``TenXCV7.v10`` model.
 
-Physics:
+The original v7 equations below do not describe the v10 signed exchange
+window, common Coulomb fit or ring correlation. See ``docs/tenxc.md`` for v10.
+
+Original v7 physics:
   E_xc^{v7} = E_x^{SR-ITYH-r2SCAN}(omega_x) * (1 - a_sr)
             + a_sr * E_x^{HF} + (1 - a_sr) * E_x^{HF,LR}(omega_x)
             + E_c^{SR-v7}(omega_lo, omega_hi, c_mr_os)
@@ -1091,8 +1094,37 @@ class TenXCV7Result:
     e_emb: float = 0.0
 
 
+# Experimental restricted-RI window. Exchange uses the physical
+# two signed ITYH scales even though its RI representation is a single pack.
+_V10_F = 2.6 / np.sqrt(2.0)
+_V10_X = (0.45**-2 + _V10_F**-2)**-0.5
+
+
+def _v10_contact_beta():
+    # Spin-paired local-field ansatz inspired by PGG (PRL 76, 1212, 1996);
+    # project 1 - a(q)/2 on the MR Coulomb potential at r12=0. Not a PGG
+    # kernel. a(q)=1-.5*(g_f-g_x), g_s=exp(-q^2/(4*s^2)); the radial
+    # Coulomb weight cancels q^2. The external OS vertices stay bare.
+    # Midrange half-and-half (Becke, JCP 98, 1372 (1993)); as in the
+    # parent, restore full exact exchange at contact and at long range.
+    def overlap(u, v):
+        return (u**-2 + v**-2)**-0.5
+
+    area = (overlap(2.6, _V10_F) - overlap(2.6, _V10_X)
+            - overlap(0.45, _V10_F) + overlap(0.45, _V10_X))
+    return float(0.5 + 0.25 * area / (2.6 - 0.45))
+
+
+_V10 = dict(a_sr=0.5, omega_x=_V10_X, delta_srx=-0.5, omega_f=_V10_F,
+            omega_lo=0.45, omega_hi=2.60, c_mr_os=1.0, sigma2=0., mr_mode="log_rpa",
+            mr_beta=_v10_contact_beta(), mr_eta=0., fxc_mode=-1, unpaired_sosex="none", srx_fit_mode="common",
+            lr_compress=0., exchange_residual_tol=None, use_thc="off", for_response=True,
+            # -1 enables FP32 in standalone RI but maps to FP64 in NMR.
+            unrestricted=False, solvent=None, embedding=None, ozaki_slices=0)
+
+
 class TenXCV7:
-    """Native GPU TenXC v7 molecular engine (RKS & UKS, zero O(N^5), zero E_rSE, zero fit_hi)."""
+    """Native GPU molecular TenXC engine. Use ``TenXCV7.v10(mol)`` for closed-shell v10."""
 
     def __init__(
         self,
@@ -1159,9 +1191,10 @@ class TenXCV7:
         if self.delta_srx != 0.0 and self.omega_f <= 0.0:
             raise ValueError(f"Two-scale SR exchange (delta_srx={delta_srx!r}) requires omega_f > 0, got {omega_f!r}")
         srx_mode = str(srx_fit_mode).strip().lower()
-        if srx_mode not in ("direct", "dense"):
-            raise ValueError(f"srx_fit_mode must be 'direct' or 'dense', got {srx_fit_mode!r}")
+        if srx_mode not in ("direct", "dense", "common"):
+            raise ValueError(f"srx_fit_mode must be 'direct', 'dense' or 'common', got {srx_fit_mode!r}")
         self.srx_fit_mode = srx_mode
+        self._v10 = srx_mode == "common"
         self._validate_sigma2_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
@@ -1197,6 +1230,8 @@ class TenXCV7:
         self.for_response = bool(for_response)
         self.solvent = solvent
         self.embedding = embedding
+        if self._v10:
+            self._validate_v10()
         self._last_e_solv: float = 0.0
         self._last_e_emb: float = 0.0
 
@@ -1374,6 +1409,51 @@ class TenXCV7:
         return cls.v8(mol, mr_eta=mr_eta, **kwargs)
 
     @classmethod
+    def v10(cls, mol, **kwargs) -> TenXCV7:
+        """TenXC v10: closed-shell all-electron energies and correlated GIAO shieldings.
+
+        Uses the supplied PySCF molecule and orbital basis as-is on one GPU.
+        For the one-call NMR defaults use ``loupdft.molecular_nmr.shielding``
+        with ``xc="tenxc-v10", device="native"``. For an explicit molecule,
+        choose ``auxbasis="def2-universal-jkfit"`` to match that driver's fit.
+
+        Use a context manager and read results before closing. Rebuild and rerun
+        SCF after changing the molecule, auxiliary basis or grid levels.
+        See ``docs/tenxc.md`` for the energy model and response tolerances.
+        """
+        if "srx_fit_mode" in kwargs:
+            raise ValueError("TenXC v10 requires its common Coulomb fit")
+        return cls(mol, **(_V10 | kwargs))
+
+    def _v10_grid_spec(self):
+        return self.grid_level, self.coarse_grid_level, self.dyson_grid_level, self.auxbasis
+
+    def _validate_v10(self, *, reuse=False):
+        from .gto_mgpu import parse_gpus
+
+        for key, value in _V10.items():
+            if getattr(self, key) != value:
+                raise ValueError(f"TenXC v10 requires {key}={value!r}")
+        if self.mol.spin or self.mol.nelectron % 2 or self.mol.has_ecp() or self.nomega <= 0:
+            raise ValueError("TenXC v10 requires closed-shell all-electron RKS and positive quadrature order")
+        if self.max_cycle <= 0 or not all(np.isfinite(t) and t > 0 for t in (self.conv_tol, self.conv_tol_grad)):
+            raise ValueError("TenXC v10 requires positive finite SCF tolerances and a positive cycle limit")
+        if len(parse_gpus(None)) > 1:
+            raise NotImplementedError("TenXC v10 requires a single GPU")
+        if reuse and self.fit_j is not None:
+            # Exclude mutable operator origins from the AO/geometry fingerprint.
+            from pyscf.gto.mole import PTR_ENV_START
+
+            mol, private = self.mol, self._integral_mol
+            if self._grid_spec != self._v10_grid_spec():
+                raise RuntimeError("TenXC v10 grid or auxiliary basis changed; rebuild and rerun SCF")
+            if (mol is not self._input_mol or mol.cart != private.cart or mol.charge != private.charge
+                    or not np.array_equal(mol._atm, private._atm)
+                    or not np.array_equal(mol._bas, private._bas)
+                    or not np.array_equal(mol._env[PTR_ENV_START:], self._input_data)):
+                raise RuntimeError("TenXC v10 molecule or AO basis changed; rebuild and rerun SCF")
+
+    @classmethod
     def v8_tm(cls, mol, **kwargs) -> TenXCV7:
         """Preset for TenXC v8-TM (3d transition-metal specialist: canonical mr_beta=1.00 Log-RPA OS-MR + 1A-i).
 
@@ -1438,11 +1518,16 @@ class TenXCV7:
     @property
     def _k_j_scale(self) -> float:
         """Only the split representation contracts K on the Hartree fit."""
-        return self.a_sr if self.exchange_residual_tol is None else 0.0
+        return self.a_sr if self.exchange_residual_tol is None and self.srx_fit_mode != "common" else 0.0
 
     @property
     def _two_scale_active(self) -> bool:
         return self.delta_srx != 0.0 and self.omega_f > 0.0
+
+    @property
+    def _split_srx(self) -> bool:
+        """Only a separate erfc K needs a third fit. XC always uses the physical scales."""
+        return self._two_scale_active and self.srx_fit_mode != "common"
 
     @property
     def _mr_ring_active(self) -> bool:
@@ -1609,7 +1694,23 @@ class TenXCV7:
 
     @property
     def grids(self):
-        return self._ensure_scf_grids()
+        """SCF quadrature in the input frame, not the private London frame."""
+        if self._v10:
+            self._validate_v10(reuse=True)
+        grid = self._ensure_scf_grids()
+        if not self._v10 or grid is None:
+            return grid
+        from copy import copy
+
+        public = copy(grid)
+        public.mol = self.mol
+        public.coords = grid.coords + self._giao_origin
+        # PySCF can share a grid between SCF and correlation. A caller may
+        # edit a returned grid in-place; never expose its quadrature arrays.
+        for key, value in vars(grid).items():
+            if key != "coords" and isinstance(value, np.ndarray):
+                setattr(public, key, value.copy())
+        return public
 
     @property
     def auxmol(self):
@@ -1618,6 +1719,8 @@ class TenXCV7:
 
     @grids.setter
     def grids(self, val):
+        if self._v10:
+            raise NotImplementedError("TenXC v10 requires its internal molecular quadrature")
         self._scf_grid_fut = None
         self._scf_grids_val = val
 
@@ -1640,6 +1743,13 @@ class TenXCV7:
         self._dyson_grid_fut = None
         self._dyson_pts_val = val
 
+    def _clear_v10_result(self):
+        self.result = self.mo_coeff = self.mo_energy = self.mo_occ = None
+        self.converged = self.used_thc = False
+        self.e_scf = self.e_tot = self.last_scf_grad_max = 0.0
+        self.corr_backend = ""
+        self.last_profile = {}
+
     def close(self):
         self._shutdown_grid_futures()
         self._release_fit_xf(drain_pool=False)
@@ -1658,6 +1768,15 @@ class TenXCV7:
         self._naux_eff_x = 0
         self._np_res_j = None
         self._np_res_x = None
+        if self._v10:
+            self._clear_v10_result()
+            self._scf_grids_val = self._coarse_grids = self._dyson_grids_val = self._dyson_pts_val = None
+            self.auxmol_j = self.auxmol_x = self._centred_mol = self._input_mol = None
+            self.h = self._hcore = self.s = self._ovlp = self._orth_inv = None
+            self._grid_spec = self._input_data = self._giao_origin = None
+            self._scf_profile = {}
+            self._build_timings = {}
+            self._t_build = self._enuc = 0.0
 
     def _release_fit_xf(self, *, drain_pool: bool = True) -> None:
         """Close two-scale short-range exchange handle `fit_xf` (omega=-omega_f)."""
@@ -1676,7 +1795,7 @@ class TenXCV7:
     def _build_fit_xf(self, *, for_response: bool = False) -> None:
         """Build screened short-range erfc(omega_f r)/r exchange handle (direct mode: zero 3rd stored fit resident)."""
         self._release_fit_xf(drain_pool=False)
-        if not self._two_scale_active:
+        if not self._split_srx:
             return
         use_direct = (self.srx_fit_mode == "direct")
         n = int(self.mol.nao)
@@ -1726,18 +1845,23 @@ class TenXCV7:
             )
         self._fit_xf_response_ready = bool(want_resp)
 
+    @property
+    def _integral_mol(self):
+        return self._centred_mol if self._v10 else self.mol
+
     def _make_fit_auxmol(self):
         from pyscf import df as pyscf_df
         from .gto_scf import _make_auxmol
 
-        auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
-        if self.for_response and not self.mol.has_ecp() and np.all(self.mol.atom_charges() > 0):
-            return _make_auxmol(self.mol, auxb)
-        return pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
+        mol = self._integral_mol
+        auxb = self.auxbasis or pyscf_df.make_auxbasis(mol, mp2fit=True)
+        if self.for_response and not mol.has_ecp() and np.all(mol.atom_charges() > 0):
+            return _make_auxmol(mol, auxb)
+        return pyscf_df.make_auxmol(mol, auxbasis=auxb)
 
     def _ensure_fit_xf(self, *, for_response: bool = True) -> None:
         """Lazily build two-scale `fit_xf` when needed (no-op when delta_srx == 0)."""
-        if not self._two_scale_active:
+        if not self._split_srx:
             return
         if self.fit_xf is not None and (not for_response or self._fit_xf_response_ready):
             return
@@ -1796,16 +1920,17 @@ class TenXCV7:
                 self._wfit_x_cache = None
 
         if self._np_res_j is None or self._np_res_x is None:
-            si, sd, e, c = shells_from_mol(self.mol)
+            mol = self._integral_mol
+            si, sd, e, c = shells_from_mol(mol)
             if self._np_res_j is None:
                 _, ad_j, _, _ = shells_from_mol(self.auxmol_j)
-                self._np_res_j, _ = _screened_fit_pairs(self.mol, si, sd, e, c, ad_j, aux_j)
+                self._np_res_j, _ = _screened_fit_pairs(mol, si, sd, e, c, ad_j, aux_j)
             if self._np_res_x is None:
                 if self._naux_eff_x == aux_j and self.auxmol_x is self.auxmol_j:
                     self._np_res_x = self._np_res_j
                 else:
                     _, ad_x, _, _ = shells_from_mol(self.auxmol_x)
-                    self._np_res_x, _ = _screened_fit_pairs(self.mol, si, sd, e, c, ad_x, self._naux_eff_x)
+                    self._np_res_x, _ = _screened_fit_pairs(mol, si, sd, e, c, ad_x, self._naux_eff_x)
         self._build_timings["t_plan_metric"] = self._build_timings.get("t_plan_metric", 0.0) + (
             time.perf_counter() - t0
         )
@@ -1842,6 +1967,9 @@ class TenXCV7:
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         if user_unpack:
             unpack_x_mb = int(float(user_unpack))
+        elif self._v10:
+            # The exchange view unpacks exactly the Coulomb owner's column blocks.
+            unpack_x_mb = self._unpack_j_mb
         elif for_response:
             unpack_x_mb = 128 if n <= 150 else 256
         else:
@@ -1881,6 +2009,10 @@ class TenXCV7:
             setup = max(build_scr, 8 * (10 * aux**2 + rcol_x // 8) + (128 << 20))
             work = maps + max(setup, k_scr + 2 * by_bytes, resp_scr + 2 * cubic) + (64 << 20)
             return pair_bytes + work, pair_bytes, work, 0, unpack_x_mb
+        if self.srx_fit_mode == "common":
+            # The exchange handle borrows J's immutable columns and pair map.
+            work = w_bytes + by_bytes + max(k_scr, resp_scr) + 16 * n * n + (64 << 20)
+            return work, 0, work, 0, unpack_x_mb
         work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
         b_gpu_x = ((rcol_x // 2) * naux_eff_x + row_map_x + stage_x + 3 * rcol_x) if use_f32_x else b_eff_x
         return b_gpu_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
@@ -1889,6 +2021,8 @@ class TenXCV7:
         """Build right-sized Coulomb DensityFit `fit_j` via the unified J/X/grid/RI/tiled-RI/THC planner."""
 
         if self.fit_j is not None:
+            if self._v10:
+                self._release_fit_x(drain_pool=False)
             try:
                 self.fit_j.close()
             except Exception:
@@ -1902,7 +2036,7 @@ class TenXCV7:
         # only if the unmodified plan fits in currently free memory, including X.
         if (for_response and not self.unrestricted and self.mr_mode == "log_rpa"
                 and self.lr_compress == 0 and self.exchange_residual_tol is None
-                and self.auxmol_j is self.auxmol_x and not self._two_scale_active
+                and self.auxmol_j is self.auxmol_x and not self._split_srx
                 and self.solvent is None and self.embedding is None
                 and not any(k in os.environ for k in (
                     "LOUPDFT_DEVICE_POOL", "LOUPDFT_GTO_GPUS", "LOUPDFT_GTO_HOST_B",
@@ -2103,6 +2237,7 @@ class TenXCV7:
         eff_corr_scr_j = 0 if decouple_corr else corr_scr_j
         work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, eff_corr_scr_j, resp_scr_j) + (64 << 20)
 
+        ao_limit_gib = 0.5
         if resident_only:
             if (not room_b or host_room is None or host_room < 0
                     or corr_scr_j != ri_incore_scr or resp_scr_j < resp_raw):
@@ -2116,11 +2251,14 @@ class TenXCV7:
 
             j_need = max(b_j_est + work_j_tight, dense_bytes(grid_b, u_cap))
             x_need = max(x_bytes, dense_bytes(0, x_mb << 20))
-            # Response AO cache and two external FP32 exchange caches, with
-            # the same 80% response ceiling as above, after the device reserve.
-            external = (512 << 20) + 8 * n * n * aux_j
-            if j_need + x_need + external > int(0.80 * room_b):
+            # Reserve both external FP32 exchange caches, then let the
+            # shared-window plan keep more immutable AO panels, still
+            # inside the same 80% response ceiling after the device reserve.
+            slack = int(0.80 * room_b) - j_need - x_need - 8 * n * n * aux_j
+            if slack < 512 << 20:
                 return False
+            if self._v10:
+                ao_limit_gib = max(0.5, min(2.0, slack / (4 * _GIB)))
 
         with _scoped_env(env_j):
             mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto").strip().lower() or "auto"
@@ -2158,7 +2296,7 @@ class TenXCV7:
 
         with _scoped_env(env_j):
             self.fit_j = DensityFit(
-                self.mol,
+                self._integral_mol,
                 self.auxmol_j,
                 arena_gib=arena_gib_j,
                 fit_method="dense",
@@ -2168,10 +2306,13 @@ class TenXCV7:
                 _need_cubic=want_resp,
                 _unpack_mb=self._unpack_j_mb,
                 _np_res=self._np_res_j,
+                _window=(self.a_sr, self.delta_srx, self.omega_x, self.omega_f)
+                        if self.srx_fit_mode == "common" else None,
             )
         self._fit_j_arena_bytes = int(arena_gib_j * _GIB)
         self._fit_j_response_ready = want_resp
         self._fit_j_corr_decoupled = bool(decouple_corr)
+        self._ao_limit_gib = ao_limit_gib
         self._on_grid = None
         return True
 
@@ -2179,6 +2320,7 @@ class TenXCV7:
         """Build right-sized long-range exchange DensityFit `fit_x` reusing cached W_x and screened pairs."""
         self._release_fit_x(drain_pool=True)
         self._prepare_planner_cache()
+        common = self.srx_fit_mode == "common"
 
         n = int(self.mol.nao)
         aux = int(self.auxmol_x.nao)
@@ -2212,7 +2354,7 @@ class TenXCV7:
         use_f32_x = self._want_fit_x_f32(naux_eff_x, aux, b_eff, for_response=use_response)
         fits_resident = (free_b <= 0) or (resident_x <= min(int(0.88 * free_b), room_b + (512 << 20)))
 
-        if self.exchange_residual_tol is not None:
+        if self._v10 or self.exchange_residual_tol is not None:
             if not fits_resident or not self.fit_j._in_core_df:
                 raise MemoryError("combined exchange requires resident J and K fits; no host spill or split fallback")
             arena_x = resident_x
@@ -2248,11 +2390,11 @@ class TenXCV7:
 
         with _scoped_env(env_x):
             self.fit_x = DensityFit(
-                self.mol,
+                self._integral_mol,
                 self.auxmol_x,
                 arena_gib=arena_gib_x,
                 fit_method="dense",
-                omega=self.omega_x,
+                omega=0. if common else self.omega_x,
                 grid_gib=0.0,
                 compress=self.lr_compress if self.exchange_residual_tol is None else 0.0,
                 _exchange=None if self.exchange_residual_tol is None else (
@@ -2262,6 +2404,7 @@ class TenXCV7:
                 _unpack_mb=self._unpack_x_mb,
                 _wfit_pre=self._wfit_x_cache,
                 _np_res=self._np_res_x,
+                _window_j=self.fit_j if common else None,
             )
         self.exchange_stats = self.fit_x.exchange_stats
         if self.exchange_stats is not None:
@@ -2304,12 +2447,64 @@ class TenXCV7:
             self.fit_j.set_grid(g.coords, g.weights)
             self._on_grid = g
 
+    def _one_electron(self, mol):
+        t0 = time.perf_counter()
+        self._ovlp = np.asarray(mol.intor("int1e_ovlp"), dtype=np.float64)
+        self._hcore = np.asarray(mol.intor("int1e_kin") + mol.intor("int1e_nuc"), dtype=np.float64)
+        if mol.has_ecp():
+            self._hcore = self._hcore + np.asarray(mol.intor("ECPscalar"), dtype=np.float64)
+        self.s = self._ovlp
+        self.h = self._hcore
+        self._orth_inv = None
+        if mol.nao < 500:
+            import scipy.linalg
+
+            try:
+                lo = scipy.linalg.cholesky(self._ovlp, lower=True)
+                if float(np.min(np.diag(lo))) > 1e-4:
+                    self._orth_inv = np.ascontiguousarray(
+                        scipy.linalg.solve_triangular(lo, np.eye(mol.nao, dtype=np.float64), lower=True)
+                    )
+            except np.linalg.LinAlgError:
+                self._orth_inv = None
+        self._enuc = float(mol.energy_nuc())
+        self._build_timings["t_1e"] = time.perf_counter() - t0
+
     def build(self):
+        if not self._v10:
+            return self._build()
+        self._validate_v10()
+        try:
+            return self._build()
+        except BaseException:
+            # Do not let a partial J/K allocation look like a reusable build.
+            self.close()
+            raise
+
+    def _build(self):
         t0 = time.perf_counter()
         self.close()
         self._build_timings = {}
 
         t_a0 = time.perf_counter()
+        if self._v10:
+            # London orbitals (Wolinski, Hinton & Pulay, JACS 112, 8251, 1990).
+            # A common translation is a gauge choice, not a rotation. Choose it
+            # before building *any* operators to avoid multiplying stationarity
+            # errors by an arbitrary lab origin. Never move the caller's Mole.
+            from copy import deepcopy
+            from pyscf.gto.mole import PTR_ENV_START
+
+            self._input_mol = self.mol
+            self._grid_spec = deepcopy(self._v10_grid_spec())
+            self._input_data = self.mol._env[PTR_ENV_START:].copy()
+            xyz = self.mol.atom_coords()
+            self._giao_origin = xyz.mean(axis=0)
+            self._centred_mol = self.mol.copy()
+            self._centred_mol.unit = "Bohr"
+            self._centred_mol.symmetry = False
+            self._centred_mol.set_geom_(xyz - self._giao_origin)
+        mol = self._integral_mol
         auxmol = self._make_fit_auxmol()
         self.auxmol_j = auxmol
         if self.lr_compress > 0.0 and self.exchange_residual_tol is None:
@@ -2321,27 +2516,11 @@ class TenXCV7:
 
         self._prepare_planner_cache(m_x_pre=m_x_pre)
 
-        t_1e0 = time.perf_counter()
-        self._ovlp = np.asarray(self.mol.intor("int1e_ovlp"), dtype=np.float64)
-        self._hcore = np.asarray(self.mol.intor("int1e_kin") + self.mol.intor("int1e_nuc"), dtype=np.float64)
-        if self.mol.has_ecp():
-            self._hcore = self._hcore + np.asarray(self.mol.intor("ECPscalar"), dtype=np.float64)
-        self.s = self._ovlp
-        self.h = self._hcore
-        self._orth_inv: np.ndarray | None = None
-        if self.mol.nao < 500:
-            import scipy.linalg
-
-            try:
-                lo = scipy.linalg.cholesky(self._ovlp, lower=True)
-                if float(np.min(np.diag(lo))) > 1e-4:
-                    self._orth_inv = np.ascontiguousarray(
-                        scipy.linalg.solve_triangular(lo, np.eye(self.mol.nao, dtype=np.float64), lower=True)
-                    )
-            except np.linalg.LinAlgError:
-                self._orth_inv = None
-        self._enuc = float(self.mol.energy_nuc())
-        self._build_timings["t_1e"] = time.perf_counter() - t_1e0
+        overlap_grids = (self._v10 or mol.natm >= 8) and os.environ.get("LOUPDFT_V7_OVERLAP_GRIDS", "1") != "0"
+        overlap_core = overlap_grids and self._v10
+        core: concurrent.futures.Future[None] | None = None
+        if not overlap_core:
+            self._one_electron(mol)
 
         want_coarse = (
             self.coarse_grid_level is not None
@@ -2349,7 +2528,6 @@ class TenXCV7:
             and self.single_switch is not None
             and self.mol.nelectron > 1
         )
-        overlap_grids = int(self.mol.natm) >= 8 and os.environ.get("LOUPDFT_V7_OVERLAP_GRIDS", "1") != "0"
         defer_fine_grids = overlap_grids and want_coarse and int(self.mol.natm) >= 12
 
         def _pack_dyson_pts(dyson_g):
@@ -2378,15 +2556,20 @@ class TenXCV7:
             grid_ex = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="tenxc_v7_grid"
             )
-            futs = {lvl: grid_ex.submit(_build_pyscf_grids, self.mol, lvl) for lvl in need_levels}
+            # The common Coulomb fit needs neither h nor S. Compute them
+            # from a private molecule while assembling the device columns.
+            if overlap_core:
+                self._grid_executor = grid_ex
+                core = grid_ex.submit(self._one_electron, mol.copy())
+            futs = {lvl: grid_ex.submit(_build_pyscf_grids, mol, lvl) for lvl in need_levels}
             scf_fut = futs[int(self.grid_level)]
             coarse_fut = futs[int(self.coarse_grid_level)] if want_coarse else None
             dyson_fut = futs[int(self.dyson_grid_level)]
         else:
             tg0 = time.perf_counter()
-            scf_g = _build_pyscf_grids(self.mol, self.grid_level)
+            scf_g = _build_pyscf_grids(mol, self.grid_level)
             coarse_g = (
-                _build_pyscf_grids(self.mol, self.coarse_grid_level)
+                _build_pyscf_grids(mol, self.coarse_grid_level)
                 if (want_coarse and scf_g.weights.size >= 40000)
                 else None
             )
@@ -2395,7 +2578,7 @@ class TenXCV7:
             elif coarse_g is not None and self.dyson_grid_level == self.coarse_grid_level:
                 dyson_g = coarse_g
             else:
-                dyson_g = _build_pyscf_grids(self.mol, self.dyson_grid_level)
+                dyson_g = _build_pyscf_grids(mol, self.dyson_grid_level)
             self._scf_grids_val = scf_g
             self._coarse_grids = coarse_g
             self._dyson_grids_val = dyson_g
@@ -2416,8 +2599,10 @@ class TenXCV7:
             t_fx0 = time.perf_counter()
             self._build_fit_x(for_response=self.for_response)
             self._build_timings["t_fit_x"] = time.perf_counter() - t_fx0
+            if core is not None:
+                core.result()
 
-            if self._two_scale_active:
+            if self._split_srx:
                 t_fxf0 = time.perf_counter()
                 self._build_fit_xf(for_response=self.for_response)
                 self._build_timings["t_fit_xf"] = time.perf_counter() - t_fxf0
@@ -2445,6 +2630,7 @@ class TenXCV7:
                 )
                 dyson_g = dyson_fut.result()
                 grid_ex.shutdown(wait=False)
+                self._grid_executor = None
                 self._scf_grids_val = scf_g
                 self._coarse_grids = coarse_g
                 self._dyson_grids_val = dyson_g
@@ -2657,7 +2843,7 @@ class TenXCV7:
             t_kx0 = time.perf_counter()
             k_eff += (1.0 - k_j) * self._k_rks_of(self.fit_x, co, "x")
             prof["t_k_x"] = prof.get("t_k_x", 0.0) + (time.perf_counter() - t_kx0)
-        if self._two_scale_active:
+        if self._split_srx:
             t_kxf0 = time.perf_counter()
             k_eff -= self.delta_srx * self._k_rks_of(self.fit_xf, co, "xf")
             prof["t_k_xf"] = prof.get("t_k_xf", 0.0) + (time.perf_counter() - t_kxf0)
@@ -2860,6 +3046,10 @@ class TenXCV7:
     def _run_scf_rks(self, dm0=None):
         from pyscf import scf as pyscf_scf
 
+        if self._v10:
+            # A failed second SCF must not leave the old response callable.
+            self._clear_v10_result()
+
         self._scf_profile = dict(
             t_init=0.0, t_j=0.0, t_k_j=0.0, t_k_x=0.0, t_xc=0.0, t_eigh=0.0, t_diis=0.0, t_canon=0.0,
             n_iter_coarse=0, n_iter_fp32=0, n_iter_inc=0, n_iter_fp64=0,
@@ -2871,9 +3061,9 @@ class TenXCV7:
             if self.for_response:
                 from .gto_scf import _minao_density
 
-                dm0_mat = _minao_density(self.mol)
+                dm0_mat = _minao_density(self._integral_mol)
             else:
-                dm0_mat = pyscf_scf.hf.init_guess_by_minao(self.mol)
+                dm0_mat = pyscf_scf.hf.init_guess_by_minao(self._integral_mol)
         else:
             dm0_arr = np.asarray(dm0, dtype=np.float64)
             if dm0_arr.ndim == 3 and dm0_arr.shape[0] == 2:
@@ -2893,6 +3083,7 @@ class TenXCV7:
         # Between these, reuse just the XC potential, never the K or density
         # changes. single_switch=None disables this along with early mixed SCF.
         delta_v_only = single and not use_inc_ref and self.for_response and self.mr_mode == "log_rpa"
+        verify_v10 = False
         self._use_grid(self._coarse_grids if self._coarse_grids is not None else self._scf_grids)
         self.fit_j.set_k_single(single)
         self.fit_x.set_k_single(single)
@@ -2981,7 +3172,8 @@ class TenXCV7:
                     # on dK/dVxc is <= 1e-10 Ha (100x below conv_tol=1e-8). Ultra-tight tolerances
                     # (< 1e-9 Ha or < 1e-6 grad) always finish with a full FP64 Fock rebuild.
                     tight_delta_ok = (
-                        (not single)
+                        (not self._v10)  # v10 must retire the reference and verify exact F[D].
+                        and (not single)
                         and on_fine
                         and (not exact_now)
                         and (not ref_build_now)
@@ -2996,6 +3188,7 @@ class TenXCV7:
                     var_cert_ok = False
                     if (
                         (exact_now or ref_build_now)
+                        and (not self._v10)
                         and (not self.for_response)
                         and e_prev is None
                         and gmax < self.conv_tol_grad
@@ -3010,10 +3203,21 @@ class TenXCV7:
                             de_var_ub = 2.0 * float(np.sum(f_ov * f_ov)) / gap_hl
                             if de_var_ub < 0.1 * self.conv_tol:
                                 var_cert_ok = True
-                    if (
-                        ((exact_now or ref_build_now or tight_delta_ok) and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad)
-                        or var_cert_ok
-                    ):
+                    stationary = (
+                        (exact_now or ref_build_now or tight_delta_ok) and e_prev is not None
+                        and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad
+                    )
+                    if self._v10:
+                        # Recheck the nominal AO + energy test after a DIIS
+                        # update and a fresh FP64 F[D]. Under a real RKS
+                        # occupied-virtual rotation dE/dtheta_ai=4 Cv^T F Co;
+                        # this gradient norm survives both semicanonical
+                        # rotations, unlike an entrywise max in the AO frame.
+                        stationary, verify_v10 = stationary and verify_v10, stationary
+                        if stationary:
+                            vo = c[:, nocc:].T @ (f @ co)
+                            stationary = 4.0 * np.linalg.norm(vo) < self.conv_tol_grad
+                    if stationary or var_cert_ok:
                         if var_cert_ok:
                             # Update orbitals & eigenvalues from the exact FP64 Fock matrix (zero extra Fock build)
                             # so post-SCF correlation and response never inherit stale FP32 eigenpairs.
@@ -3099,7 +3303,7 @@ class TenXCV7:
                             self._vref_pending = use_inc_ref or delta_v_only
                             self._kref_j_pending = use_inc_ref and (self._k_j_scale != 0.0)
                             self._kref_x_pending = use_inc_ref and (self._k_j_scale != 1.0)
-                            self._kref_xf_pending = use_inc_ref and self._two_scale_active
+                            self._kref_xf_pending = use_inc_ref and self._split_srx
                             if gmax > max(2.0e-4, exact_thr):
                                 keep_subspace = False
                         if to_exact:
@@ -3553,6 +3757,8 @@ class TenXCV7:
         """Return converged AO 1-RDM: (nao, nao) for RKS or (2, nao, nao) [dm_a, dm_b] for UKS."""
         if self.mo_coeff is None:
             raise RuntimeError("Run kernel() or run_scf_only() before make_rdm1()")
+        if self._v10:
+            self._validate_v10(reuse=True)
         nao = self.mol.nao
         if not self.unrestricted:
             nocc = self.mol.nelectron // 2
@@ -3565,20 +3771,22 @@ class TenXCV7:
         return np.array([dma, dmb], dtype=np.float64)
 
     def _ao_cache_env(self) -> dict[str, str]:
-        """Cap GtoGrid external AO cache at 512 MiB ONLY in response mode (zero impact on energy SCF)."""
+        """Bound the external AO grid cache independently of the fit arenas."""
         if self.for_response and not os.environ.get("LOUPDFT_GTO_AOCACHE_GIB"):
-            return {"LOUPDFT_GTO_AOCACHE_GIB": "0.5"}
+            return {"LOUPDFT_GTO_AOCACHE_GIB": str(self._ao_limit_gib)}
         return {}
 
     def run_scf_only(self, dm0=None) -> float:
-        """Run only Tier-1 TenXC v7 GKS-SCF (skipping post-SCF correlation) and return `e_scf`."""
+        """Return the GKS reference energy ``e_scf`` without post-SCF correlation."""
         self._validate_sigma2_consistency()
+        if self._v10:
+            self._validate_v10(reuse=True)
         if self.fit_j is None:
             self.build()
         else:
             if self.fit_x is None:
                 self._ensure_fit_x(for_response=self.for_response)
-            if self._two_scale_active and self.fit_xf is None:
+            if self._split_srx and self.fit_xf is None:
                 self._ensure_fit_xf(for_response=self.for_response)
         t0 = time.perf_counter()
         with _scoped_env(self._ao_cache_env()):
@@ -3616,12 +3824,14 @@ class TenXCV7:
     def kernel(self, dm0=None) -> TenXCV7Result:
         t_kernel0 = time.perf_counter()
         self._validate_sigma2_consistency()
+        if self._v10:
+            self._validate_v10(reuse=True)
         if self.fit_j is None:
             self.build()
         else:
             if self.fit_x is None:
                 self._ensure_fit_x(for_response=self.for_response)
-            if self._two_scale_active and self.fit_xf is None:
+            if self._split_srx and self.fit_xf is None:
                 self._ensure_fit_xf(for_response=self.for_response)
         self.used_thc = False
         self.corr_backend = "none"
@@ -3678,8 +3888,9 @@ class TenXCV7:
 
         with _scoped_env(self._b32_env_guard()):
             if not self.unrestricted:
-                nocc = self.mol.nelectron // 2
-                ncore = num_core_orbitals(self.mol) if self.frozen_core else 0
+                mol = self._integral_mol
+                nocc = mol.nelectron // 2
+                ncore = num_core_orbitals(mol) if self.frozen_core else 0
                 ncore = min(ncore, max(0, nocc - 1))
                 co_full = c[:, :nocc]
                 cv = c[:, nocc:]
@@ -3909,7 +4120,11 @@ class TenXCV7:
         return self.result
 
     def giao_shielding(self, **kwargs):
-        """Native GPU GIAO NMR shielding tensors (natm, 3, 3) ppm for TenXC v7."""
+        """Return GIAO shielding tensors in ppm, shape ``(nsites, 3, 3)``.
+
+        Sites are nuclei unless ``probes`` is supplied. For v10, a successful
+        correlated response also sets ``e_tot`` to the full molecular energy.
+        """
         if self.mo_coeff is None:
             self.for_response = True
             self.run_scf_only()

@@ -63,6 +63,16 @@ Rather than testing only internal self-consistency, LoupDFT gates each layer aga
 | **Crystal GIPAW NMR** | NC α-quartz (27 k, 50 Ry), CH₄ ($\Gamma$), US quartz (40/400 Ry), PAW quartz (40/240 Ry) | `pyref/nmr.py` & QE-GIPAW 7.5 / 7.6 | NC within `0.07 ppm` (gate `0.1 ppm`); CH₄ `0.01 ppm`; US totals `0.07 ppm`; PAW every term `<= 0.05 ppm`, totals `0.04 ppm` | `tests/test_nmr.py` |
 | **Molecular GIAO NMR (Hybrid & Meta-GGA / Dobson Current)** | PBE0/pcSseg-2 (water, methanol, HI ECP, alanine); compressed RSH `giao_jk` ($\omega=0.42$); `r2SCAN`, `c-r2SCAN`, `r2SCAN0`, `c-r2SCAN0` closed & open-shell GIAO (`392c2c4`, `37e902c`) | `pyscf.prop.nmr`, GPU4PySCF 1.9.3, ORCA, PySCF 4c `int2e_ig1`, `+178.6 Bohr` gauge shift | Water exact `3e-6 ppm` (DF `4e-5`–`1.1e-4 ppm`); HI ECP `4e-7 ppm`; alanine vs GPU4PySCF `<= 7e-4 ppm`; RSH `giao_jk` comp vs uncomp `<= 3.2e-7`; mGGA/c-mGGA SCF `<= 1e-8 Ha`, closed-shell gauge `< 1e-5 ppm` (`2.1e-7`/`7.7e-7 ppm`), UKS==RKS `< 1e-6 ppm`, open-shell `NO2*` gauge `< 5e-5 ppm` (`8.6e-6`/`9.9e-6 ppm`) | `tests/test_molecular_nmr.py`, `test_nmr_mgga_tenxc.py` |
 
+### TenXC v10: from input to response { #tenxc-v10-verification }
+
+There are three different questions to check before using [molecular v10](tenxc.md):
+
+1. **Did I run the intended molecule?** Compare the [water tensors](tenxc.md#run-a-calculation) with the explicit PySCF molecule at the same basis. Check atom order, units (Å for `positions`, bohr for `probes`), total charge and the auxiliary basis. A point probe and a Gaussian probe are different observables.
+2. **Did the equations converge?** Inspect `tx.converged` and the [per-stage residuals](tenxc.md#explicit-molecule-energy-and-residuals). SCF must pass the fresh FP64 Fock and orbital-gradient checks. The response checks three magnetic CPHF directions, one real Z vector and three imaginary Z directions against the full FP64 action on their own right-hand sides. A zero source needs no relative test. On a failure, check the orbital gap and input first. `scf_options={"max_cycle": 120}` raises the SCF budget only; use `tx.giao_shielding(max_cycle=120)` on a converged explicit driver to raise the separate response budget.
+3. **Is the result converged for the observable?** Vary the orbital basis, auxiliary basis, grid and `nomega` separately. A tiny response residual is not a ppm bound. Compare total tensors in a common frame: rotating an existing angular grid is different from generating a new grid after rotation. London centring does not establish local current-gauge invariance.
+
+The [NS372 comparison](benchmarks.md#tenxc-v10-basis-comparison) addresses a fourth question: agreement with a particular electronic-structure reference. It is not a solver test.
+
 ### Molecular & Periodic `TenXC v8`, `TenXC v7.2`/`v7.1`, `TenXC v6`, Correlated GIAO NMR & Legacy `v4`/`v5` Gates
 
 | Domain | Operator or Quantity | Independent Oracle | Measured Agreement | Test File(s) |
@@ -102,12 +112,45 @@ Beyond individual operator gates, LoupDFT tracks the ten blueprint silent-failur
 
 ---
 
+## Reproducing the NS372 controls { #ns372-reproduction }
+
+The [v10 aggregate results](benchmarks.md#ns372-protocol) use the same site definition as the earlier molecular controls. **The following commands run the earlier controls, not v10.** Use the original [Schattenberg & Kaupp workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002) without resaving it. The data are not bundled or covered by the code license. Respect [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/); keep the workbook, raw results and fitted coefficients outside the repository.
+
+On a Linux NVIDIA workstation with the matching native library, PySCF, NumPy and `nvidia-smi`, run from the source root. Set `LOUPDFT_SOURCE_REVISION` to the revision of the build. The first command compares native PBE0 and v8; the sweep also evaluates the unfitted density-matrix loop:
+
+```bash
+umask 077
+export LOUPDFT_NS372_XLSX="$HOME/ct1c00919_si_002.xlsx"
+REV="${LOUPDFT_SOURCE_REVISION:?set the source revision}"
+OUT="$HOME/ns372-sweep"
+python3 tools/tenxc_v9_eval.py --panel ns372 --test all --arms pbe0 v8 \
+    --out "$HOME/ns372-unfitted.json"
+python3 tools/tenxc_v9_sweep.py --lane native --source "$LOUPDFT_NS372_XLSX" --revision "$REV" --out "$OUT" &&
+python3 tools/tenxc_v9_sweep.py --lane v8 --source "$LOUPDFT_NS372_XLSX" --revision "$REV" --out "$OUT" &&
+python3 tools/tenxc_v9_score.py --source "$LOUPDFT_NS372_XLSX" --root "$OUT" --out "$OUT/summary.json"
+```
+
+Use one build for both lanes. The sweep uses `pcSseg-2`, `def2-universal-jkfit`, grid level 3 and FP64 response with `tol=1e-9`. The loop shares PBE0's zero-field SCF, not its response. The S13 scorer excludes ¹⁷O in ozone, ¹⁹F in F₃⁻ and only ¹¹B in BH (retain ¹H). Subsets keep the full retained isotope spans.
+
+For the separate eight-molecule **v9 calibration pilot**, use the same environment:
+
+```bash
+python3 tools/tenxc_v9_eval.py --panel ns372 \
+    --train BH3 POH3 CH3SH CH3OH NH2F CF2 --test HCP FNO HCOOH Oxirane BF BF3 OCS H2S \
+    --arms pbe0 v8 loop m md point screen weighted loop-md screen-weighted \
+    --basis pcSseg-2 --auxbasis def2-universal-jkfit --tol 1e-9 \
+    --eta 0.1 --residual-tol 1e-5 --loop-strength 1 --out "$HOME/v9.json"
+```
+
+`point`, `m`, `md` and `loop-md` require training or a saved fit. Replace `--train` and its names with `--fit "$HOME/v9.json"` to reuse frozen coefficients, choosing a new output file. Use disjoint names, formulas and families; keep Main-16, Heavy-14, aromatics and their references out of training. `--test all` rejects training and saved fits. This pilot is **not** the [v10 mixed-basis diagnostic](benchmarks.md#mixed-basis-diagnostic).
+
 ## Test Suite Structure & Execution
 
-The suite lives under `tests/` and currently spans **92 test files** (`994 passed, 0 failed, 2 skipped` at the `4492b70` plane-wave slab milestone on `murphy`, expanded since with UKS/pNMR, solvation/QM-MACE, molecular `TenXC.v4`, correlated GIAO-TenXC NMR, and Periodic `TenXC v5` suites):
+The suite lives under `tests/` (`994 passed, 0 failed, 2 skipped` at the `4492b70` plane-wave slab milestone on `murphy`, expanded since with UKS/pNMR, solvation/QM-MACE, molecular `TenXC.v4`, correlated GIAO-TenXC NMR, and Periodic `TenXC v5` suites):
 
 | Group | Files | Coverage |
 | --- | --- | --- |
+| **TenXC v10** | `test_tenxc_v10.py`, `test_tenxc_v10_signed_mid.py` | Uniform and mixed basis parity, probes, response residuals, fit lifetime, unsupported options and the SignedMid model |
 | **Layer gates G0–G6** | `test_g0_core.py`, `test_g0_ladder.py`, `test_g1_ewald.py`, `test_g2_fields.py`, `test_g3_*.py`, `test_g4_hamiltonian.py`, `test_g5_*.py`, `test_g6_forces_stress.py`, `test_l2_crystal.py` | Operator-by-operator verification against `pyref`, Libxc 7, QE 7.6, and FD |
 | **Plane-wave features** | `test_mgga.py`, `test_mgga_core_overlap.py`, `test_r2scan_qe.py`, `test_ultrasoft.py`, `test_aug_numerics.py`, `test_paw.py`, `test_paw_mgga.py`, `test_hubbard.py`, `test_symmetry.py`, `test_dipole.py`, `test_coulomb_2d.py`, `test_gamma_real.py`, `test_fused_k.py`, `test_mixed_precision.py`, `test_restart.py`, `test_xlbomd.py`, `test_direct_min.py`, `test_ldos_mixing.py`, `test_dielectric_mixing.py`, `test_fcc_mixing.py`, `test_kerker_auto.py`, `test_kwindows.py`, `test_cuda_graphs.py`, `test_dense_grid.py`, `test_device_pool.py`, `test_host_lapack.py`, `test_gemm_emulation.py`, `test_chefsi_overlap.py`, `test_eig_iter_slab.py`, `test_fixed_moment.py`, `test_gap_hint.py`, `test_moved_projectors.py`, `test_nonlocal_rs.py`, `test_precond_dblock.py`, `test_random_start.py`, `test_real_grid.py`, `test_search_directions.py`, `test_start_guess.py`, `test_xc_orbits.py`, `test_xc_unpolarised.py` | Functionals, US/PAW, DFT+U, slab dipole & 2D Coulomb truncation, solvers, mixing, restarts, XL-BOMD, runtime pools |
 | **Workflows & ASE** | `test_ase_calculator.py`, `test_d3.py`, `test_phonons.py`, `test_elastic.py`, `test_folding.py`, `test_concurrent.py`, `test_label_packed.py` | Python derived workflows and MLIP labeling paths |

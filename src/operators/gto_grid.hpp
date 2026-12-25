@@ -69,6 +69,7 @@ struct GtoXc {
   int mr_mode_xc = 0;
   double mr_beta = 1.0;
   double mr_eta = 0.0;  // 5 = TenXC v9 Log-RPA with rematched quartic increment
+  bool window_source = false;  // common Coulomb J handle, not a split range fit
 };
 
 // Host-only spatial split. Order maps sorted positions to the caller's indices.
@@ -159,11 +160,13 @@ class GtoGrid {
   void fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v);
   // Dense RKS v8 response. Host inputs/outputs, each orbital block column-major.
   // Cache is scoped to one real Z solve and invalidated by the next fxc_set_ref.
+  std::size_t fxc_inner_bytes(int occ) const;
   bool fxc_inner_configure(const GtoXc& xc, const double* co, int occ);
   void fxc_inner_apply(const double* dx, int occ, double* v);
   // A0 Co alone, or [A0 Co, A0 Co1_(x,y,z), A1_(x,y,z) Co] from the same FD pair.
   // False means insufficient scratch: the caller must use the full AO operators.
-  bool fxc_project(const GtoXc& xc, const double* dm, const double* right, int occ, bool magnetic, double h, double* v);
+  bool fxc_project(const GtoXc& xc, const double* dm, const double* right, int occ, bool magnetic, double h, double* v,
+                   double* points = nullptr, double scale = 1.);
   // Spin-polarized cached ground-state density (ra, ga, ta, rb, gb, tb: 10 doubles/pt) for fused UKS f_xc
   // linear response (D_0a = Xa0 Xa0^T, D_0b = Xb0 Xb0^T; nb0 == 0 allowed).
   void fxc_set_ref_uks(const double* xa0, int na0, const double* xb0, int nb0);

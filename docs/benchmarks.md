@@ -1,6 +1,8 @@
-# Performance Benchmarks
+# Accuracy & Performance Benchmarks { #performance-benchmarks }
 
-Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (through **`TenXC v7.2`**, `TenXC v7.1` `380717b`, and `TenXC v6` Wave-2 `2197f42`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
+[TenXC v10 basis comparison](#tenxc-v10-basis-comparison) · [Plane-wave SCF](#plane-wave-cold-scf-rtx-4000-ada-20-gb) · [GIPAW and GIAO](#crystal-gipaw-molecular-giao-nmr-solvation-qm-mace)
+
+The shielding comparison reports **errors against calculated references**. Performance tables elsewhere on this page report measured wall times, not roofline projections or cross-GPU extrapolations. Compare only like methods, inputs and hardware.
 
 ---
 
@@ -147,6 +149,43 @@ Velocity-Verlet NVE with `restart_xl=5, restart_xl_steps=3` (`d7b78e7` / `367058
 | R3A: LiCoO₂ $2^3$ − 1 Li, PBE PAW, $\Gamma$ | 95 / 537 | 49 steps, 44 s | 0.4 s | 6.8 / 3.0 GB |
 | R3B: LiCoO₂ $2^3$ − 1 Li, r²SCAN PAW, $\Gamma$ | 95 / 537 | 53 steps, 80 s | 0.8 s | 8.4 / 4.0 GB |
 | R3A: LiCoO₂ $4 \times 2 \times 2$ − 1 Li, PBE PAW, $\Gamma$ | 191 / 1074 | 54 steps, 228 s | 1.0 s | 24.7 / 9.6 GB |
+
+---
+
+## TenXC v10: basis comparison { #tenxc-v10-basis-comparison }
+
+For **absolute proton shieldings**, prefer uniform `pcSseg-3` if feasible. Uniform `pcSseg-2` is the [one-call default](tenxc.md#run-a-calculation). It used the smaller orbital space and had a slightly lower heavy-site mean absolute error (MAE) here. No basis was best for every observable.
+
+### Uniform bases: 117 molecules, 372 sites
+
+| Orbital basis (all atoms) | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | S13 (372 sites, %) |
+| --- | ---: | ---: | ---: |
+| `pcSseg-2` | 0.135 | 3.196 | 0.6056 |
+| `pcSseg-3` | 0.049 | 3.405 | 0.4955 |
+
+**Why do the rankings differ?** S13 averages the absolute error of each site divided by the full retained reference range for its isotope, times 100. A given error in ppm therefore weighs more for a narrow-range isotope. The ppm columns are unscaled. Both bases use the same `pcSseg-3` reference, so the smaller-basis comparison includes basis mismatch.
+
+The ¹H MAEs above measure **absolute shielding**, not relative spacings. In a separate calculation of differences between distinct proton sites within each molecule (62 pairs in 29 molecules), contrast MAEs were 0.0807 and 0.0387 ppm in table order. Differencing removes a common offset. Neither metric is an experimental chemical-shift error.
+
+### Mixed basis: eight-molecule diagnostic { #mixed-basis-diagnostic }
+
+These are **eight reused development molecules**, not a third result for the full panel. All three rows use the same nine proton and fourteen non-hydrogen assignments.
+
+| Orbital basis | ¹H MAE (ppm) | Non-H MAE (ppm) | Summed time (s) |
+| --- | ---: | ---: | ---: |
+| Uniform `pcSseg-2` | 0.10969 | 3.471 | 2.969 |
+| `pcSseg-3` on H, `pcSseg-2` elsewhere | 0.05422 | 3.637 | 4.076 |
+| Uniform `pcSseg-3` | 0.03650 | 3.170 | 6.595 |
+
+The [explicit mixed list](guide/nmr.md#mixed-basis-for-protons) improved eight of nine proton sites over uniform `pcSseg-2`, but **increased non-H MAE**. Sulfur in H₂S worsened and phosphorus in HCP still had a large error. The list changes the coupled response, not just the entries for hydrogen.
+
+Times are sums of per-molecule estimates on **one RTX 4000 Ada**, averaging both mirrored orders after warm-up. They include fresh PySCF `gto.M` construction with an element-to-basis mapping, SCF and native NMR through the returned tensor. They do **not** time `shielding`'s high-level basis loader or predict throughput for the full panel.
+
+### Protocol and attribution { #ns372-protocol }
+
+- Source: Schattenberg & Kaupp, [NS372 paper](https://doi.org/10.1021/acs.jctc.1c00919) and [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The tables are derived aggregate errors, not reproduced reference data. Use the original S23 geometries, S2 absolute GIAO-CCSD(T)/`pcSseg-3` shieldings and S13 inclusion rules. Average trace/3 over equivalent atoms first; each retained assignment counts once.
+- Calculations: gas-phase [SignedMid](tenxc.md#energy-model), centroid GIAO origin, `def2-universal-jkfit`, main/coarse/Dyson grid levels 3/0/1, frozen core in correlation, 16 frequencies, SCF energy/gradient tolerances `1e-10`/`1e-7`, response `tol=1e-9`. No fitted offsets. The panel includes 20 development molecules; it is **not blind validation**.
+- The [water example](tenxc.md#run-a-calculation) uses independent illustrative coordinates. [Numerical verification](verification.md#tenxc-v10-verification) checks the solver, not agreement with a reference chemistry method.
 
 ---
 
@@ -393,5 +432,6 @@ Dense PBE0 GIAO NMR (`def2-universal-jkfit`, grids `0 → 3`, SCF `1e-10 Ha` / `
 
 - [Oracle Verification](verification.md) — accuracy bounds behind all timed configurations
 - [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) — rank layout, scaling bottlenecks, and ROCm status
-- [TenXC v8 Functional](tenxc.md) — `TenXC v8` molecular and periodic formulation, verified accuracy, speed/VRAM, and usage guide
+- [TenXC v10](tenxc.md) — molecular shielding example, energy model and convergence
+- [TenXC API](reference/api.md#tenxc-functional) — molecular gradients and periodic methods
 - [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md) — dynamics settings and NVE drift behavior

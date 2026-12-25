@@ -1,4 +1,7 @@
-"""Native GPU O(N^3)/O(N^4) analytic GIAO NMR shielding engine for closed-shell TenXC v7.
+"""Native GPU GIAO NMR shielding for closed-shell molecular TenXC.
+
+TenXC v10 differentiates the signed exchange window and both ring correlation
+terms with one Coulomb-metric fit. The original v7 formulation follows.
 
 Computes the exact second derivative of the closed-shell TenXC v7 energy
     E_tot(B, m) = E_GKS^{v7}(B, m)
@@ -30,9 +33,14 @@ Theory and references:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import ctypes
 import os
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .tenxc_v9_magnetic import MagneticProbes
 
 import numpy as np
 
@@ -70,6 +78,25 @@ def _bind_v7_nmr_api(c_lib):
         fn = getattr(c_lib, name)
         fn.argtypes, fn.restype = args, ci
     c_lib._ldft_v7_nmr_api_bound = True
+    return c_lib
+
+
+def _bind_v10_nmr_api(c_lib):
+    """Bind the restricted common-window ABI only on the opt-in path."""
+    if not getattr(c_lib, "_ldft_v10_nmr_api_bound", False):
+        vp, ci, cd = ctypes.c_void_p, ctypes.c_int, ctypes.c_double
+        dp, fp = ctypes.POINTER(cd), ctypes.POINTER(ctypes.c_float)
+        for name, args in (
+            ("ldft_gto_window_fields", [vp, ci, ctypes.POINTER(ci)]),
+            ("ldft_gto_fxc_project_v10", [vp] + [cd] * 6 + [dp, dp, ci, ci, cd, dp, ctypes.POINTER(ci), dp, ci, cd]),
+            ("ldft_gto_window_response", [vp, ci, ci, dp, dp, ctypes.POINTER(ci)]),
+            ("ldft_gto_window_product", [vp, ci, ci, ci, fp, fp]),
+            ("ldft_gto_v10_nmr_projected",
+             [vp, dp, ci, ci, dp, ci] + [dp] * 8 + [ci] + [cd] * 4 + [ci] * 2 + [dp] * 11),
+        ):
+            fn = getattr(c_lib, name)
+            fn.argtypes, fn.restype = args, ci
+        c_lib._ldft_v10_nmr_api_bound = True
     return c_lib
 
 
@@ -235,8 +262,9 @@ def _v7_nmr_response_rks(
     mr_mode_int: int = 0,
     return_freq_derivs: bool = False,
     mr_eta: float = 0.0,
+    projected_c1: np.ndarray | None = None,
 ):
-    """Call native GPU ldft_gto_v8_nmr_response / ldft_gto_v7[2]_nmr_response on fit_j (single J-metric pass)."""
+    """Native RI response. With projected_c1 return (L_ai,L_ic) instead of each Gamma."""
     c_lib = _bind_v7_nmr_api(_raw_lib())
     fn_v8 = (_screened_api(c_lib, "ldft_gto_v8_nmr_response", mr_eta)
              if return_freq_derivs or mr_eta != 0.0 else None)
@@ -264,9 +292,24 @@ def _v7_nmr_response_rks(
 
     p0_oo = np.zeros((noc, noc), dtype=np.float64)
     p0_vv = np.zeros((nv, nv), dtype=np.float64)
-    gam0 = np.zeros((naux, noc, nv), dtype=np.float64)
     p1_oo = np.zeros((3, noc, noc), dtype=np.float64) if need_mag else None
     p1_vv = np.zeros((3, nv, nv), dtype=np.float64) if need_mag else None
+    if projected_c1 is not None:
+        fn = _bind_v10_nmr_api(c_lib).ldft_gto_v10_nmr_projected
+        c1_cm = np.ascontiguousarray(projected_c1.transpose(0, 2, 1), dtype=np.float64)
+        l0_ai = np.empty((nv, nocc_full))
+        l1_ai = np.empty((3, nv, nocc_full))
+        l0_ic = np.empty((noc, ncore))
+        l1_ic = np.empty((3, noc, ncore))
+        out_e, e_omega, de_dw = np.empty(4), np.empty(nomega), np.empty(nomega)
+        rc = fn(fit_j._h, _ptr(co_f), nocc_full, ncore, _ptr(cv_f), nv,
+                _ptr(eo), _ptr(ev_c), _ptr(c1_cm), _ptr(fit_j.centres()), _ptr(f1o_c), _ptr(f1v_c),
+                _ptr(om_c), _ptr(wt_c), nomega, omega_lo, omega_hi, c_mr_os, sigma2, ralda_mode, ozaki_slices,
+                _ptr(p0_oo), _ptr(p0_vv), _ptr(p1_oo), _ptr(p1_vv), _ptr(l0_ai), _ptr(l1_ai), _ptr(l0_ic),
+                _ptr(l1_ic), _ptr(out_e), _ptr(e_omega), _ptr(de_dw))
+        _check_v7(rc, c_lib, "ldft_gto_v10_nmr_projected")
+        return p0_oo, p0_vv, (l0_ai, l0_ic), p1_oo, p1_vv, (l1_ai, l1_ic), out_e, e_omega, de_dw
+    gam0 = np.zeros((naux, noc, nv), dtype=np.float64)
     gam1 = np.zeros((3, naux, noc, nv), dtype=np.float64) if need_mag else None
     m_v_lo = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
     m_v_hi = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
@@ -706,9 +749,14 @@ def giao_shielding(
     tol: float = 1e-9,
     max_cycle: int = 80,
     return_parts: bool = False,
-    probes=None,
+    probes: MagneticProbes | None = None,
 ):
     """Analytic GPU GIAO NMR shielding tensors (natm, 3, 3) ppm for converged closed-shell TenXCV7.
+
+    TenXC v10 requires the full correlated response, including the moving
+    quadrature endpoints. It uses dense RI at every size, with neither PGG
+    nor a current correction. Leave the model and factorization options at
+    their defaults; the alternative kernels below apply to earlier presets.
 
     Parameters
     ----------
@@ -749,15 +797,28 @@ def giao_shielding(
         Tikhonov ridge for AO-LS-THC overlap solve (default 1e-10).
     tol : float
         Relative residual tolerance for CPHF and Z-vector PCG solvers (default 1e-9).
+        For v10 each nonzero direction must meet both an absolute 1e-9
+        threshold and a relative ``min(tol, 1e-9)`` threshold in FP64.
     max_cycle : int
         Maximum PCG iterations for CPHF and Z-vector solvers (default 80).
     return_parts : bool
         If True, return ``(shielding, parts_dict)`` with diamagnetic/paramagnetic, GKS/corr breakdowns,
-        correlation energies, and per-stage wall timings.
+        correlation energies, and per-stage wall timings. TenXC v10 reports
+        the dia/para gauge origin (``giao_origin_bohr``) in the input frame
+        and maximum absolute and relative solver residuals in ``timings``.
     probes : MagneticProbes or None
         Point and Gaussian observation sites in bohr, replacing nuclei in both the GKS and relaxed
         correlation contractions. No change to SCF, CPHF or Z vectors. Returns (nprobe,3,3) ppm.
     """
+    with ExitStack() as leases:
+        return _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current_mgga, ralda_mode,
+                               include_pgg_deriv, include_quad_deriv, use_thc, thc_grid_level, thc_tikhonov,
+                               tol, max_cycle, return_parts, probes)
+
+
+def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current_mgga, ralda_mode,
+                    include_pgg_deriv, include_quad_deriv, use_thc, thc_grid_level, thc_tikhonov,
+                    tol, max_cycle, return_parts, probes):
     t_all = time.perf_counter()
     timings = {}
 
@@ -769,15 +830,38 @@ def giao_shielding(
         tx._validate_mr_beta_consistency()
     if tx.unrestricted or tx.mol.spin != 0:
         raise NotImplementedError("Analytic GIAO-TenXCV7 NMR currently supports closed-shell RKS only")
+    strict_response = getattr(tx, "_v10", False)
+    if strict_response:
+        from .tenxc_v10_solver import solve_response
+        from .tenxc_v7 import _resolve_use_thc
+
+        tx._validate_v10(reuse=True)
+        if (not correlated or not include_dyson or not include_mros or current_mgga or ralda_mode != 2
+                or include_quad_deriv is False or include_pgg_deriv or _resolve_use_thc(use_thc) == "on"
+                or not _use_gpu_corr()):
+            raise NotImplementedError("TenXC v10 requires complete native RI GIAO response without current or PGG")
+        if not tx.result.converged:
+            raise RuntimeError("TenXC v10 requires a converged closed-shell SCF")
+        from pyscf.gto.mole import PTR_RINV_ZETA
+        from .tenxc_v9_magnetic import MagneticProbes
+
+        if probes is None and tx.mol._env[PTR_RINV_ZETA] != tx._integral_mol._env[PTR_RINV_ZETA]:
+            # A caller may select Gaussian nuclei after the SCF has finished.
+            probes = MagneticProbes.nuclei(tx.mol)
+        if probes is not None:
+            if not isinstance(probes, MagneticProbes):
+                raise TypeError("probes must be MagneticProbes (bohr)")
+            probes = MagneticProbes(probes.centres - tx._giao_origin, probes.zeta)
+        use_thc = False
     if hasattr(tx, "_ensure_fit_x"):
         tx._ensure_fit_x()
-    two_scale = bool(getattr(tx, "_two_scale_active", False))
+    two_scale = bool(getattr(tx, "_two_scale_active", False)) and not strict_response
     if two_scale and hasattr(tx, "_ensure_fit_xf"):
         tx._ensure_fit_xf(for_response=True)
     if tx.fit_j is None or tx.fit_x is None or (two_scale and getattr(tx, "fit_xf", None) is None):
         raise RuntimeError("TenXCV7 fits are closed or uninitialized; call tx.kernel() first")
 
-    mol = tx.mol
+    mol = tx._integral_mol if strict_response else tx.mol
     nao = int(mol.nao)
     C = np.asarray(tx.result.mo_coeff, dtype=np.float64)
     e = np.asarray(tx.result.mo_energy, dtype=np.float64)
@@ -845,6 +929,8 @@ def giao_shielding(
         fit_xf.set_k_single(False)
     if hasattr(tx, "_sync_v72_xc"):
         tx._sync_v72_xc(fit_j)
+        if strict_response:
+            leases.callback(fit_j.set_v72_xc, 0.0, 0.0, 0)
 
     tol = float(tol)
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-8 else "0") != "0"
@@ -892,13 +978,43 @@ def giao_shielding(
         with _scoped_env(ao_cap_env):
             vxc1 = vxc1 + _v7_vxc_giao_current_rhs(fit_j, X_rks, l_oo, **xc_kw)
 
-    vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, c_ext_far=c_ext_far, need_j=True, need_k=(a_sr != 0.0))
-    h1 = h1_1e + vxc1 + vj1
-    if a_sr != 0.0 and vk1_j is not None:
-        h1 = h1 - 0.5 * a_sr * vk1_j
-    if w_klr != 0.0:
-        _, vk1_x = fit_x.giao_jk(Co, dm=None, need_j=False, need_k=True)
-        h1 = h1 - 0.5 * w_klr * vk1_x
+    # In a common window the raw London panels are identical for J and K.
+    # Only the K map and K occupied factors carry the sqrt weights.
+    shared = getattr(fit_x, "_window_j", None) is fit_j
+    if strict_response and not shared:
+        raise RuntimeError("TenXC v10 requires the exchange view of the current Coulomb fit")
+    cache_right = shared and c_ext_far is None
+    if strict_response and correlated and nocc and nv:
+        window = _bind_v10_nmr_api(_raw_lib())
+        def lease_fields(no):
+            flag = ctypes.c_int()
+            rc = window.ldft_gto_window_fields(fit_x._h, no, ctypes.byref(flag))
+            _check_v7(rc, window, "ldft_gto_window_fields")
+            return flag.value
+
+        timings["window_fields_columns"] = lease_fields(nocc)
+        timings["window_fields"] = bool(timings["window_fields_columns"])
+        if timings["window_fields"]:
+            def release_fields():
+                bits = lease_fields(0)
+                for shift, path in enumerate(("projected", "adjoint", "ward", "occupied",
+                                              "tiled", "transport", "moments", "orbital_mo", "orbital_k",
+                                              "narrow", "window_roots", "grouped_chart")):
+                    timings["window_fields_" + path] = bool(bits & (1 << shift))
+            leases.callback(release_fields)
+    if shared:
+        vj1, vk1 = fit_x.giao_jk(Co, dm=dm0, c_ext_far=c_ext_far, cache_right=cache_right)
+        h1 = h1_1e + vxc1 + vj1 - 0.5 * vk1
+    else:
+        vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, c_ext_far=c_ext_far, need_j=True, need_k=(a_sr != 0.0))
+        h1 = h1_1e + vxc1 + vj1
+        if a_sr != 0.0 and vk1_j is not None:
+            h1 = h1 - 0.5 * a_sr * vk1_j
+        if w_klr != 0.0:
+            _, vk1_x = fit_x.giao_jk(Co, dm=None, need_j=False, need_k=True)
+            h1 = h1 - 0.5 * w_klr * vk1_x
+    if shared:
+        timings["window_jk_cached"] = cache_right
     if fit_xf is not None and delta_srx != 0.0:
         _, vk1_xf = fit_xf.giao_jk(Co, dm=None, need_j=False, need_k=True)
         h1 = h1 + 0.5 * delta_srx * vk1_xf
@@ -916,25 +1032,74 @@ def giao_shielding(
     # matrix enters the CPHF source and the later full vv/oo Fock blocks.
     f1_ao = h1
     for fk, wk in k_fits:
-        fk.set_k_right(Co)
+        if not cache_right:
+            fk.set_k_right(Co)
         fk.set_k_single(False)
         f1_ao -= (0.5 * wk) * fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
     rhs_cphf = (Cv.T @ s1 @ Co) * eo[None, None, :] - Cv.T @ f1_ao @ Co
     de = ev[:, None] - eo[None, :]
 
+    # In v10 the full AO exchange needed by F^(1) is also the last
+    # physical CPHF certificate. Keep it only for that solve and only
+    # when there is a single exchange map. Never cache an operator result
+    # across calls to apply_a_mag: independent FP64 replay must do real work.
+    retain_k = strict_response and len(k_fits) == 1
+    last_u = last_k = None
+
     def apply_a_mag(u):
+        nonlocal last_u, last_k
         out = de[None] * u
         factors = [2.0 * (Cv @ u[x]) for x in range(3)]
         for fk, wk in k_fits:
             ku = fk.get_k_right(factors, anti=True)
+            if retain_k:
+                last_u, last_k = u, ku
             out = out + (-0.5 * wk) * (Cv.T @ ku @ Co)
         if current_mgga:
             vc = fit_j.vxc_current_kernel(0, Co, factors)
             out = out - (Cv.T @ vc @ Co)
         return out
 
+    # K- and K+ - 4J only generate corrections. The solver's original
+    # full FP64 AO operator still certifies every candidate, for all 3 solves.
+    ready = ctypes.c_int()
+    inner_mag = None
+    if strict_response and not has_env_resp and nv and nocc and os.environ.get("LOUPDFT_CPHF_F32") != "0":
+        kapi = _bind_v10_nmr_api(_raw_lib())
+        co_k = np.asfortranarray(Co)
+        cv_k = np.asfortranarray(Cv)
+        rc = kapi.ldft_gto_window_response(fit_x._h, nocc, nv, _ptr(co_k), _ptr(cv_k), ctypes.byref(ready))
+        _check_v7(rc, kapi, "ldft_gto_window_response")
+        if ready.value:
+            def release_chart():
+                rc = kapi.ldft_gto_window_response(fit_x._h, 0, 0, None, None, ctypes.byref(ready))
+                _check_v7(rc, kapi, "ldft_gto_window_response")
+
+            # The strict solver can raise before Z1. The K view may outlive
+            # this response (e.g. repeated probes on the same SCF result).
+            leases.callback(release_chart)
+
+            def window_product(u, real):
+                x = np.ascontiguousarray(u.swapaxes(1, 2), dtype=np.float32)
+                out = np.empty_like(x)
+                fp = ctypes.POINTER(ctypes.c_float)
+                rc = kapi.ldft_gto_window_product(fit_x._h, nocc * nv, len(x), int(real),
+                                                  x.ctypes.data_as(fp), out.ctypes.data_as(fp))
+                _check_v7(rc, kapi, "ldft_gto_window_product")
+                return out.swapaxes(1, 2)
+
+            def inner_mag(u):
+                return de[None] * u - window_product(u, False)
+
+    if strict_response:
+        timings["window_response"] = bool(ready.value)
     if (k_fits or current_mgga) and nv > 0 and nocc > 0:
-        if k_fits:
+        if strict_response:
+            u_vo, it_cphf = solve_response(
+                apply_a_mag, rhs_cphf, de, tol, max_cycle, [fk for fk, _ in k_fits],
+                stage="cphf", timings=timings, inner_apply=inner_mag,
+            )
+        elif k_fits:
             u_vo, it_cphf = _cphf_refined(
                 apply_a_mag,
                 rhs_cphf,
@@ -956,10 +1121,15 @@ def giao_shielding(
     d1_gks = d1_ov + d1oo
 
     # Exact FP64 first-order AO Fock matrix F^(1),x_AO
+    retain_k = False
+    if strict_response:
+        timings["cphf_reused_exchange"] = last_u is u_vo
     for fk, wk in k_fits:
         fk.set_k_single(False)
-        k_ov = fk.get_k_right([2.0 * (Cv @ u_vo[x]) for x in range(3)], anti=True)
+        k_ov = last_k if last_u is u_vo else fk.get_k_right([2.0 * (Cv @ u_vo[x]) for x in range(3)], anti=True)
         f1_ao -= (0.5 * wk) * k_ov
+        del k_ov
+    last_u = last_k = None
     if current_mgga:
         f1_ao = f1_ao - fit_j.vxc_current_kernel(0, Co, [2.0 * (Cv @ u_vo[x]) for x in range(3)])
 
@@ -1220,8 +1390,13 @@ def giao_shielding(
                     )
                 _apply_nmr_quad_endpoints(a_min, a_max)
     else:
-        b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
         need_q = want_quad and (do_dyson or do_mros_ring)
+        project = (strict_response and need_q and do_dyson and do_mros and noc > 0 and nv > 0
+                   and tx.fxc_mode == -1 and mr_mode == "log_rpa" and not getattr(tx, "mr_eta", 0.0))
+        if project:
+            b0_j = b1_j = None
+        else:
+            b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
         if do_pgg_deriv:
             res_r = _v7_nmr_response_rks(
                 fit_j,
@@ -1288,6 +1463,7 @@ def giao_shielding(
                 mr_mode_int=mr_mode_int,
                 mr_eta=float(getattr(tx, "mr_eta", 0.0)) if do_mros else 0.0,
                 return_freq_derivs=need_q,
+                projected_c1=c1 if project else None,
             )
             if need_q:
                 p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e, e_omega, de_dw = res_r
@@ -1318,7 +1494,10 @@ def giao_shielding(
             _apply_nmr_quad_endpoints(a_min, a_max)
 
         del b0_j, b1_j
-        l0_ai, l1_ai, l0_ic, l1_ic = fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, gam0, gam1)
+        if project:
+            (l0_ai, l0_ic), (l1_ai, l1_ic) = gam0, gam1
+        else:
+            l0_ai, l1_ai, l0_ic, l1_ic = fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, gam0, gam1)
         del gam0, gam1
 
     # Exact gauge-invariant GIAO 0th- & 1st-order magnetic orbital derivative of F_x^PGG (d^2 K_aux / dB dm)
@@ -1348,13 +1527,9 @@ def giao_shielding(
         for x in range(3):
             l1_ai[x] = l1_ai[x] + 0.5 * (Cv.T @ v_pgg_1[x] - c1_v[x].T @ v_pgg_0)
 
-    # Populate tx.result correlation energies when called in fused response-only mode (after run_scf_only())
-    if (
-        getattr(tx, "result", None) is not None
-        and tx.result.e_tot == tx.result.e_scf
-        and do_dyson
-        and (do_mros or mr_mode == "none")
-    ):
+    # The fused path starts with an SCF-only record. A v10 caller may change
+    # the frequency order between properties; publish only a completed solve.
+    def record_correlation():
         ec_dys = float(out_e[0])
         ec_mr = float(out_e[1])
         tx.result.e_c_dyson = ec_dys
@@ -1362,6 +1537,9 @@ def giao_shielding(
         tx.result.e_c_os_hi = float(out_e[2])
         tx.result.e_c_os_lo = float(out_e[3])
         tx.result.e_tot = tx.e_tot = float(tx.result.e_scf) + ec_dys + c_mr_os_resp * ec_mr
+
+    if not strict_response and tx.result.e_tot == tx.result.e_scf and do_dyson and (do_mros or mr_mode == "none"):
+        record_correlation()
 
     timings["corr_response"] = time.perf_counter() - t0
 
@@ -1437,22 +1615,53 @@ def giao_shielding(
                 xc_kw["omega_hi"], xc_kw["c_mr_os"])
         co_f = np.asfortranarray(Co)
 
-    def fxc_project(mat, co1=None):
+    saved_direction = None
+
+    def fxc_project(mat, co1=None, cx=None):
+        nonlocal saved_direction
         if not dense_v8:
             return None
         norm = float(np.linalg.norm(mat))
         if norm <= 1e-18:
             return None
-        dm = mat / norm
-        dm = np.asfortranarray(0.5 * (dm + dm.T))
         right = co_f if co1 is None else np.asfortranarray(np.column_stack((co_f, *co1)))
         out = np.empty((1 if co1 is None else 7, nocc, nao))
         ready = ctypes.c_int()
-        rc = api.ldft_gto_fxc_project_v8(*args, _ptr(dm), _ptr(right), nocc, int(co1 is not None),
-                                          1.e-6, _ptr(out), ctypes.byref(ready))
-        _check_v7(rc, api, "ldft_gto_fxc_project_v8")
+        common = (_ptr(right), nocc, int(co1 is not None), 1.e-6, _ptr(out), ctypes.byref(ready))
+        # Avoid cancellation in the small difference of two large density
+        # directions. For ill-conditioned sums use the original full density.
+        update = co1 is not None and saved_direction is not None and norm >= .01 * saved_direction[1]
+        def normalized_density():
+            dm = mat / norm
+            return np.asfortranarray(0.5 * (dm + dm.T))
+
+        if not update:
+            dm = normalized_density()
+        if strict_response and tx._on_grid is not None and (co1 is None or update):
+            if update:
+                grid_delta, unrel_norm = saved_direction
+                ratio = unrel_norm / norm
+                source = np.asfortranarray(cx / norm)
+            else:
+                grid_delta = np.empty((len(tx._on_grid.weights), 5))
+                source, ratio = dm, 1.
+            rc = api.ldft_gto_fxc_project_v10(*args, _ptr(source), *common, _ptr(grid_delta), len(grid_delta), ratio)
+            _check_v7(rc, api, "ldft_gto_fxc_project_v10")
+            if ready.value and co1 is None:
+                saved_direction = grid_delta, norm
+            if update:
+                timings["fxc_z_update"] = bool(ready.value)
+                if not ready.value:
+                    dm = normalized_density()
+        if co1 is not None:
+            saved_direction = None
+        if not ready.value:
+            rc = api.ldft_gto_fxc_project_v8(*args, _ptr(dm), *common)
+            _check_v7(rc, api, "ldft_gto_fxc_project_v8")
         if not ready.value:
             return None
+        if shared:
+            timings["fxc_project_giao" if co1 is not None else "fxc_project_ao"] = True
         out *= norm
         return out.swapaxes(1, 2)
 
@@ -1475,9 +1684,6 @@ def giao_shielding(
     def apply_z0(z_arr, inner=False):
         z_mat = z_arr[0]
         cx = Cv @ z_mat
-        dm_z = cx @ Co.T
-        dm_z = dm_z + dm_z.T
-        h_z_co = fit_j.get_j(dm_z) @ Co
         if inner:
             norm = float(np.linalg.norm(z_mat))
             if norm >= 1e-18:
@@ -1485,9 +1691,16 @@ def giao_shielding(
                 out = np.empty_like(dx)
                 rc = api.ldft_gto_fxc_inner_apply_v8(fit_j._h, _ptr(dx), nocc, _ptr(out))
                 _check_v7(rc, api, "ldft_gto_fxc_inner_apply_v8")
-                h_z_co += norm * out
+                h_z_co = norm * out
+            else:
+                h_z_co = np.zeros_like(cx)
+            if inner_mag is not None:
+                return (de * z_mat + 2.0 * (Cv.T @ h_z_co))[None] - window_product(z_arr, True)
         else:
-            h_z_co += fxc_apply_ov_right(z_mat, cx)
+            h_z_co = fxc_apply_ov_right(z_mat, cx)
+        dm_z = cx @ Co.T
+        dm_z = dm_z + dm_z.T
+        h_z_co += fit_j.get_j(dm_z) @ Co
         if has_env_resp:
             h_z_co = h_z_co + env_apply_sym(dm_z) @ Co
         for fk, wk in k_fits:
@@ -1508,13 +1721,19 @@ def giao_shielding(
             rc = api.ldft_gto_fxc_inner_v8(*args, _ptr(co_f), nocc, ctypes.byref(cache))
             _check_v7(rc, api, "ldft_gto_fxc_inner_v8")
         timings["zvec_real_cached"] = bool(cache.value)
-        if cache.value or cphf_single:
+        if cache.value or cphf_single or strict_response:
             z0_fits = [fit_j] + [fk for fk, _ in k_fits if fk is not fit_j]
             try:
-                z0_sol, it_z0 = _cphf_refined(
-                    apply_z0, rhs_z0[None], de, tol, max_cycle, z0_fits,
-                    inner_apply=(lambda z: apply_z0(z, inner=True)) if cache.value else None,
-                )
+                inner = (lambda z: apply_z0(z, inner=True)) if cache.value else None
+                if strict_response:
+                    z0_sol, it_z0 = solve_response(
+                        apply_z0, rhs_z0[None], de, tol, max_cycle, z0_fits if cache.value else (),
+                        stage="zvec_real", timings=timings, inner_apply=inner,
+                    )
+                else:
+                    z0_sol, it_z0 = _cphf_refined(
+                        apply_z0, rhs_z0[None], de, tol, max_cycle, z0_fits, inner_apply=inner,
+                    )
             finally:
                 if cache.value:
                     rc = api.ldft_gto_fxc_inner_v8(*args, None, 0, ctypes.byref(cache))
@@ -1533,7 +1752,7 @@ def giao_shielding(
     # The projected path computes K[d_corr_0] Co together with its derivative;
     # only a full-AO fit needs a separate K[Z0] update to the ground Fock matrix.
     a0_tot = fit_j.get_j(d_corr_0)
-    fx_corr = fxc_project(d_corr_0, c1[:, :, :nocc])
+    fx_corr = fxc_project(d_corr_0, c1[:, :, :nocc], cx_z0)
     if fx_corr is None:
         a0_tot = a0_tot + fxc_apply_sym(d_corr_0) + env_apply_sym(d_corr_0)
     if full:
@@ -1579,7 +1798,10 @@ def giao_shielding(
     # Explicit GIAO derivative of Fock operator applied to D_corr^(0)
     # When the Coulomb fit also supplies exchange, its raw G Co panel gives
     # J^(1)[M0] Co in the same traversal; weighted K-only fits stay separate.
-    project_j = any(fk is fit_j for fk, _ in projected)
+    london_j = fit_x if shared else fit_j
+    project_j = any(fk is london_j for fk, _ in projected)
+    if shared:
+        timings["window_jk_projected"] = project_j
     if project_j:
         a1_known = np.zeros_like(m1_known)
     else:
@@ -1622,14 +1844,19 @@ def giao_shielding(
     # d(Cv^dagger K[M] Co) = Cv.T Yx - Cv1.T Y0. Yx already contains K[M0] Co1;
     # the exchange -wk/2 cancels the 2 and the minus sign in the Z source.
     for fk, wk in projected:
-        fields = fk._k_projected(d_corr_0, dm1=m1_known, co=Co, co1=c1[:, :, :nocc], need_j=fk is fit_j)
+        fields = fk._k_projected(d_corr_0, dm1=m1_known, co=Co, co1=c1[:, :, :nocc], need_j=fk is london_j)
         y0, y1 = fields[:2]
         rhs_z1 += wk * (Cv.T @ y1 - c1_v.swapaxes(1, 2) @ y0)
-        if fk is fit_j:
+        if fk is london_j:
             rhs_z1 -= 2.0 * (Cv.T @ fields[2])
 
     if (k_fits or current_mgga) and nv > 0 and nocc > 0:
-        if k_fits:
+        if strict_response:
+            z1, it_z1 = solve_response(
+                apply_a_mag, rhs_z1, de, tol, max_cycle, [fk for fk, _ in k_fits],
+                stage="zvec_imag", timings=timings, inner_apply=inner_mag,
+            )
+        elif k_fits:
             z1, it_z1 = _cphf_refined(
                 apply_a_mag,
                 rhs_z1,
@@ -1645,6 +1872,9 @@ def giao_shielding(
     else:
         z1 = rhs_z1 / de[None] if (nv > 0 and nocc > 0) else np.zeros((3, nv, nocc), dtype=np.float64)
         it_z1 = 0
+
+    if inner_mag is not None:
+        leases.close()
 
     d_corr_1 = m1_known.copy()
     for x in range(3):
@@ -1665,7 +1895,11 @@ def giao_shielding(
 
     sig_corr = (dia_corr + para_corr) * ppm
     sig_tot = sig_gks + sig_corr
-    fit_j.set_v72_xc(0.0, 0.0, 0)
+    if strict_response:
+        if tx.corr_backend == "none":
+            record_correlation()
+    else:
+        fit_j.set_v72_xc(0.0, 0.0, 0)
     # Restore cached solvent/embedding reaction-field state to converged SCF density dm0
     if embedding is not None and (emb_has_pe or emb_has_polarizer) and getattr(embedding, "_engine", None) is not None:
         embedding.energy_vmat(dm0, is_final=True)
@@ -1690,5 +1924,6 @@ def giao_shielding(
             ec_os_lo=float(out_e[3]),
             used_thc=bool(use_thc_eff),
             timings=timings,
+            **({"giao_origin_bohr": tx._giao_origin.copy()} if strict_response else {}),
         )
     return sig_tot
