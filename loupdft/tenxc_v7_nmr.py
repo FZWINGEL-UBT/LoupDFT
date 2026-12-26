@@ -798,7 +798,11 @@ def giao_shielding(
     tol : float
         Relative residual tolerance for CPHF and Z-vector PCG solvers (default 1e-9).
         For v10 each nonzero direction must meet both an absolute 1e-9
-        threshold and a relative ``min(tol, 1e-9)`` threshold in FP64.
+        threshold and a relative ``min(tol, 1e-9)`` threshold in FP64;
+        with ``v10(fast=True)`` CPHF is certified to ``tol`` (default 1e-5),
+        while Z-vector solves accept a converged inner FP32 PCG to
+        ``max(tol, 1e-4)`` when ``tol >= 1e-5`` (falling back to FP64 on
+        nonconvergence or when ``LOUPDFT_CPHF_F32=0``).
     max_cycle : int
         Maximum PCG iterations for CPHF and Z-vector solvers (default 80).
     return_parts : bool
@@ -831,12 +835,18 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     if tx.unrestricted or tx.mol.spin != 0:
         raise NotImplementedError("Analytic GIAO-TenXCV7 NMR currently supports closed-shell RKS only")
     strict_response = getattr(tx, "_v10", False)
+    v11 = getattr(tx, "_v11", False)
+    fast_mode = bool(getattr(tx, "_fast", False))
+    solver_floor = tol if fast_mode else 1.e-9
+    fast_verify = not (fast_mode and tol >= 1.e-5 and os.environ.get("LOUPDFT_CPHF_F32") != "0")
+    if fast_mode and "LOUPDFT_V7_NMR_F32" not in os.environ:
+        leases.enter_context(_scoped_env({"LOUPDFT_V7_NMR_F32": "1"}))
     if strict_response:
         from .tenxc_v10_solver import solve_response
         from .tenxc_v7 import _resolve_use_thc
 
         tx._validate_v10(reuse=True)
-        if (not correlated or not include_dyson or not include_mros or current_mgga or ralda_mode != 2
+        if ((not correlated and not v11) or not include_dyson or not include_mros or current_mgga or ralda_mode != 2
                 or include_quad_deriv is False or include_pgg_deriv or _resolve_use_thc(use_thc) == "on"
                 or not _use_gpu_corr()):
             raise NotImplementedError("TenXC v10 requires complete native RI GIAO response without current or PGG")
@@ -1034,8 +1044,9 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     for fk, wk in k_fits:
         if not cache_right:
             fk.set_k_right(Co)
-        fk.set_k_single(False)
+        fk.set_k_single(bool(v11 and not correlated and not fast_verify))
         f1_ao -= (0.5 * wk) * fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+        fk.set_k_single(False)
     rhs_cphf = (Cv.T @ s1 @ Co) * eo[None, None, :] - Cv.T @ f1_ao @ Co
     de = ev[:, None] - eo[None, :]
 
@@ -1097,7 +1108,8 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
         if strict_response:
             u_vo, it_cphf = solve_response(
                 apply_a_mag, rhs_cphf, de, tol, max_cycle, [fk for fk, _ in k_fits],
-                stage="cphf", timings=timings, inner_apply=inner_mag,
+                stage="cphf", timings=timings, inner_apply=inner_mag, floor=solver_floor,
+                verify=True if correlated else fast_verify,
             )
         elif k_fits:
             u_vo, it_cphf = _cphf_refined(
@@ -1120,18 +1132,19 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     d1_ov = d1_ov - d1_ov.transpose(0, 2, 1)
     d1_gks = d1_ov + d1oo
 
-    # Exact FP64 first-order AO Fock matrix F^(1),x_AO
+    # Exact FP64 first-order AO Fock matrix F^(1),x_AO (needed only by the correlated response).
     retain_k = False
-    if strict_response:
-        timings["cphf_reused_exchange"] = last_u is u_vo
-    for fk, wk in k_fits:
-        fk.set_k_single(False)
-        k_ov = last_k if last_u is u_vo else fk.get_k_right([2.0 * (Cv @ u_vo[x]) for x in range(3)], anti=True)
-        f1_ao -= (0.5 * wk) * k_ov
-        del k_ov
+    if correlated:
+        if strict_response:
+            timings["cphf_reused_exchange"] = last_u is u_vo
+        for fk, wk in k_fits:
+            fk.set_k_single(False)
+            k_ov = last_k if last_u is u_vo else fk.get_k_right([2.0 * (Cv @ u_vo[x]) for x in range(3)], anti=True)
+            f1_ao -= (0.5 * wk) * k_ov
+            del k_ov
+        if current_mgga:
+            f1_ao = f1_ao - fit_j.vxc_current_kernel(0, Co, [2.0 * (Cv @ u_vo[x]) for x in range(3)])
     last_u = last_k = None
-    if current_mgga:
-        f1_ao = f1_ao - fit_j.vxc_current_kernel(0, Co, [2.0 * (Cv @ u_vo[x]) for x in range(3)])
 
     timings["gks_cphf"] = time.perf_counter() - t0
     timings["cphf_iterations"] = it_cphf
@@ -1727,8 +1740,10 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
                 inner = (lambda z: apply_z0(z, inner=True)) if cache.value else None
                 if strict_response:
                     z0_sol, it_z0 = solve_response(
-                        apply_z0, rhs_z0[None], de, tol, max_cycle, z0_fits if cache.value else (),
-                        stage="zvec_real", timings=timings, inner_apply=inner,
+                        apply_z0, rhs_z0[None], de, max(tol, 1.e-4) if not fast_verify else tol,
+                        max_cycle, z0_fits if cache.value else (),
+                        stage="zvec_real", timings=timings, inner_apply=inner, floor=solver_floor,
+                        verify=fast_verify,
                     )
                 else:
                     z0_sol, it_z0 = _cphf_refined(
@@ -1853,8 +1868,10 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     if (k_fits or current_mgga) and nv > 0 and nocc > 0:
         if strict_response:
             z1, it_z1 = solve_response(
-                apply_a_mag, rhs_z1, de, tol, max_cycle, [fk for fk, _ in k_fits],
-                stage="zvec_imag", timings=timings, inner_apply=inner_mag,
+                apply_a_mag, rhs_z1, de, max(tol, 1.e-4) if not fast_verify else tol,
+                max_cycle, [fk for fk, _ in k_fits],
+                stage="zvec_imag", timings=timings, inner_apply=inner_mag, floor=solver_floor,
+                verify=fast_verify,
             )
         elif k_fits:
             z1, it_z1 = _cphf_refined(
