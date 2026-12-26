@@ -51,13 +51,13 @@ Midway between periodic images of an isolated molecule in vacuum, $\nabla\rho \t
 - **Crystal GIPAW NMR (`System.nmr`):** Supports single-spin (`nspin=1`), closed-shell insulators on GIPAW-enabled NC, US, or PAW (`paw_as_gipaw`) UPF v2 sets. Spin-polarized crystal GIPAW NMR and slab-electrostatics crystal NMR are not built. Recompute any earlier $\Gamma$-containing GIPAW results on species with nonlocal $p$ projectors (the zero-momentum velocity contribution was restored in `ab9f261`, `PLAN.md` §15.7).
 - **QM/MACE coupling (`loupdft.qmml`):** Requires `loupmd` installed separately (lazily imported at runtime, never linked against `libloupdft.so`). `PolarMacePolarizer` refuses `MACE-POLAR-1-S` ($l_{\max}=0$, monopole-only) by default; use `MACE-POLAR-1-M` or `-L`. Because `MACE-POLAR-1` runs in FP32, Mode B NVE SCF convergence must honor the FP32 energy floor (`PolarMacePolarizer.recommended_conv_tol_ha()`).
 
-## TenXC v10: scope and alternatives { #tenxc-v10-scope }
+## TenXC v11 & v10: scope and alternatives { #tenxc-v10-scope }
 
-Use [v10](tenxc.md) for **energies and absolute orbital shieldings** of closed-shell, all-electron molecules in vacuum on one GPU. A charge is allowed if the electron count remains even and the state is closed shell. Neither an explicit mixed basis nor a probe changes these restrictions.
+Use [v11 / v10](tenxc.md) for **absolute orbital shieldings** (`xc="tenxc-v11"` or `xc="tenxc-v10"`) and **correlated energies** (`TenXCV7.v10`) of closed-shell, all-electron molecules in vacuum on one GPU. A charge is allowed if the electron count remains even and the state is closed shell. Neither an explicit mixed basis nor a probe changes these restrictions.
 
 | If you need… | Use or check… |
 | --- | --- |
-| Absolute ¹H | Check uniform `pcSseg-3` against the routine `pcSseg-2` calculation. The [mixed-basis diagnostic](benchmarks.md#mixed-basis-diagnostic) is exploratory and does not establish accuracy for heavy nuclei, relative shifts or other molecules. |
+| Absolute ¹H (especially O–H / N–H) | `xc="tenxc-v11"` halves ¹H MAE vs `v10/pcSseg-2` at ~2× faster runtime (partly via C–H bias cancellation), but uniform `v10/pcSseg-3` remains better on O–H / N–H protons (`0.053` vs `0.088 ppm`) and avoids v11's heavy-site basis-mismatch shifts (such as carbonyl `¹⁷O` and `H₂S/³³S`). |
 | A chemical shift | Supply a consistent reference and consider geometry, environment and averaging. The returned `iso` is a shielding. No shift calibration or Dobson current correction is included. |
 | Open shells, ECPs, solvent, embedding or temperature-dependent Curie terms | Select a compatible [molecular NMR method](guide/nmr.md#supported-functionals-bases-and-backends). These are not v10 options. |
 | Molecular nuclear gradients or periodic forces and stress | See the supported presets below. v10 has neither nuclear gradients (even SCF-only) nor a periodic implementation. |

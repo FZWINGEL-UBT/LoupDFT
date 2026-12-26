@@ -3,8 +3,8 @@
 A GPU-native plane-wave Kohn-Sham DFT engine (one or several GPUs in one node) paired with a native GPU
 molecular Gaussian (GTO) engine, implicit solvation & polarizable QM/MACE coupling, crystal GIPAW /
 molecular GIAO / correlated TenXC / Curie pNMR shielding, and molecular and periodic fifth-rung
-functionals. [TenXC v10](docs/tenxc.md) is an opt-in model for closed-shell molecular energies and
-absolute shieldings, not a replacement for periodic or open-shell methods. C++20 and CUDA, built layer by
+functionals. [TenXC v11 & v10](docs/tenxc.md) are opt-in models for closed-shell molecular absolute shieldings
+and correlated energies, not replacements for periodic or open-shell methods. C++20 and CUDA, built layer by
 layer from the blueprint in `Architecture.md.txt`; every operator was checked against an independent
 oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements, deviations
 from the blueprint and what the oracles taught.
@@ -112,9 +112,11 @@ before relying on it.
   (`pnmr_shielding`), and analytic GPU correlated GIAO-TenXC NMR (`TenXC.giao_shielding(correlated=True)`,
   $\kappa$-regularized SR-MP2, solvated/embedded correlated NMR, and open-shell UKS correlated hyperfine &
   Curie pNMR).
-- **Molecular TenXC v10** (`TenXCV7.v10`): one GPU, all-electron closed shells in vacuum,
-  common Coulomb fit, direct RPA and opposite-spin log rings. [Run water](https://fzwingel-ubt.github.io/LoupDFT/quickstart/#tenxc-v10-water)
-  or [compare the basis choices](https://fzwingel-ubt.github.io/LoupDFT/benchmarks/#tenxc-v10-basis-comparison).
+- **Molecular TenXC v11 & v10** (`xc="tenxc-v11"`, `TenXCV7.v10`): one GPU, all-electron closed shells
+  in vacuum, common Coulomb fit, direct RPA and opposite-spin log rings; `v11` adds two-level GIAO
+  shielding with fast numerics and a shared H-lean grid, and `v10` supports opt-in `fast=True`.
+  [Run water](https://fzwingel-ubt.github.io/LoupDFT/quickstart/#tenxc-v10-water)
+  or [view the NS372 benchmarks](https://fzwingel-ubt.github.io/LoupDFT/benchmarks/#tenxc-v10-basis-comparison).
 - **Molecular and periodic TenXC** (`loupdft.tenxc_v7*`, `System.tenxc_v7`, `TenXC.v6`, legacy `v4`/`v5`):
   - *Molecular `TenXCV7.v8` and `TenXCV7.v8_tm`*: closed- and open-shell energies, correlated
     GIAO for closed shells, and analytic nuclear gradients within the [supported scope](docs/limitations.md).
@@ -229,9 +231,9 @@ pytest directly with `LOUPDFT_LIB` pointing at the library. Tests against Quantu
 ## Use
 
 For a molecule, [install the native CUDA build and basis packages](https://fzwingel-ubt.github.io/LoupDFT/install/#tenxc-v10-setup).
-Call `loupdft.molecular_nmr.shielding(symbols, positions, xc="tenxc-v10", device="native")`
-with positions in Å. This returns the full tensors and isotropic shieldings in ppm. The orbital basis
-defaults to `pcSseg-2` on all atoms. Prefer explicit `basis="pcSseg-3"` for absolute ¹H when feasible.
+Call `loupdft.molecular_nmr.shielding(symbols, positions, xc="tenxc-v11", device="native")`
+for fast two-level absolute shieldings, or `xc="tenxc-v10"` (optionally `fast=True` or `basis="pcSseg-3"`)
+for uniform-basis shieldings and correlated energies (`return_mf=True`), with positions in Å.
 A [per-atom basis list](https://fzwingel-ubt.github.io/LoupDFT/guide/nmr/#mixed-basis-for-protons)
 is opt-in only: putting `pcSseg-3` on H alone changes every site's response and can worsen heavy-site
 errors. There is no automatic switch. `TenXCV7.v10(mol)` keeps the molecule's basis. Plain
@@ -448,7 +450,7 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 The documentation is at <https://fzwingel-ubt.github.io/LoupDFT/>: install and build guides, plane-wave DFT,
 asymmetric slabs, molecular GTO (`NativeRKS`/`NativeUKS`), solvation, polarizable embedding & QM/MACE,
 crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, a dedicated
-[TenXC v10 guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/), multi-GPU & ROCm/HIP,
+[TenXC v11 guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/), multi-GPU & ROCm/HIP,
 verification, benchmarks, limitations, and Python/C API references. Its sources live in `docs/` and build
 with `mkdocs build --strict` (`pip install -r tools/docs/requirements.txt`).
 

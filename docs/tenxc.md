@@ -1,50 +1,85 @@
 ---
-description: TenXC v10 molecular energies and absolute GIAO shieldings — setup, energy model and response convergence.
+description: TenXC v11 two-level GIAO shieldings and TenXC v10 (SignedMid) molecular energies — setup, fast mode, model and NS372 benchmarks.
 ---
 
-# TenXC v10: molecular energies and GIAO shieldings
+# TenXC v11: molecular GIAO shieldings and SignedMid energies
 
-**TenXC v10 (SignedMid)** is an experimental model for closed-shell, all-electron molecules in vacuum on **one GPU**. It computes a correlated energy and its magnetic response. The results are **absolute orbital shieldings**, not chemical shifts; no reference compound, fitted offset or calibration data enter the calculation.
+**TenXC v11** is LoupDFT's closed-shell, all-electron molecular NMR shielding model in vacuum on **one GPU**. It pairs the **SignedMid** energy model (`TenXCV7.v10`) with a two-level basis decomposition, a shared hydrogen-lean radial-preserving grid, single-FP64-polish SCF and native FP32 SIMT correlated contractions. For **energies** or **uniform-basis shieldings** (`pcSseg-2`, opt-in `fast=True`, or `pcSseg-3`), call `xc="tenxc-v10"` or `TenXCV7.v10(mol)`. All shielding outputs are **absolute orbital shieldings** in ppm; no reference compound, fitted offset or calibration data enter the calculation.
 
-[Run water](#run-a-calculation) · [Choose a basis](#choose-an-orbital-basis) · [Inspect convergence](#explicit-molecule-energy-and-residuals) · [Read the model](#energy-model) · [Benchmarks](#nmr-benchmarks)
+[Run water](#run-a-calculation) · [Choose a preset](#choose-an-orbital-basis) · [Two-level v11](#two-level-decomposition) · [Explicit molecule & energy](#explicit-molecule-energy-and-residuals) · [Energy model](#energy-model) · [Benchmarks](#nmr-benchmarks)
 
-## Run a calculation
+## Run a calculation { #run-a-calculation }
 
-[Build for CUDA and install the molecular dependencies](install.md#tenxc-v10-setup). Pass both `xc="tenxc-v10"` and `device="native"` to opt in. This example uses illustrative water coordinates in ångströms, not a benchmark geometry.
+[Build for CUDA and install the molecular dependencies](install.md#tenxc-v10-setup). Pass `device="native"` together with `xc="tenxc-v11"` (or `xc="tenxc-v10"`). This example uses illustrative water coordinates in ångströms, not a benchmark geometry.
 
 ```python
 from loupdft.molecular_nmr import shielding
 
 symbols = ["O", "H", "H"]
 positions = [[0, 0, 0.11], [0, 0.76, -0.47], [0, -0.76, -0.47]]
-sigma, iso = shielding(symbols, positions, xc="tenxc-v10", device="native")
+
+sigma11, iso11 = shielding(symbols, positions, xc="tenxc-v11", device="native")
+sigma2, iso2 = shielding(symbols, positions, xc="tenxc-v10", device="native")
+sigma2f, iso2f = shielding(symbols, positions, xc="tenxc-v10", device="native",
+                           fast=True)
 sigma3, iso3 = shielding(symbols, positions, xc="tenxc-v10", device="native",
                          basis="pcSseg-3")
-print("Tensor shape:", sigma.shape)
-print("pcSseg-2 (ppm):", iso)
-print("pcSseg-3 (ppm):", iso3)
+
+print("Tensor shape:", sigma11.shape)
+print("v11 (ppm):", iso11)
+print("v10 pcSseg-2 (ppm):", iso2)
+print("v10 pcSseg-2 fast (ppm):", iso2f)
+print("v10 pcSseg-3 (ppm):", iso3)
 ```
 
-Expect `(3, 3, 3)` and approximately `[341.952, 30.815, 30.815]` and `[340.201, 30.660, 30.660]` ppm, respectively. `sigma[i]` is the tensor at atom `i` (uniform-field axis first, magnetic-dipole axis second). `iso[i]` is its trace divided by three. The two hydrogens are symmetry equivalent, but the result retains **one entry per atom**, in input order.
+Expect shape `(3, 3, 3)` and approximately:
 
-## Choose an orbital basis
+- **v11:** `[342.942, 30.639, 30.639]` ppm
+- **v10 (`pcSseg-2`):** `[341.952, 30.815, 30.815]` ppm
+- **v10 (`pcSseg-2`, `fast=True`):** `[341.938, 30.817, 30.817]` ppm
+- **v10 (`pcSseg-3`):** `[340.201, 30.660, 30.660]` ppm
 
-| Goal | `basis` in `shielding` | Interpretation |
+`sigma[i]` is the tensor at atom `i` (uniform-field axis first, magnetic-dipole axis second). `iso[i]` is its trace divided by three. Symmetry-equivalent atoms retain **one entry per atom**, in input order.
+
+## Choose a preset and orbital basis { #choose-an-orbital-basis }
+
+| Goal | Call to `shielding(..., device="native")` | Interpretation |
 | --- | --- | --- |
-| Routine calculation | Omit it: `pcSseg-2` on every atom | Smaller uniform orbital space. |
-| Absolute ¹H shieldings | `"pcSseg-3"` on every atom | Prefer this if resources permit. Proton errors were smaller on average, not necessarily at every site. |
-| Explore a smaller calculation for ¹H only | [One basis name per atom](guide/nmr.md#mixed-basis-for-protons) | Assign `pcSseg-3` to H and `pcSseg-2` elsewhere **explicitly**. All sites respond to that change. |
+| Best speed / accuracy balance (all nuclei + ¹H) | `xc="tenxc-v11"` | Two-level basis (`pcSseg-3`/`pcSseg-1` on H, `pcSseg-2` on heavy atoms) with fast numerics and shared H-lean grid. ~2× faster than default `v10/pcSseg-2` and ~5.3× faster than `v10/pcSseg-3`. |
+| Fastest uniform-basis shielding | `xc="tenxc-v10", fast=True` | Uniform `pcSseg-2` with relaxed grid, quadrature, SCF and FP32 correlated contractions; near default PBE0 wall time (max shift `0.365 ppm` heavy / `0.006 ppm` ¹H vs tight `v10/pcSseg-2`). |
+| Tight uniform-basis reference | `xc="tenxc-v10"` (default `pcSseg-2`) or `basis="pcSseg-3"` | Strict FP64 certification (`tol=1e-9`), grid level 3, 16 frequencies. Prefer uniform `pcSseg-3` for absolute O–H and N–H proton shieldings when resources permit. |
+| Exploratory coupled mixed basis (v10) | `xc="tenxc-v10"`, [one basis name per atom](guide/nmr.md#mixed-basis-for-protons) | Assign `pcSseg-3` to H and `pcSseg-2` elsewhere explicitly in one coupled calculation. |
 
-Neither hydrogen nor an isotope label triggers a switch. Keep the **auxiliary** basis fixed when comparing orbital bases: `def2-universal-jkfit` is the default, without automatic substitution. `auxbasis="etb"` explicitly builds an even-tempered fit from the orbital basis.
+On `xc="tenxc-v10"`, neither hydrogen nor an isotope label triggers an automatic basis switch. Keep the **auxiliary** basis fixed when comparing orbital bases: `def2-universal-jkfit` is the default, without automatic substitution. `auxbasis="etb"` explicitly builds an even-tempered fit from the orbital basis. On `xc="tenxc-v11"`, the orbital bases are fixed by the two-level preset (`basis` must be omitted or `"pcSseg-2"`).
 
-!!! warning "Do not splice together results from different bases"
-    A mixed basis describes a single coupled molecule. It can worsen even a heavy atom whose local basis was left unchanged. See the [uniform-basis comparison and separate eight-molecule diagnostic](benchmarks.md#tenxc-v10-basis-comparison) before choosing it. Neither comparison measures agreement with experimental shifts.
+!!! warning "Do not splice together results from different single-level bases"
+    A single-level mixed basis describes one coupled molecule and can worsen even a heavy atom whose local basis was left unchanged. See the [full NS372 benchmark and separate eight-molecule diagnostic](benchmarks.md#tenxc-v10-basis-comparison) before choosing it. Neither comparison measures agreement with experimental chemical shifts.
 
 For charge, custom probes, keeping the converged calculation open and incompatible options, see the [Python API](reference/api.md#tenxc-v10-options).
 
-## Explicit molecule, energy and residuals
+## Two-level decomposition (TenXC v11) { #two-level-decomposition }
 
-`TenXCV7.v10(mol)` always uses the supplied PySCF molecule and its existing basis, including custom contractions. Here `pcSseg-3` is selected when constructing the molecule:
+For every nucleus alike, TenXC v11 combines two levels built on the unmodified SignedMid energy model:
+
+$$
+\boldsymbol{\sigma}^{\mathrm{v11}}
+  = \boldsymbol{\sigma}^{\mathrm{GKS}}\!\left[\mathrm{H: pcSseg\text{-}3},\ \mathrm{heavy: pcSseg\text{-}2}\right]
+  + \boldsymbol{\sigma}^{\mathrm{corr}}\!\left[\mathrm{H: pcSseg\text{-}1},\ \mathrm{heavy: pcSseg\text{-}2}\right].
+$$
+
+- **Correlation level (`small`):** runs SCF and full correlated response (including orbital relaxation) with `pcSseg-1` on H and `pcSseg-2` on heavy atoms. Its occupied orbitals are projected onto the large basis (`transfer_density`) to warm-start the mean-field level.
+- **Mean-field level (`large`):** runs GKS SCF and uncorrelated magnetic CPHF with `pcSseg-3` on H and `pcSseg-2` on heavy atoms, reusing the centred grid built on the small level. Molecules without hydrogen collapse automatically to a single level (`pcSseg-2`).
+- **Shared hydrogen-lean radial-preserving grid:** uses `(18, 74)` radial/angular shells on H, `(30, 86)` on $Z \le 10$ and `(40, 86)` on $Z > 10$ with `nwchem_prune` and no coarse grid (`2.3×` fewer points than PySCF level 1 while keeping full level-1 radial resolution on heavy atoms).
+
+**Scope and caveats.** The two-level bases are an empirical choice, not a converged basis-set limit:
+
+- On hydrogen, both $\boldsymbol{\sigma}^{\mathrm{GKS}}$ and $\boldsymbol{\sigma}^{\mathrm{corr}}$ depend on the basis; part of v11's ¹H improvement comes from bias cancellation on C–H bonds (`+0.020 ppm` mean, `0.058 ppm` SD). On O–H / N–H and other non-C–H protons, uniform `v10/pcSseg-3` (`0.053 ppm` MAE) remains more accurate than `v11` (`0.088 ppm` MAE).
+- Individual heavy-atom sites can shift relative to `v10/pcSseg-2` (largest NS372 regressions: carbonyl `¹⁷O` in acetone `+4.80 → +9.85 ppm` and acetaldehyde `+3.36 → +7.13 ppm`, and `H₂S/³³S` `-0.64 → +4.03 ppm`).
+- `xc="tenxc-v11"` returns shieldings only (`return_mf=True` is not supported because two levels are run); use `TenXCV7.v10(mol)` for single-point correlated energies or custom orbital bases, or `loupdft.tenxc_v11.two_level_shielding(mol_large, mol_small)` for custom two-level PySCF molecules.
+
+## Explicit molecule, energy and residuals { #explicit-molecule-energy-and-residuals }
+
+`TenXCV7.v10(mol)` evaluates the SignedMid energy model on any closed-shell all-electron PySCF molecule and keeps its basis, including custom contractions. Pass `fast=True` to opt into the relaxed shielding numerics.
 
 ```python
 from pyscf import gto
@@ -70,13 +105,13 @@ with TenXCV7.v10(mol, auxbasis="def2-universal-jkfit", grid_level=3,
 
 `sigma` contains **absolute orbital shieldings**, not chemical shifts. Its axes are site, uniform field and magnetic dipole. Sites default to nuclei. For other sites, pass `probes=MagneticProbes(centres, zeta)` from `loupdft.tenxc_v9_magnetic`: centres in the original frame in bohr, exponents in bohr⁻² (zero for a point). The London origin is the mean nuclear position, reported in `parts["giao_origin_bohr"]`; the input molecule is not moved. Compare totals, not the separately origin-dependent diamagnetic and paramagnetic terms.
 
-## Energy model
+## Energy model { #energy-model }
 
-The self-consistent orbitals are stationary for the generalized Kohn–Sham (GKS) reference energy, not the final correlated energy. Two frequency integrals supply the nonlocal correlation. Their derivatives enter the shielding both directly and through orbital relaxation (the Z-vector equations).
+Both TenXC v10 and TenXC v11 share the **SignedMid** energy model. The self-consistent orbitals are stationary for the generalized Kohn–Sham (GKS) reference energy, not the final correlated energy. Two frequency integrals supply the nonlocal correlation. Their derivatives enter the shielding both directly and through orbital relaxation (the Z-vector equations).
 
 ### Exchange window and correlation
 
-Instead of separate exchange fits and a long-range exchange kernel, v10 uses **one Coulomb-metric RI fit**, a signed exchange window and long-range direct RPA. For inverse ranges $L=0.45$, $H=2.60$, $f=H/\sqrt{2}$ and $x=(L^{-2}+f^{-2})^{-1/2}$ in bohr⁻¹, the exchange energy is
+Instead of separate exchange fits and a long-range exchange kernel, the model uses **one Coulomb-metric RI fit**, a signed exchange window and long-range direct RPA. For inverse ranges $L=0.45$, $H=2.60$, $f=H/\sqrt{2}$ and $x=(L^{-2}+f^{-2})^{-1/2}$ in bohr⁻¹, the exchange energy is
 
 $$
 E_x=K+(1-a)(K_x-K_f+X_x-X_f).
@@ -112,39 +147,43 @@ $$
 
 where $u=\tau-\tau_W$, $v=\tau_{\rm gas}+\tau_W$, $\tau_W=|\nabla n|^2/(8n)$ and $\tau_{\rm gas}=3(3\pi^2)^{2/3}n^{5/3}/10$. The first factor remains **signed**, avoiding a derivative jump at zero. Only the added term switches off for a single real orbital. Uniform-density cancellation holds for the gas approximations, not an exact continuum response. This model was selected using molecular diagnostics, not by calibrating shifts.
 
-## Convergence and limits
+## Convergence and limits { #convergence-and-limits }
 
-- SCF checks the energy change (`conv_tol`, Ha) and largest absolute element of $FDS-SDF$ (`conv_tol_grad`). After these pass, a fresh FP64 Fock build must pass again and satisfy $4\|C_v^T F C_o\|_F<\mathtt{conv\_tol\_grad}$ for the occupied and virtual orbitals. This checks stationarity of the reference, not of the post-SCF energy. `single_switch=None` disables the early mixed-precision SCF stage.
-- The full GIAO response includes the moving frequency endpoints, three magnetic CPHF directions, one real Z vector and three imaginary Z directions. `max_cycle` on `giao_shielding` is a separate budget **per solve**, including restarts and backtracking. Mixed precision and cached products can help form corrections. The full FP64 operator, including the numerical XC action, certifies each nonzero right-hand side: $\|b-Au\|_2<10^{-9}$ and $\|b-Au\|_2/\|b\|_2<\min(\mathtt{tol},10^{-9})$. A zero source needs no relative test. Stalling or exhaustion raises an error.
-- These residuals **do not bound errors in ppm**. Check orbital gaps, basis, grid and frequency convergence. The kinetic-energy density has no Dobson current correction; London centring does not establish exact local current-gauge invariance.
-- Use native uncompressed RI and the complete correlated response. No open shells, effective core potentials, external grids, solvent, embedding, tensor hypercontraction, nuclear gradients (including SCF-only), periodic forces or stress are provided by this preset.
+- **Strict `v10` (`fast=False`):** SCF checks the energy change (`conv_tol`, Ha) and largest absolute element of $FDS-SDF$ (`conv_tol_grad`). After these pass, a fresh FP64 Fock build must pass again and satisfy $4\|C_v^T F C_o\|_F<\mathtt{conv\_tol\_grad}$ for the occupied and virtual orbitals. This checks stationarity of the reference, not of the post-SCF energy. `single_switch=None` disables the early mixed-precision SCF stage. The full GIAO response certifies each nonzero right-hand side against the unmodified FP64 operator: $\|b-Au\|_2<10^{-9}$ and $\|b-Au\|_2/\|b\|_2<\min(\mathtt{tol},10^{-9})$. Stalling or exhaustion raises an error.
+- **Fast shielding mode (`v10(..., fast=True)` and `v11`):** relaxes numerical settings without changing the energy model: `grid_level=1` (shared H-lean grid on `v11`), `nomega=10`, SCF tolerances `1e-6` Ha / `1e-4` with occupied-only `eigh` before convergence and a single FP64 Fock polish + extra DIIS step, arena-guarded native 24-bit FP32 SIMT correlated contractions (`LOUPDFT_V7_NMR_F32=0` forces FP64), CPHF to `1e-5` (certified in FP64 on correlated runs; converged inner FP32 PCG with FP64 fallback on uncorrelated `v11` large level), and converged inner FP32 Z-vector solves to `1e-4` (falling back to full FP64 certification if inner PCG fails to meet `tol`, or when `tol < 1e-5` or `LOUPDFT_CPHF_F32=0`). On `v10`, leave `grid_level` and `conv_tol` at their defaults on `shielding` (override via `scf_options`).
+- `max_cycle` on `giao_shielding` is a separate budget **per solve**, including restarts and backtracking. Residual tolerances **do not bound errors in ppm**. Check orbital gaps, basis, grid and frequency convergence. The kinetic-energy density has no Dobson current correction; London centring does not establish exact local current-gauge invariance.
+- Both v10 and v11 require native uncompressed RI, closed-shell all-electron molecules in vacuum on **one GPU**. No open shells, effective core potentials, external grids, solvent, embedding, tensor hypercontraction, nuclear gradients (including SCF-only), periodic forces or stress are provided by these presets.
 
 [Verification and troubleshooting](verification.md#tenxc-v10-verification) · [Scope and alternatives](limitations.md#tenxc-v10-scope)
 
 ## NMR benchmarks { #nmr-benchmarks }
 
-### Uniform bases (NS372: 117 molecules, 372 sites)
+### Full NS372 panel (117 molecules, 372 sites)
 
-| Method | Basis | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
+| Method | Basis / Mode | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native PBE0 | `pcSseg-2` | 0.150 | 25.286 | 16.907 | 3.0664 | 28.923 |
-| Native PBE0 | `pcSseg-3` | 0.195 | 25.772 | 17.247 | 3.2274 | 71.438* |
-| TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 77.968 |
-| TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.730 |
+| Native PBE0 | `pcSseg-2` (default) | 0.150 | 25.286 | 16.907 | 3.0664 | 28.57 |
+| Native PBE0 | `pcSseg-2` (`grid=1, tol=1e-6`) | 0.150 | 25.285 | 16.907 | 3.0665 | 22.85 |
+| Native PBE0 | `pcSseg-3` | 0.195 | 25.772 | 17.247 | 3.2274 | 71.44* |
+| TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 76.07 |
+| **TenXC v10** | **`pcSseg-2` (`fast=True`)** | **0.135** | **3.189** | **2.171** | **0.6066** | **30.60** |
+| **TenXC v11** | **Two-level + H-lean grid** | **0.067** | **3.230** | **2.176** | **0.4754** | **37.89** |
+| TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.73† |
 
-**Timing.** Unmarked times are summed whole-call estimates on one **RTX 4000 Ada**. PBE0/`pcSseg-2` used a separate matched-protocol run, not a same-process timing pair with TenXC v10.
+**Timing.** Unmarked rows were measured in a single same-process mirrored run (forward and reverse orders after warm-up, default production environment) on one exclusive **RTX 4000 Ada**. Relative to default PBE0/`pcSseg-2` (`28.57 s`), `v10 fast=True` is **1.07×** and `v11` is **1.33×**; relative to matched-settings PBE0 (`22.85 s`), `v10 fast=True` is **1.34×** and `v11` is **1.66×**.
 
-\* PBE0/`pcSseg-3` took **71.438 s** on one **RTX A4000** with exclusive use. All timings average mirrored forward and reverse orders after warm-up. **Do not compute speed ratios across the two GPUs.**
+\* Separate exclusive **RTX A4000** run (`71.438 s`). **Do not compute speed ratios across the two GPUs.**  
+† Separate exclusive **RTX 4000 Ada** run (`201.730 s`; `v10/pcSseg-2` took `77.968 s` on that build).
 
-All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` errors include basis mismatch. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes.
+All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` and `v11` errors include basis mismatch. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. On the **97 non-development molecules** (314 sites), S13 is **0.4635%** for `v11` vs **0.6000%** for `v10/pcSseg-2`, **0.6014%** for `v10/pcSseg-2 (fast=True)` and **0.4738%** for `v10/pcSseg-3`.
 
-**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs for `pcSseg-2` and `pcSseg-3`, respectively, were **0.0953 ppm** and **0.0950 ppm** for PBE0, and **0.0807 ppm** and **0.0387 ppm** for TenXC v10.
+**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs were **0.0953 / 0.0950 ppm** for PBE0 (`pcSseg-2` / `pcSseg-3`), **0.0807 / 0.0813 / 0.0387 ppm** for TenXC v10 (`pcSseg-2` / `pcSseg-2 fast` / `pcSseg-3`), and **0.0514 ppm** for **TenXC v11**. Splitting all 124 ¹H sites by bonding environment: on **C–H** (70 sites) `v11` achieves `0.0507 ppm` MAE (`+0.020 ppm` bias, `0.058 ppm` SD) vs `v10/pcSseg-2` `0.0998` and `v10/pcSseg-3` `0.0454 ppm`; on **other H** (54 sites, O–H / N–H / etc.) `v11` reaches `0.0881 ppm` MAE vs `v10/pcSseg-2` `0.1797` and `v10/pcSseg-3` `0.0531 ppm`.
 
-**Settings.** All rows used `def2-universal-jkfit`, main grid level 3, SCF tolerances `1e-10`/`1e-7`, centroid GIAO and no fitted offsets. TenXC v10 used coarse/Dyson grids 0/1, frozen core, 16 frequencies and response `tol=1e-9`.
+**Settings.** All rows used `def2-universal-jkfit`, centroid GIAO and no fitted offsets. Strict rows used grid level 3, SCF `1e-10`/`1e-7`, `nomega=16`, `tol=1e-9`; `v10 (fast=True)` and `v11` used the fast settings above (max `v10 fast` vs strict shift: `0.006 ppm` ¹H, `0.365 ppm` heavy on `PN/³¹P`; max `v11` H-lean grid vs level-1 shift: `0.013 ppm` ¹H, `0.750 ppm` heavy on `CH₃COCH₃/¹⁷O`).
 
-### Mixed basis diagnostic (8 reused development molecules)
+### Mixed basis diagnostic (TenXC v10 only, 8 reused development molecules)
 
-This exploratory **TenXC v10 only** comparison covers 9 ¹H and 14 non-H sites, not the full 117-molecule panel.
+This exploratory **single-level TenXC v10** comparison covers 9 ¹H and 14 non-H sites, not the full 117-molecule panel.
 
 | Orbital basis | ¹H MAE (ppm) | Non-H MAE (ppm) | Summed time (s) |
 | --- | ---: | ---: | ---: |
@@ -152,10 +191,10 @@ This exploratory **TenXC v10 only** comparison covers 9 ¹H and 14 non-H sites, 
 | `pcSseg-3` on H, `pcSseg-2` elsewhere | 0.05422 | 3.637 | 4.076 |
 | Uniform `pcSseg-3` | 0.03650 | 3.170 | 6.595 |
 
-Assigning `pcSseg-3` to hydrogen alters the coupled molecular response and increased non-H MAE (sulfur in H₂S worsened and phosphorus in HCP remained problematic). Times cover fresh PySCF `gto.M` construction with an element-to-basis mapping, SCF and native NMR on one RTX 4000 Ada (averaging both mirrored orders after warm-up); they do **not** time `shielding`'s high-level loader or predict full-panel throughput.
+Assigning `pcSseg-3` to hydrogen in a single coupled calculation alters the whole molecular response and increased non-H MAE (sulfur in H₂S worsened and phosphorus in HCP remained problematic). Times cover fresh PySCF `gto.M` construction with an element-to-basis mapping, SCF and native NMR on one RTX 4000 Ada (averaging both mirrored orders after warm-up); they do **not** time `shielding`'s high-level loader or predict full-panel throughput.
 
 **Protocol and attribution.** Derived aggregate metrics against GIAO-CCSD(T)/`pcSseg-3` from Schattenberg & Kaupp ([article](https://doi.org/10.1021/acs.jctc.1c00919), [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)); no raw SI data are reproduced. The 117-molecule panel includes 20 development molecules (not blind validation), and these absolute shielding errors against calculated references are not experimental chemical-shift claims. See the [full protocol and attribution](benchmarks.md#ns372-protocol).
 
-## Sources
+## Sources { #sources }
 
-The exchange window, scalar screening and signed subtraction define this model. See [Literature & Citations](reference/papers.md#tenxc-v10-sources) for the underlying range separation, gas models, RPA, kinetic-density weighting, GIAOs and shielding basis sets.
+The exchange window, scalar screening, signed subtraction and two-level basis decomposition define v10 and v11. See [Literature & Citations](reference/papers.md#tenxc-v10-sources) for the underlying range separation, gas models, RPA, kinetic-density weighting, GIAOs and shielding basis sets.

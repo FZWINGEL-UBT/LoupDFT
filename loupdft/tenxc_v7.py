@@ -1100,19 +1100,23 @@ _V10_F = 2.6 / np.sqrt(2.0)
 _V10_X = (0.45**-2 + _V10_F**-2)**-0.5
 
 
-def _v10_contact_beta():
+def _window_contact_beta(a_sr, x_lo, omega_lo, omega_hi):
     # Spin-paired local-field ansatz inspired by PGG (PRL 76, 1212, 1996);
     # project 1 - a(q)/2 on the MR Coulomb potential at r12=0. Not a PGG
-    # kernel. a(q)=1-.5*(g_f-g_x), g_s=exp(-q^2/(4*s^2)); the radial
+    # kernel. a(q)=1-(1-a_sr)*(g_f-g_x), g_s=exp(-q^2/(4*s^2)); the radial
     # Coulomb weight cancels q^2. The external OS vertices stay bare.
-    # Midrange half-and-half (Becke, JCP 98, 1372 (1993)); as in the
-    # parent, restore full exact exchange at contact and at long range.
     def overlap(u, v):
         return (u**-2 + v**-2)**-0.5
 
-    area = (overlap(2.6, _V10_F) - overlap(2.6, _V10_X)
-            - overlap(0.45, _V10_F) + overlap(0.45, _V10_X))
-    return float(0.5 + 0.25 * area / (2.6 - 0.45))
+    f = omega_hi / np.sqrt(2.0)
+    x = overlap(x_lo, f)
+    area = (overlap(omega_hi, f) - overlap(omega_hi, x)
+            - overlap(omega_lo, f) + overlap(omega_lo, x))
+    return float(0.5 + 0.5 * (1.0 - a_sr) * area / (omega_hi - omega_lo))
+
+
+def _v10_contact_beta():
+    return _window_contact_beta(0.5, 0.45, 0.45, 2.60)
 
 
 _V10 = dict(a_sr=0.5, omega_x=_V10_X, delta_srx=-0.5, omega_f=_V10_F,
@@ -1121,6 +1125,10 @@ _V10 = dict(a_sr=0.5, omega_x=_V10_X, delta_srx=-0.5, omega_f=_V10_F,
             lr_compress=0., exchange_residual_tol=None, use_thc="off", for_response=True,
             # -1 enables FP32 in standalone RI but maps to FP64 in NMR.
             unrestricted=False, solvent=None, embedding=None, ozaki_slices=0)
+# Opt-in relaxed numerics for shieldings (v10(mol, fast=True)); the model is unchanged.
+_V10_FAST = dict(grid_level=1, nomega=10, conv_tol=1e-6, conv_tol_grad=1e-4)
+_V10_FAST_TOL = 1e-5
+
 
 
 class TenXCV7:
@@ -1195,6 +1203,10 @@ class TenXCV7:
             raise ValueError(f"srx_fit_mode must be 'direct', 'dense' or 'common', got {srx_fit_mode!r}")
         self.srx_fit_mode = srx_mode
         self._v10 = srx_mode == "common"
+        self._fast = False  # set by v10(fast=True)/v11: relaxed SCF polish, FP32 correlation, response tol
+        self._v11 = False  # set by tenxc_v11: allows mean-field-only response
+        self._shared_grids = None  # internal v11 hook: reuse an already-centred SCF grid across levels
+        self._grid_builder = None  # internal v11 hook: custom centred grid builder
         self._validate_sigma2_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
@@ -1409,7 +1421,7 @@ class TenXCV7:
         return cls.v8(mol, mr_eta=mr_eta, **kwargs)
 
     @classmethod
-    def v10(cls, mol, **kwargs) -> TenXCV7:
+    def v10(cls, mol, *, fast=False, **kwargs) -> TenXCV7:
         """TenXC v10: closed-shell all-electron energies and correlated GIAO shieldings.
 
         Uses the supplied PySCF molecule and orbital basis as-is on one GPU.
@@ -1420,10 +1432,19 @@ class TenXCV7:
         Use a context manager and read results before closing. Rebuild and rerun
         SCF after changing the molecule, auxiliary basis or grid levels.
         See ``docs/tenxc.md`` for the energy model and response tolerances.
+
+        ``fast=True`` relaxes the numerics for shieldings, not the model: grid
+        level 1, 10 frequencies, SCF 1e-6 Ha / 1e-4 (single FP64 polish + extra
+        DIIS step without the second stationarity recheck), FP32 correlated
+        contractions, CPHF certified to 1e-5, and inner FP32 Z solves to 1e-4
+        (falling back to FP64 certification if inner PCG does not converge).
+        Explicit keywords win.
         """
         if "srx_fit_mode" in kwargs:
             raise ValueError("TenXC v10 requires its common Coulomb fit")
-        return cls(mol, **(_V10 | kwargs))
+        tx = cls(mol, **(_V10 | (_V10_FAST if fast else {}) | kwargs))
+        tx._fast = bool(fast)
+        return tx
 
     def _v10_grid_spec(self):
         return self.grid_level, self.coarse_grid_level, self.dyson_grid_level, self.auxbasis
@@ -2542,7 +2563,24 @@ class TenXCV7:
         grid_ex: concurrent.futures.ThreadPoolExecutor | None = None
         self._grid_t0 = time.perf_counter()
 
-        if overlap_grids:
+        def _make_grid(m, lvl):
+            if self._grid_builder is not None and lvl == int(self.grid_level):
+                return self._grid_builder(m)
+            return _build_pyscf_grids(m, lvl)
+
+        if self._shared_grids is not None:
+            if overlap_core:
+                grid_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="tenxc_v7_grid")
+                self._grid_executor = grid_ex
+                core = grid_ex.submit(self._one_electron, mol.copy())
+            self._scf_grids_val = self._shared_grids
+            self._coarse_grids = None
+            self._dyson_grids_val = self._shared_grids
+            self._dyson_pts_val = _pack_dyson_pts(self._shared_grids)
+            self._build_timings["t_grids"] = 0.0
+            self._build_timings["t_grids_cpu"] = 0.0
+            overlap_grids = False
+        elif overlap_grids:
             # Order coarse -> scf -> dyson sequentially on a single background worker thread so
             # PySCF's OpenMP grid builder never oversubscribes cores against a second grid thread
             # or fit_j/fit_x/init_guess_by_minao (eliminates 2x52-thread contention during build/SCF).
@@ -2561,13 +2599,13 @@ class TenXCV7:
             if overlap_core:
                 self._grid_executor = grid_ex
                 core = grid_ex.submit(self._one_electron, mol.copy())
-            futs = {lvl: grid_ex.submit(_build_pyscf_grids, mol, lvl) for lvl in need_levels}
+            futs = {lvl: grid_ex.submit(_make_grid, mol, lvl) for lvl in need_levels}
             scf_fut = futs[int(self.grid_level)]
             coarse_fut = futs[int(self.coarse_grid_level)] if want_coarse else None
             dyson_fut = futs[int(self.dyson_grid_level)]
         else:
             tg0 = time.perf_counter()
-            scf_g = _build_pyscf_grids(mol, self.grid_level)
+            scf_g = _make_grid(mol, self.grid_level)
             coarse_g = (
                 _build_pyscf_grids(mol, self.coarse_grid_level)
                 if (want_coarse and scf_g.weights.size >= 40000)
@@ -2611,6 +2649,9 @@ class TenXCV7:
                 grid_ex.shutdown(wait=True)
             raise
 
+        if not overlap_grids and grid_ex is not None:
+            grid_ex.shutdown(wait=False)
+            self._grid_executor = None
         if overlap_grids and grid_ex is not None:
             t_gw0 = time.perf_counter()
             if defer_fine_grids and coarse_fut is not None:
@@ -2645,7 +2686,8 @@ class TenXCV7:
         self._t_build = time.perf_counter() - t0
         return self
 
-    def _eigh(self, f: np.ndarray):
+    def _eigh(self, f: np.ndarray, nocc: int | None = None):
+        """Orbital energies and coefficients; ``nocc`` permits returning only that many lowest pairs."""
         f_sym = 0.5 * (f + f.T)
         if self.mol.nao >= 500 and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0":
             e, c = self.fit_j.eigh(f_sym, self._ovlp)
@@ -2654,7 +2696,8 @@ class TenXCV7:
 
         if self._orth_inv is not None:
             f_orth = self._orth_inv @ f_sym @ self._orth_inv.T
-            e, u = eigh(0.5 * (f_orth + f_orth.T))
+            part = {} if nocc is None else dict(subset_by_index=[0, nocc - 1], driver="evr")
+            e, u = eigh(0.5 * (f_orth + f_orth.T), **part)
             c = self._orth_inv.T @ u
             return np.asarray(e, dtype=np.float64), np.asarray(c, dtype=np.float64)
         e, c = eigh(f_sym, self._ovlp)
@@ -3105,7 +3148,9 @@ class TenXCV7:
                 self._scf_profile["t_init"] = time.perf_counter() - t_init0
                 f0, _, _, _ = self._fock_rks(co0)
                 t_e0 = time.perf_counter()
-                eps, c = self._eigh(f0)
+                # Before convergence the fast path needs only occupied orbitals, unless a level shift is applied.
+                part = nocc if self._fast and 0 < nocc < nao and not self.level_shift > 0. else None
+                eps, c = self._eigh(f0, part)
                 self._scf_profile["t_eigh"] += time.perf_counter() - t_e0
 
                 diis_f: list[np.ndarray] = []
@@ -3116,14 +3161,19 @@ class TenXCV7:
                 fp32_fine_iters = 0
                 prev_fp32_gmax = np.inf
                 exact_thr = max(self.conv_tol_grad, 2.0e-5)
+                polish1 = self._fast and self._v10
                 eff_single_switch = (
-                    min(self.single_switch, 2.5 * self.conv_tol_grad)
-                    if (
-                        self.single_switch is not None
-                        and self.single_switch <= 2.0e-4
-                        and self.conv_tol_grad >= 1.0e-6
+                    min(self.single_switch, self.conv_tol_grad)
+                    if (polish1 and self.single_switch is not None)
+                    else (
+                        min(self.single_switch, 2.5 * self.conv_tol_grad)
+                        if (
+                            self.single_switch is not None
+                            and self.single_switch <= 2.0e-4
+                            and self.conv_tol_grad >= 1.0e-6
+                        )
+                        else self.single_switch
                     )
-                    else self.single_switch
                 )
 
                 for it in range(1, self.max_cycle + 1):
@@ -3189,6 +3239,7 @@ class TenXCV7:
                     if (
                         (exact_now or ref_build_now)
                         and (not self._v10)
+                        and (not self._fast)
                         and (not self.for_response)
                         and e_prev is None
                         and gmax < self.conv_tol_grad
@@ -3207,7 +3258,11 @@ class TenXCV7:
                         (exact_now or ref_build_now or tight_delta_ok) and e_prev is not None
                         and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad
                     )
-                    if self._v10:
+                    if polish1 and not stationary and (exact_now or ref_build_now) and e_prev is None and gmax < self.conv_tol_grad:
+                        # Fast mode: FP32 already converged below conv_tol_grad; one exact FP64 Fock
+                        # build confirming gmax < conv_tol_grad plus the extra DIIS step below suffices.
+                        stationary = True
+                    if self._v10 and not self._fast:
                         # Recheck the nominal AO + energy test after a DIIS
                         # update and a fresh FP64 F[D]. Under a real RKS
                         # occupied-virtual rotation dE/dtheta_ai=4 Cv^T F Co;
@@ -3217,6 +3272,11 @@ class TenXCV7:
                         if stationary:
                             vo = c[:, nocc:].T @ (f @ co)
                             stationary = 4.0 * np.linalg.norm(vo) < self.conv_tol_grad
+                    if stationary and self._fast:
+                        # One more DIIS step replaces the canonicalization below: same cost, and the
+                        # density error left by the loose gradient limit drops again.
+                        diis_f, diis_e = [*diis_f, f][-8:], [*diis_e, err][-8:]
+                        eps, c = self._eigh(_pulay_diis_rks(diis_f, diis_e))
                     if stationary or var_cert_ok:
                         if var_cert_ok:
                             # Update orbitals & eigenvalues from the exact FP64 Fock matrix (zero extra Fock build)
@@ -3282,7 +3342,8 @@ class TenXCV7:
                     self._scf_profile["t_diis"] += time.perf_counter() - t_d1
 
                     t_e1 = time.perf_counter()
-                    eps, c = self._eigh(f_diis)
+                    # The shift above starts after cycle 25 and needs the virtual orbitals of cycle 25.
+                    eps, c = self._eigh(f_diis, part if it < 25 else None)
                     self._scf_profile["t_eigh"] += time.perf_counter() - t_e1
 
                     if to_grid:
@@ -3292,7 +3353,7 @@ class TenXCV7:
                         prev_fp64_gmax = np.inf
                         e_prev = None
                     elif to_double or to_exact:
-                        keep_subspace = len(diis_f) > 0 and gmax <= 2.0e-4
+                        keep_subspace = len(diis_f) > 0 and gmax <= (2.0e-3 if polish1 else 2.0e-4)
                         if to_double:
                             single = False
                             self.fit_j.set_k_single(False)
@@ -3300,11 +3361,11 @@ class TenXCV7:
                             if self.fit_xf is not None:
                                 self.fit_xf.set_k_single(False)
                             # Only standard tolerances permit midpoint K and density updates.
-                            self._vref_pending = use_inc_ref or delta_v_only
-                            self._kref_j_pending = use_inc_ref and (self._k_j_scale != 0.0)
-                            self._kref_x_pending = use_inc_ref and (self._k_j_scale != 1.0)
-                            self._kref_xf_pending = use_inc_ref and self._split_srx
-                            if gmax > max(2.0e-4, exact_thr):
+                            self._vref_pending = (use_inc_ref or delta_v_only) and not polish1
+                            self._kref_j_pending = use_inc_ref and (self._k_j_scale != 0.0) and not polish1
+                            self._kref_x_pending = use_inc_ref and (self._k_j_scale != 1.0) and not polish1
+                            self._kref_xf_pending = use_inc_ref and self._split_srx and not polish1
+                            if not polish1 and gmax > max(2.0e-4, exact_thr):
                                 keep_subspace = False
                         if to_exact:
                             self._vref = self._kref_j = self._kref_x = self._kref_xf = None
@@ -3353,15 +3414,18 @@ class TenXCV7:
                 es_fin, _ = self.solvent.energy_vmat(dm_fin, is_final=True)
                 e_scf += float(es_fin) - self._last_e_solv
                 self._last_e_solv = float(es_fin)
-        f_mo = c.T @ f @ c
-        eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
-        if nocc < self.mol.nao:
-            ev_can, uv_can = np.linalg.eigh(0.5 * (f_mo[nocc:, nocc:] + f_mo[nocc:, nocc:].T))
-            c = np.hstack([c[:, :nocc] @ uo_can, c[:, nocc:] @ uv_can])
-            eps = np.concatenate([eo_can, ev_can])
-        else:
-            c = c[:, :nocc] @ uo_can
-            eps = eo_can
+        if not (self._fast and converged):
+            if c.shape[1] < self._ovlp.shape[0]:
+                eps, c = self._eigh(f)
+            f_mo = c.T @ f @ c
+            eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
+            if nocc < self.mol.nao:
+                ev_can, uv_can = np.linalg.eigh(0.5 * (f_mo[nocc:, nocc:] + f_mo[nocc:, nocc:].T))
+                c = np.hstack([c[:, :nocc] @ uo_can, c[:, nocc:] @ uv_can])
+                eps = np.concatenate([eo_can, ev_can])
+            else:
+                c = c[:, :nocc] @ uo_can
+                eps = eo_can
         self._scf_profile["t_canon"] = time.perf_counter() - t_c0
 
         occ = np.zeros(self.mol.nao, dtype=np.float64)
@@ -4130,6 +4194,8 @@ class TenXCV7:
             self.run_scf_only()
         from .tenxc_v7_nmr import giao_shielding
 
+        if self._fast:
+            kwargs.setdefault("tol", _V10_FAST_TOL)
         return giao_shielding(self, **kwargs)
 
     def nuc_grad_scf(self, **kwargs) -> np.ndarray:

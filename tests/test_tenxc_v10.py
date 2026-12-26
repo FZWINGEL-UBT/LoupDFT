@@ -593,3 +593,73 @@ def test_v10_window_products_and_budget(monkeypatch):
             np.testing.assert_allclose(out, expected, rtol=2.e-5, atol=2.e-5)
         monkeypatch.setenv('LOUPDFT_GTO_AOCACHE', '0')
         assert configure('1') == 0
+
+
+def test_v10_fast_mode_parity_and_overrides(monkeypatch):
+    xyz = [[0., 0., .11], [0., .76, -.47], [0., -.76, -.47]]
+    sigma_ref, iso_ref = shielding(list('OHH'), xyz, xc='tenxc-v10', device='native', basis='pcSseg-2')
+    sigma_fast, iso_fast, tx = shielding(list('OHH'), xyz, xc='tenxc-v10', device='native', basis='pcSseg-2',
+                                         fast=True, return_mf=True)
+    with tx:
+        assert tx.converged and tx._fast and tx.grid_level == 1 and tx.nomega == 10
+        assert tx.conv_tol == 1.e-6 and tx.conv_tol_grad == 1.e-4
+    assert tx.fit_j is None
+    assert np.abs(sigma_fast - sigma_ref)[1:].max() < 0.02
+    assert np.abs(sigma_fast - sigma_ref)[0].max() < 0.4
+    np.testing.assert_allclose(iso_fast, sigma_fast.trace(axis1=1, axis2=2) / 3, atol=1.e-12)
+
+    # Explicit LOUPDFT_V7_NMR_F32=0 keeps exact FP64 correlated contractions even in fast mode.
+    monkeypatch.setenv('LOUPDFT_V7_NMR_F32', '0')
+    sigma_fp64, _ = shielding(list('OHH'), xyz, xc='tenxc-v10', device='native', basis='pcSseg-2', fast=True)
+    assert np.abs(sigma_fast - sigma_fp64).max() < 5.e-3
+
+    # Explicit scf_options still override fast defaults.
+    _, _, tx_ov = shielding(list('OHH'), xyz, xc='tenxc-v10', device='native', basis='6-31g',
+                            fast=True, scf_options={'nomega': 12}, return_mf=True)
+    with tx_ov:
+        assert tx_ov.nomega == 12 and tx_ov.grid_level == 1
+
+
+@pytest.mark.parametrize('kwargs,match', [
+    (dict(xc='pbe0'), 'tenxc-v10'),
+    (dict(xc='tenxc-v10', grid_level=1), 'scf_options'),
+    (dict(xc='tenxc-v10', conv_tol=1.e-8), 'scf_options'),
+])
+def test_v10_fast_mode_rejects_misuse(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        shielding(['H', 'F'], [[0., 0., 0.], [0., 0., .917]], device='native', basis='6-31g', fast=True, **kwargs)
+
+
+def test_v10_fast_solve_response_checks_convergence():
+    class _StubFit:
+        def set_k_single(self, _flag):
+            pass
+
+    de = np.array([[1.0, 2.0], [3.0, 4.0]])
+    rhs = np.array([[[1.0, 0.5], [-0.25, 0.75]]])
+
+    def coupled(u):
+        out = de[None] * u
+        out[:, 0, 0] += 0.4 * u[:, 1, 1]
+        out[:, 1, 1] += 0.4 * u[:, 0, 0]
+        return out
+
+    # Must NOT silently accept an unconverged inner iterate at max_cycle=1.
+    with pytest.raises(RuntimeError, match='exhausted|stalled'):
+        solve_response(coupled, rhs, de, 1e-5, 1, [_StubFit()], stage='zvec_real',
+                       timings={}, inner_apply=coupled, floor=1e-5, verify=False)
+
+    # Breakdown (non-SPD inner operator, pap <= 0) must fall through to certified FP64 loop.
+    t_fb = {}
+    u_fb, _ = solve_response(coupled, rhs, de, 1e-5, 20, [_StubFit()], stage='zvec_real',
+                             timings=t_fb, inner_apply=lambda u: -coupled(u), floor=1e-5, verify=False)
+    assert t_fb['zvec_real_fp64_checks'] >= 1
+    assert np.linalg.norm(rhs - coupled(u_fb)) < 1e-5
+
+    # Converged inner solve is accepted directly with zero FP64 checks and recorded residuals.
+    t_ok = {}
+    u_ok, _ = solve_response(coupled, rhs, de, 1e-4, 20, [_StubFit()], stage='zvec_real',
+                             timings=t_ok, inner_apply=coupled, floor=1e-5, verify=False)
+    assert t_ok['zvec_real_fp64_checks'] == 0
+    assert t_ok['zvec_real_max_rel_residual'] <= 1e-4
+    assert np.linalg.norm(rhs - coupled(u_ok)) <= 1e-4 * np.linalg.norm(rhs)

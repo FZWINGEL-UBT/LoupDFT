@@ -72,10 +72,56 @@ inline bool dgemm_ozaki_kchunk(Device& dev, char op_a, char op_b, int m, int n, 
   return true;
 }
 
+inline bool v7_nmr_f32_enabled() {
+  const char* env = std::getenv("LOUPDFT_V7_NMR_F32");
+  return env && std::atoi(env) != 0;
+}
+
+// Opt-in 24-bit FP32 SIMT contraction with FP64 accumulation (activated when ozaki_slices == -2).
+// Leaves default FP64 / Ozaki paths bit-identical and falls back cleanly if arena room is tight.
+inline bool v7_gemm_f32(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+                        const double* b, int ldb, double beta, double* c, int ldc) {
+  const i64 ra = (ta == 'N') ? m : k, ca = (ta == 'N') ? k : m;
+  const i64 rb = (tb == 'N') ? k : n, cb = (tb == 'N') ? n : k;
+  const i64 na = ra * ca, nb = rb * cb, nc = static_cast<i64>(m) * n;
+  auto& ar = dev.arena();
+  const std::size_t need = static_cast<std::size_t>(na + nb + nc) * sizeof(float) + (2ULL << 20);
+  if (ar.used() + need > ar.capacity()) return false;
+  ArenaScope sc(ar);
+  float* fa = ar.alloc<float>(na);
+  float* fb = ar.alloc<float>(nb);
+  float* fc = ar.alloc<float>(nc);
+  const i64 lda64 = lda, ldb64 = ldb, ldc64 = ldc, m64 = m;
+  parallel_for(dev, na, [=] __device__(i64 idx) {
+    fa[idx] = static_cast<float>(a[(idx % ra) + (idx / ra) * lda64]);
+  });
+  parallel_for(dev, nb, [=] __device__(i64 idx) {
+    fb[idx] = static_cast<float>(b[(idx % rb) + (idx / rb) * ldb64]);
+  });
+  gemm_batched(dev, ta, tb, m, n, k, static_cast<float>(alpha), fa, static_cast<int>(ra), 0,
+               fb, static_cast<int>(rb), 0, 0.0f, fc, m, 0, 1);
+  if (beta == 0.0) {
+    parallel_for(dev, nc, [=] __device__(i64 idx) {
+      c[(idx % m64) + (idx / m64) * ldc64] = static_cast<double>(fc[idx]);
+    });
+  } else if (beta == 1.0) {
+    parallel_for(dev, nc, [=] __device__(i64 idx) {
+      c[(idx % m64) + (idx / m64) * ldc64] += static_cast<double>(fc[idx]);
+    });
+  } else {
+    parallel_for(dev, nc, [=] __device__(i64 idx) {
+      double& dst = c[(idx % m64) + (idx / m64) * ldc64];
+      dst = beta * dst + static_cast<double>(fc[idx]);
+    });
+  }
+  return true;
+}
+
 template <bool Auxiliary = false>
 inline void v7_gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
                     const double* b, int ldb, double beta, double* c, int ldc, int ozaki_slices) {
   if (m <= 0 || n <= 0 || k <= 0) return;
+  if (ozaki_slices == -2 && v7_gemm_f32(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) return;
   // Only specialize products below the common Ozaki threshold. Larger contractions
   // keep both explicit slice requests and the default gemm_f64 policy.
   if constexpr (Auxiliary) {
@@ -1962,7 +2008,7 @@ struct DysonAuxSolver {
     do_mr_log_rpa = do_mr_log_rpa_in;
     is_drpa = (opts.fxc_mode == kDysonDrpa);
     ralda_mode = opts.ralda_mode;
-    oz = opts.ozaki_slices;
+    oz = (opts.ozaki_slices == 0 && v7_nmr_f32_enabled()) ? -2 : opts.ozaki_slices;
     alpha_mr = do_mr_ring ? (-opts.sigma2) : 0.0;
     c_rd = (do_mr_ring_diff || do_mr_log_rpa) ? opts.c_mr_os : 0.0;
     mr_beta = do_mr_log_rpa ? opts.sigma2 : 1.0;
@@ -2147,7 +2193,7 @@ struct DysonAuxSolver {
         const double wv = d_wv[col];
         d_tmpv[idx] = d_uv[idx] * ((wv > 0.0) ? sqrt(wv) : 0.0);
       });
-      v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpv, naux, d_uv, naux, 0.0, d_dst, naux, oz);
+      v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpv, naux, d_uv, naux, 0.0, d_dst, naux, oz == -2 ? 0 : oz);
       symmetrize_cm(device, naux, d_dst);
     };
 
@@ -3312,7 +3358,7 @@ void run_part_a_dyson(DysonAuxSolver& dyson, Device& dev, const GtoDf& df_j, con
   const i64 noo = noc64 * noc64;
   const i64 nvv = nv64 * nv64;
   const bool need_mag = opts.need_mag;
-  const int oz = opts.ozaki_slices;
+  const int oz = (opts.ozaki_slices == 0 && v7_nmr_f32_enabled()) ? -2 : opts.ozaki_slices;
   constexpr double kSpinFactor = 2.0;
 
   ArenaScope sc_a(dev.arena());
@@ -5033,7 +5079,7 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
   for (int a = 0; a < nv; ++a) h_av[static_cast<std::size_t>(a)] = ev[a] - mu_f;
 
   const bool need_mag = opts.need_mag;
-  const int oz = opts.ozaki_slices;
+  const int oz = (opts.ozaki_slices == 0 && v7_nmr_f32_enabled()) ? -2 : opts.ozaki_slices;
   constexpr double kSpinFactor = 2.0;
 
   const ThcSpaceTimeGrid st =

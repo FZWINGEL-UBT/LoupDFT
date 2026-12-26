@@ -29,6 +29,94 @@
 namespace ldft::gto {
 namespace {
 
+bool nmr_f32_enabled() {
+  const char* mode = std::getenv("LOUPDFT_V7_NMR_F32");
+  return mode && std::atoi(mode) != 0;
+}
+
+bool df_gemm_f32(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+                 const double* b, int ldb, double beta, double* c, int ldc) {
+  const i64 ra = (ta == 'N') ? m : k, ca = (ta == 'N') ? k : m;
+  const i64 rb = (tb == 'N') ? k : n, cb = (tb == 'N') ? n : k;
+  const i64 na = ra * ca, nb = rb * cb, nc = static_cast<i64>(m) * n;
+  auto& ar = dev.arena();
+  const std::size_t need = static_cast<std::size_t>(na + nb + nc) * sizeof(float) + (2ULL << 20);
+  if (ar.used() + need > ar.capacity()) return false;
+  ArenaScope sc(ar);
+  float* fa = ar.alloc<float>(na);
+  float* fb = ar.alloc<float>(nb);
+  float* fc = ar.alloc<float>(nc);
+  const i64 lda64 = lda, ldb64 = ldb, ldc64 = ldc, m64 = m;
+  parallel_for(dev, na, [=] __device__(i64 idx) { fa[idx] = static_cast<float>(a[(idx % ra) + (idx / ra) * lda64]); });
+  parallel_for(dev, nb, [=] __device__(i64 idx) { fb[idx] = static_cast<float>(b[(idx % rb) + (idx / rb) * ldb64]); });
+  gemm_batched(dev, ta, tb, m, n, k, static_cast<float>(alpha), fa, static_cast<int>(ra), 0,
+               fb, static_cast<int>(rb), 0, 0.0f, fc, m, 0, 1);
+  if (beta == 0.0) {
+    parallel_for(dev, nc, [=] __device__(i64 idx) { c[(idx % m64) + (idx / m64) * ldc64] = static_cast<double>(fc[idx]); });
+  } else if (beta == 1.0) {
+    parallel_for(dev, nc, [=] __device__(i64 idx) { c[(idx % m64) + (idx / m64) * ldc64] += static_cast<double>(fc[idx]); });
+  } else {
+    parallel_for(dev, nc, [=] __device__(i64 idx) {
+      double& dst = c[(idx % m64) + (idx / m64) * ldc64];
+      dst = beta * dst + static_cast<double>(fc[idx]);
+    });
+  }
+  return true;
+}
+
+bool df_gemm_batched_f32(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+                         i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
+                         i64 stride_c, int batch) {
+  if (batch <= 0 || m <= 0 || n <= 0 || k <= 0) return true;
+  const i64 ra = (ta == 'N') ? m : k, ca = (ta == 'N') ? k : m;
+  const i64 rb = (tb == 'N') ? k : n, cb = (tb == 'N') ? n : k;
+  const i64 sa = ra * ca, sb = rb * cb, sc_el = static_cast<i64>(m) * n;
+  const i64 na = stride_a ? sa * batch : sa;
+  const i64 nb = stride_b ? sb * batch : sb;
+  const i64 nc = sc_el * batch;
+  auto& ar = dev.arena();
+  const std::size_t need = static_cast<std::size_t>(na + nb + nc) * sizeof(float) + (2ULL << 20);
+  if (ar.used() + need > ar.capacity()) return false;
+  ArenaScope sc(ar);
+  float* fa = ar.alloc<float>(na);
+  float* fb = ar.alloc<float>(nb);
+  float* fc = ar.alloc<float>(nc);
+  const i64 lda64 = lda, ldb64 = ldb, ldc64 = ldc, m64 = m;
+  parallel_for(dev, na, [=] __device__(i64 idx) {
+    const i64 bi = stride_a ? (idx / sa) : 0, loc = idx - bi * sa;
+    fa[idx] = static_cast<float>(a[bi * stride_a + (loc % ra) + (loc / ra) * lda64]);
+  });
+  parallel_for(dev, nb, [=] __device__(i64 idx) {
+    const i64 bi = stride_b ? (idx / sb) : 0, loc = idx - bi * sb;
+    fb[idx] = static_cast<float>(b[bi * stride_b + (loc % rb) + (loc / rb) * ldb64]);
+  });
+  gemm_batched(dev, ta, tb, m, n, k, static_cast<float>(alpha), fa, static_cast<int>(ra), stride_a ? sa : 0,
+               fb, static_cast<int>(rb), stride_b ? sb : 0, 0.0f, fc, m, sc_el, batch);
+  parallel_for(dev, nc, [=] __device__(i64 idx) {
+    const i64 bi = idx / sc_el, loc = idx - bi * sc_el;
+    double& dst = c[bi * stride_c + (loc % m64) + (loc / m64) * ldc64];
+    dst = (beta == 0.0 ? 0.0 : beta * dst) + static_cast<double>(fc[idx]);
+  });
+  return true;
+}
+
+void corr_gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+               const double* b, int ldb, double beta, double* c, int ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  if (nmr_f32_enabled() && df_gemm_f32(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) return;
+  gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void corr_gemm_batched(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+                       i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
+                       i64 stride_c, int batch) {
+  if (m <= 0 || n <= 0 || k <= 0 || batch <= 0) return;
+  if (nmr_f32_enabled() &&
+      df_gemm_batched_f32(dev, ta, tb, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch))
+    return;
+  gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+}
+
 bool single_giao() {
   const char* mode = std::getenv("LOUPDFT_GIAO_F32");
   return !mode || std::atoi(mode) != 0;
@@ -2032,7 +2120,7 @@ void GtoDf::nmr_transitions(const double* co, int nocc, int ncore, const double*
   if (ar.valid(moments)) {
     // At entry only, B0 holds -C_act^T G_x Co in raw auxiliary order.
     // Fit all three directions in one product before overwriting B0/B1.
-    gemm(dev_, 'T', 'T', nau, 3 * no * nocc, nau, 1., w_, nau, b0, 3 * no * nocc, 0., b1, nau);
+    corr_gemm(dev_, 'T', 'T', nau, 3 * no * nocc, nau, 1., w_, nau, b0, 3 * no * nocc, 0., b1, nau);
     if (ar.valid(moments)) {
       parallel_for(dev_, 3 * oo, [=] __device__(i64 k) {
         const i64 p = k % nau, j = (k / nau) % no, ix = k / (i64(nau) * no);
@@ -2047,10 +2135,10 @@ void GtoDf::nmr_transitions(const double* co, int nocc, int ncore, const double*
       const int nc = std::min(cc, no - i0);
       const i64 off = i64(i0 + ncore) * ns;
       auto left = [&](const double* o, double* out) {
-        gemm(dev_, 'N', 'N', rows, nc, ns, 1., u, rows, o + off, ns, 0., out, rows);
+        corr_gemm(dev_, 'N', 'N', rows, nc, ns, 1., u, rows, o + off, ns, 0., out, rows);
       };
       auto right = [&](const double* v, const double* tmp, int x, int sign) {
-        gemm(dev_, 'T', 'N', nv, pb * nc, ns, 1., v, ns, tmp, ns, 0., z, nv);
+        corr_gemm(dev_, 'T', 'N', nv, pb * nc, ns, 1., v, ns, tmp, ns, 0., z, nv);
         parallel_for(dev_, i64(nv) * pb * nc, [=] __device__(i64 k) {
           const i64 p = p0 + (k / nv) % pb;
           const i64 ia = (i0 + k / (i64(nv) * pb)) * nv + k % nv;
@@ -2074,7 +2162,7 @@ void GtoDf::nmr_transitions(const double* co, int nocc, int ncore, const double*
       left(co, bx);
       right(cv, bx, 0, 0);
       if (ar.valid(moments)) {
-        gemm(dev_, 'T', 'N', nocc, pb * nc, ns, 1., co, ns, bx, ns, 0., z, nocc);
+        corr_gemm(dev_, 'T', 'N', nocc, pb * nc, ns, 1., co, ns, bx, ns, 0., z, nocc);
         store(0);
       }
       for (int x = 0; x < 3; ++x) {
@@ -2082,8 +2170,8 @@ void GtoDf::nmr_transitions(const double* co, int nocc, int ncore, const double*
         right(cv, dx, x, -1);
         right(c1 + x * nn + i64(nocc) * ns, bx, x, 1);
         if (ar.valid(moments)) {
-          gemm(dev_, 'T', 'N', nocc, pb * nc, ns, 1., c1 + x * nn, ns, bx, ns, 0., z, nocc);
-          gemm(dev_, 'T', 'N', nocc, pb * nc, ns, -1., co, ns, dx, ns, 1., z, nocc);
+          corr_gemm(dev_, 'T', 'N', nocc, pb * nc, ns, 1., c1 + x * nn, ns, bx, ns, 0., z, nocc);
+          corr_gemm(dev_, 'T', 'N', nocc, pb * nc, ns, -1., co, ns, dx, ns, 1., z, nocc);
           store(1 + x);
         }
       }
@@ -2964,13 +3052,13 @@ void GtoDf::giao_mo_pass(const double* cl, int nL, const double* cr, int nR, con
         const double* gc = fields_->raw + ((3LL * p + x) * no + no - nL) * ns;
         if (occupied) {
           const i64 size = i64(nL) * occupied->nocc;
-          gemm_batched(dev_, 'T', 'N', nL, occupied->nocc, ns, -1., gc, ns, stride, occupied->co, ns, 0,
-                       0., occupied->raw + (3LL * p + x) * size, nL, 3 * size, pb);
+          corr_gemm_batched(dev_, 'T', 'N', nL, occupied->nocc, ns, -1., gc, ns, stride, occupied->co, ns, 0,
+                            0., occupied->raw + (3LL * p + x) * size, nL, 3 * size, pb);
         }
-        gemm_batched(dev_, 'T', 'N', nR, nL, ns, -1., cr, ns, 0, gc, ns, stride,
-                     0., projected, nR, nlr, pb);
-        gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), pb, 1., w_ + p, nau, projected, static_cast<int>(nlr),
-             1., g_out + x * out_x, neff);
+        corr_gemm_batched(dev_, 'T', 'N', nR, nL, ns, -1., cr, ns, 0, gc, ns, stride,
+                          0., projected, nR, nlr, pb);
+        corr_gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), pb, 1., w_ + p, nau, projected, static_cast<int>(nlr),
+                  1., g_out + x * out_x, neff);
       }
     }
     mark_field_path(OrbitalMO);
@@ -2993,20 +3081,20 @@ void GtoDf::giao_mo_pass(const double* cl, int nL, const double* cr, int nR, con
     double* t2p = t2 + nlr * qb;
     for (int xx = 0; xx < 3; ++xx) {
       const i64 offset = static_cast<i64>(xx) * nn * qb;
-      gemm(dev_, 'T', 'N', nL, ns * qb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
+      corr_gemm(dev_, 'T', 'N', nL, ns * qb, ns, -1.0, cl, ns, fields + offset, ns, 0.0, t1, nL);
       if (occupied) {
         const i64 no = i64(nL) * occupied->nocc;
-        gemm_batched(dev_, 'N', 'N', nL, occupied->nocc, ns, 1., t1, nL, nl, occupied->co, ns, 0, 0.,
-                     occupied->raw + (3LL * p_sub0 + xx) * no, nL, 3 * no, qb);
+        corr_gemm_batched(dev_, 'N', 'N', nL, occupied->nocc, ns, 1., t1, nL, nl, occupied->co, ns, 0, 0.,
+                          occupied->raw + (3LL * p_sub0 + xx) * no, nL, 3 * no, qb);
       }
-      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, nl, cr, ns, 0, 0.0, t2, nL, nlr, qb);
+      corr_gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, nl, cr, ns, 0, 0.0, t2, nL, nlr, qb);
       parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {
         const i64 p = idx / nlr, lr = idx % nlr;
         t2p[idx] = t2[lr / nR + (lr % nR) * nL + p * nlr];
       });
       // w_ stores W^T column-major (nau x neff); output R + neff * (r + nR * l).
-      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p, static_cast<int>(nlr), 1.0,
-           g_out + static_cast<i64>(xx) * out_x, neff);
+      corr_gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), qb, 1.0, w_ + p_sub0, nau, t2p, static_cast<int>(nlr), 1.0,
+                g_out + static_cast<i64>(xx) * out_x, neff);
     }
   });
 }
@@ -3315,6 +3403,7 @@ struct ScopedDfEmu {
 void nmr_df_gemm(Device& dev, bool use_direct, char ta, char tb, int m, int n, int k, double alpha, const double* a,
                  int lda, const double* b, int ldb, double beta, double* c, int ldc, int oz_slices = 0) {
   if (m <= 0 || n <= 0 || k <= 0) return;
+  if (nmr_f32_enabled() && df_gemm_f32(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) return;
   if (use_direct || dev.fp64_ratio() < 16) {
     gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
     return;
@@ -3818,7 +3907,7 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
   // units. Use the existing eight-slice RI path, chunking only free columns.
   const bool q_direct = use_direct && !reuse;
   auto q_gemm = [&](const double* mat_c, const double* gam, double alpha_g, double beta_g, double* q_dst) {
-    if (q_direct || dev_.fp64_ratio() < 16) {
+    if (nmr_f32_enabled() || q_direct || dev_.fp64_ratio() < 16) {
       nmr_df_gemm(dev_, q_direct, 'N', 'N', ns, noc * neff, nv, alpha_g, mat_c, ns, gam, nv, beta_g, q_dst, ns);
       return;
     }
@@ -3907,7 +3996,7 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
         qb[idx] = src[nu + static_cast<i64>(ns) * (i + static_cast<i64>(noc) * (p0 + p))];
       });
       if (reuse) {
-        if (!panel_adjoint(dev_, ns, n_sets * noc, pb, u, false, q_blk, h_all))
+        if (nmr_f32_enabled() || !panel_adjoint(dev_, ns, n_sets * noc, pb, u, false, q_blk, h_all))
           nmr_df_gemm(dev_, use_direct, 'T', 'N', ns, n_sets * noc, rows, 1., u, rows, q_blk, rows, 1., h_all, ns);
         continue;
       }
@@ -4002,15 +4091,15 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
       }
       for (int xx = 0; xx < 3; ++xx) {
         const double* gs = fields + static_cast<i64>(xx) * nn * qb;
-        if (reuse && panel_adjoint(dev_, ns, noc, qb, gs, true, q_blk, h1_giao + xx * n_h)) continue;
+        if (!nmr_f32_enabled() && reuse && panel_adjoint(dev_, ns, noc, qb, gs, true, q_blk, h1_giao + xx * n_h)) continue;
         // Term 2+3: H1_giao[xx] += (+G^xx) (ns x (ns*qb)) @ q_blk ((ns*qb) x noc)
         nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, noc, static_cast<int>(r_blk), -1.0, gs, ns, q_blk,
                     static_cast<int>(r_blk), 1.0, h1_giao + xx * n_h, ns);
         if (reuse) continue;
         // Term 1: G^xx_{P, j I}
         nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, ns * qb, ns, -1.0, co_act, ns, gs, ns, 0.0, t1, noc);
-        gemm_batched(dev_, 'N', 'N', noc, nocc, ns, 1.0, t1, noc, static_cast<i64>(noc) * ns, co, ns, 0, 0.0, t2, noc,
-                     nlr, qb);
+        corr_gemm_batched(dev_, 'N', 'N', noc, nocc, ns, 1.0, t1, noc, static_cast<i64>(noc) * ns, co, ns, 0, 0.0, t2,
+                          noc, nlr, qb);
         const double* s2 = t2;
         double* d2 = t2p;
         parallel_for(dev_, nlr * qb, [=] __device__(i64 idx) {

@@ -15,13 +15,18 @@ def _axis_norm(x):
     return norm
 
 
-def solve_response(apply_a, rhs, de, tol, max_cycle, fits, *, stage, timings, inner_apply=None):
+def solve_response(apply_a, rhs, de, tol, max_cycle, fits, *, stage, timings, inner_apply=None, floor=1.e-9,
+                   verify=True):
     """Use mixed K only for corrections. Certify the full solution after every update.
 
     ``apply_a`` is the original FP64 operator; ``inner_apply`` may use a cached
     approximate Hessian. Empty ``fits`` selects direct FP64 PCG. The iteration
     budget is shared across refinements and exact corrections. Each axis
     retains its best true residual, not the recursive residual from PCG.
+    ``floor`` is the absolute limit and the loosest relative limit (v10: 1e-9).
+    ``verify=False`` (fast mode only) accepts an inner FP32 solve only if it is
+    finite and meets ``tol`` on every direction; otherwise it falls through to
+    full FP64 certification.
     """
     if not np.isfinite(tol) or tol <= 0 or max_cycle <= 0:
         raise ValueError('TenXC v10 requires positive finite tolerance and a positive iteration budget')
@@ -32,7 +37,22 @@ def solve_response(apply_a, rhs, de, tol, max_cycle, fits, *, stage, timings, in
 
     # Compare ratios rather than forming tol * norm_b for tiny sources.
     def errors(norm):
-        return np.maximum((norm / scale) / min(tol, 1.e-9), norm / 1.e-9)
+        return np.maximum((norm / scale) / min(tol, floor), norm / floor)
+
+    if not verify and fits and inner_apply is not None:
+        try:
+            for fit in fits:
+                fit.set_k_single(True)
+            u_fast, count, r_fast = _pcg(inner_apply, rhs, de, tol, max_cycle)
+        finally:
+            for fit in fits:
+                fit.set_k_single(False)
+        r_norm = _axis_norm(r_fast)
+        if np.isfinite(u_fast).all() and np.isfinite(r_norm).all() and np.all(r_norm <= tol * scale):
+            timings[stage + '_fp64_checks'] = 0
+            timings[stage + '_max_abs_residual'] = float(r_norm.max())
+            timings[stage + '_max_rel_residual'] = float(np.max(r_norm / scale))
+            return u_fast, count
 
     u = np.zeros_like(rhs)
     r = rhs

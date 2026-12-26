@@ -1339,10 +1339,14 @@ def _shielding_auxbasis(mol, auxbasis, overlap=None):
     return auxbasis
 
 
+_BSE_PCSSEG_CACHE: dict[tuple[str, str], list] = {}
+
+
 def _v10_pcsseg_basis(basis, labels):
-    """Read plain, all-electron Jensen sets once per molecule; defer other inputs to PySCF."""
-    if not isinstance(basis, str) or basis.lower() not in ("pcsseg-2", "pcsseg-3"):
+    """Read plain, all-electron Jensen sets (cached per element); defer other inputs to PySCF."""
+    if not isinstance(basis, str) or basis.lower() not in ("pcsseg-1", "pcsseg-2", "pcsseg-3"):
         return None
+    from copy import deepcopy
     from pyscf import gto
     from pyscf.data.elements import ELEMENTS
 
@@ -1352,23 +1356,29 @@ def _v10_pcsseg_basis(basis, labels):
     if any(key in getattr(gto.basis, alias, {}) for alias in
            ("ALIAS", "USER_BASIS_ALIAS", "GTH_ALIAS", "USER_GTH_ALIAS")):
         return None
-    try:
-        import basis_set_exchange as bse
-    except ImportError:
-        return None
+    bkey = basis.lower()
     elements = sorted(labels)
-    try:
-        text = bse.get_basis(basis, elements=elements, fmt="nwchem", header=False)
-    except KeyError:
-        return None  # An element is unavailable: preserve the per-element loader's error.
-    if "ECP" in text.upper():
-        return None
-    return {s: gto.basis.parse(text, s, optimize=False) for s in elements}
+    missing = [s for s in elements if (bkey, s) not in _BSE_PCSSEG_CACHE]
+    if missing:
+        try:
+            import basis_set_exchange as bse
+        except ImportError:
+            return None
+        try:
+            text = bse.get_basis(basis, elements=missing, fmt="nwchem", header=False)
+        except KeyError:
+            return None  # An element is unavailable: preserve the per-element loader's error.
+        if "ECP" in text.upper():
+            return None
+        for s in missing:
+            _BSE_PCSSEG_CACHE[(bkey, s)] = gto.basis.parse(text, s, optimize=False)
+    return {s: deepcopy(_BSE_PCSSEG_CACHE[(bkey, s)]) for s in elements}
 
 
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
               charge=0, spin=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None,
-              solvent=None, embedding=None, temperature=None, dm0=None, *, probes=None, magnetic=None, loop=None):
+              solvent=None, embedding=None, temperature=None, dm0=None, *, probes=None, magnetic=None, loop=None,
+              fast=False):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell or open-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange), or one
     name per atom for a locally dense basis;
@@ -1390,10 +1400,30 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     xc="tenxc-v10" (also "tenxc_v10"): native closed-shell all-electron correlated response.
     Uses the requested fit directly (no automatic substitution); "etb" explicitly generates a fit.
     The returned TenXCV7 with return_mf=True is caller-owned: use it as a context manager or close it.
+    fast=True (v10 only) relaxes its numerics as in TenXCV7.v10: leave grid_level and conv_tol at their
+    defaults; scf_options still override.
+    xc="tenxc-v11" (also "tenxc_v11"): v10 model at two levels, mean field with pcSseg-3 on H plus correlation
+    with pcSseg-1 on H, pcSseg-2 on other atoms. Basis, grid and tolerances are part of the method; see tenxc_v11.
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
     key_xc = xc.lower().replace(" ", "") if isinstance(xc, str) else None
+    if fast:
+        if key_xc not in ("tenxc-v10", "tenxc_v10"):
+            raise ValueError("fast=True applies only to xc='tenxc-v10'")
+        if grid_level != 3 or conv_tol != 1e-10:
+            raise ValueError("fast=True sets grid_level and conv_tol; override them through scf_options")
+    if key_xc in ("tenxc-v11", "tenxc_v11"):
+        if device != "native" or auxbasis in (None, "", "etb"):
+            raise ValueError("TenXC v11 requires device='native' and a named auxiliary basis")
+        if basis != "pcSseg-2" or grid_level != 3 or conv_tol != 1e-10 or scf_options:
+            raise ValueError("TenXC v11 fixes its basis, grid and tolerances; use tenxc_v11.two_level_shielding")
+        if spin or return_mf or any(x is not None for x in (solvent, embedding, temperature, dm0, magnetic, loop)):
+            raise ValueError("TenXC v11 supports only closed-shell gas-phase shieldings, with optional probes")
+        from .tenxc_v11 import shielding as two_level
+
+        sigma, _ = two_level(symbols, positions, charge=charge, auxbasis=auxbasis, probes=probes)
+        return sigma, np.trace(sigma, axis1=1, axis2=2) / 3
     v10 = key_xc in ("tenxc-v10", "tenxc_v10")
     if v10:
         if device != "native" or not auxbasis:
@@ -1452,15 +1482,15 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         if auxbasis == "etb":
             from pyscf import df
             auxbasis = df.aug_etb(mol)
-        opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
+        opts = {} if fast else dict(grid_level=grid_level, conv_tol=conv_tol, conv_tol_grad=1e-7)
         opts.update(scf_options or {})
         with ExitStack() as stack:
-            tx = stack.enter_context(TenXCV7.v10(mol, auxbasis=auxbasis, grid_level=grid_level,
+            tx = stack.enter_context(TenXCV7.v10(mol, fast=fast, auxbasis=auxbasis,
                                                   solvent=solvent, embedding=embedding, **opts))
             tx.run_scf_only()
             if not tx.converged:
                 raise RuntimeError(f"TenXC v10 SCF did not converge in {tx.result.n_iter} cycles")
-            sigma = tx.giao_shielding(probes=probes, tol=1e-9, max_cycle=80)
+            sigma = tx.giao_shielding(probes=probes, max_cycle=80)
             iso = np.trace(sigma, axis1=1, axis2=2) / 3
             if return_mf:
                 stack.pop_all()
