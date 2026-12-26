@@ -59,7 +59,7 @@ make -j8 BUILD="$HOME/build/loupdft" CUDA_ARCH=sm_89 \
 
 The CUDA build passes `-Werror cross-execution-space-call` to `nvcc` so any accidental host-only math call inside device code fails compilation rather than returning silent garbage at runtime.
 
-## TenXC v10 setup { #tenxc-v10-setup }
+## TenXC v11 & v10 setup { #tenxc-v10-setup }
 
 From the cloned repository root, use an active Python 3.12 environment and **one CUDA GPU**. This standalone setup builds only for the architecture you choose. If you already built the matching library above, reuse it and set `LOUPDFT_LIB` to its actual path.
 

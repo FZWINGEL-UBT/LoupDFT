@@ -9,7 +9,7 @@ hide:
 
 LoupDFT computes energies, forces and magnetic properties on GPUs. Use plane waves for periodic solids or Gaussian orbitals for molecules, with Python and ASE interfaces to a C++20/CUDA engine.
 
-For **absolute molecular NMR shieldings**, try [TenXC v10](tenxc.md) on one GPU. Start with a closed-shell molecule in vacuum and choose a uniform basis or explicitly assign one basis per atom.
+For **absolute molecular NMR shieldings**, try [TenXC v11](tenxc.md) on one GPU (`xc="tenxc-v11", device="native"`), or `xc="tenxc-v10"` for uniform-basis shieldings (including opt-in `fast=True`) and single-point energies.
 
 <div class="loupdft-badges">
   <span class="loupdft-badge">C++20 / CUDA</span>
@@ -21,7 +21,7 @@ For **absolute molecular NMR shieldings**, try [TenXC v10](tenxc.md) on one GPU.
 <div class="loupdft-actions" markdown>
 [Install &amp; Build](install.md){ .md-button .md-button--primary }
 [Quickstart](quickstart.md){ .md-button }
-[TenXC v10](tenxc.md){ .md-button }
+[TenXC v11](tenxc.md){ .md-button }
 [Architecture](architecture.md){ .md-button }
 </div>
 
@@ -72,7 +72,7 @@ For **absolute molecular NMR shieldings**, try [TenXC v10](tenxc.md) on one GPU.
     atoms.calc.close()
     ```
 
-For a molecular example with no pseudopotentials, [run TenXC v10 on water](quickstart.md#tenxc-v10-water). The [Quickstart](quickstart.md) also covers slabs, ASE, native molecular SCF and gradients, solvation and QM/MACE, crystal GIPAW, molecular GIAO and Curie pNMR, and periodic TenXC forces and stress.
+For a molecular example with no pseudopotentials, [run TenXC v11 / v10 on water](quickstart.md#tenxc-v10-water). The [Quickstart](quickstart.md) also covers slabs, ASE, native molecular SCF and gradients, solvation and QM/MACE, crystal GIPAW, molecular GIAO and Curie pNMR, and periodic TenXC forces and stress.
 
 ## Core capabilities
 
@@ -106,9 +106,9 @@ For a molecular example with no pseudopotentials, [run TenXC v10 on water](quick
 
     ---
 
-    For correlated molecular shieldings, pass `xc="tenxc-v10", device="native"` to `shielding`. The default is `pcSseg-2`; consider uniform `pcSseg-3` for absolute ¹H. For molecular gradients use the supported `TenXCV7.v8` presets. For solids use `System.tenxc_v7()` or `tenxc_v7_tm()`.
+    For correlated molecular shieldings, pass `xc="tenxc-v11", device="native"` to `shielding` (two-level basis + fast numerics), or `xc="tenxc-v10"` for uniform `pcSseg-2` (with opt-in `fast=True`) and `pcSseg-3`. For molecular gradients use the supported `TenXCV7.v8` presets. For solids use `System.tenxc_v7()` or `tenxc_v7_tm()`.
 
-    [TenXC v10 model](tenxc.md#energy-model) · [Basis comparison](benchmarks.md#tenxc-v10-basis-comparison) · [Preset guide](reference/api.md#tenxc-functional)
+    [TenXC v11 &amp; SignedMid](tenxc.md#energy-model) · [NS372 benchmarks](benchmarks.md#tenxc-v10-basis-comparison) · [Preset guide](reference/api.md#tenxc-functional)
 
 -   **Multi-GPU & ROCm / HIP**
 

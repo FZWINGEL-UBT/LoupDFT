@@ -1,5 +1,5 @@
 site_name: LoupDFT
-site_description: GPU-native plane-wave and molecular DFT, solvation and QM/MACE, GIPAW, GIAO and paramagnetic NMR, and TenXC v10 molecular energies and shieldings.
+site_description: GPU-native plane-wave and molecular DFT, solvation and QM/MACE, GIPAW, GIAO and paramagnetic NMR, and TenXC v11 / v10 molecular energies and shieldings.
 # Build with `python -m mkdocs build --strict` using the pinned tools in tools/docs/requirements.txt.
 # Published on GitHub Pages by .github/workflows/docs.yml.
 site_url: https://fzwingel-ubt.github.io/LoupDFT/
@@ -102,7 +102,7 @@ nav:
       - Solvation, Embedding & QM/MACE: guide/solvation-and-qmml.md
       - NMR Shielding (GIPAW, GIAO & pNMR): guide/nmr.md
       - Multi-GPU & ROCm/HIP: guide/multi-gpu-and-rocm.md
-  - TenXC v10: tenxc.md
+  - TenXC v11: tenxc.md
   - Architecture: architecture.md
   - Verification & Benchmarks:
       - Oracle Verification: verification.md

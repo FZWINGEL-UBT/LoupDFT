@@ -1,6 +1,6 @@
 # Accuracy & Performance Benchmarks { #performance-benchmarks }
 
-[TenXC v10 basis comparison](#tenxc-v10-basis-comparison) · [Plane-wave SCF](#plane-wave-cold-scf-rtx-4000-ada-20-gb) · [GIPAW and GIAO](#crystal-gipaw-molecular-giao-nmr-solvation-qm-mace)
+[TenXC v11 & v10 shielding benchmark](#tenxc-v10-basis-comparison) · [Plane-wave SCF](#plane-wave-cold-scf-rtx-4000-ada-20-gb) · [GIPAW and GIAO](#crystal-gipaw-molecular-giao-nmr-solvation-qm-mace)
 
 The shielding comparison reports **errors against calculated references**. Performance tables elsewhere on this page report measured wall times, not roofline projections or cross-GPU extrapolations. Compare only like methods, inputs and hardware.
 
@@ -152,28 +152,32 @@ Velocity-Verlet NVE with `restart_xl=5, restart_xl_steps=3` (`d7b78e7` / `367058
 
 ---
 
-## TenXC v10: basis comparison { #tenxc-v10-basis-comparison }
+## TenXC v11 & v10: shielding benchmark { #tenxc-v10-basis-comparison }
 
-For **absolute proton shieldings with TenXC v10**, prefer uniform `pcSseg-3` if feasible. Uniform `pcSseg-2` is the [one-call default](tenxc.md#run-a-calculation). It used the smaller orbital space and had a slightly lower heavy-site mean absolute error (MAE) here. No basis was best for every observable.
+[**TenXC v11**](tenxc.md#two-level-decomposition) (`xc="tenxc-v11", device="native"`) combines the SignedMid energy model with a two-level basis and fast numerics, cutting summed RTX 4000 Ada runtime in half relative to default `v10/pcSseg-2` while lowering S13 from `0.6056%` to `0.4754%`. For uniform-basis calculations, `v10/pcSseg-2` with `fast=True` runs near default PBE0 wall time, while strict uniform `v10/pcSseg-3` remains best for absolute O–H and N–H proton shieldings when resources permit. No preset was best for every observable.
 
-### Uniform bases: 117 molecules, 372 sites
+### Full NS372 panel: 117 molecules, 372 sites
 
-| Method | Basis | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
+| Method | Basis / Mode | ¹H MAE (124 sites, ppm) | Non-H MAE (248 sites, ppm) | All-site MAE (372 sites, ppm) | S13 (372 sites, %) | Summed time (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native PBE0 | `pcSseg-2` | 0.150 | 25.286 | 16.907 | 3.0664 | 28.923 |
-| Native PBE0 | `pcSseg-3` | 0.195 | 25.772 | 17.247 | 3.2274 | 71.438* |
-| TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 77.968 |
-| TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.730 |
+| Native PBE0 | `pcSseg-2` (default) | 0.150 | 25.286 | 16.907 | 3.0664 | 28.57 |
+| Native PBE0 | `pcSseg-2` (`grid=1, tol=1e-6`) | 0.150 | 25.285 | 16.907 | 3.0665 | 22.85 |
+| Native PBE0 | `pcSseg-3` | 0.195 | 25.772 | 17.247 | 3.2274 | 71.44* |
+| TenXC v10 | `pcSseg-2` (default) | 0.135 | 3.196 | 2.175 | 0.6056 | 76.07 |
+| **TenXC v10** | **`pcSseg-2` (`fast=True`)** | **0.135** | **3.189** | **2.171** | **0.6066** | **30.60** |
+| **TenXC v11** | **Two-level + H-lean grid** | **0.067** | **3.230** | **2.176** | **0.4754** | **37.89** |
+| TenXC v10 | `pcSseg-3` | 0.049 | 3.405 | 2.286 | 0.4955 | 201.73† |
 
-**Timing.** Unmarked times are summed whole-call estimates on one **RTX 4000 Ada**. PBE0/`pcSseg-2` used a separate matched-protocol run, not a same-process timing pair with TenXC v10.
+**Timing.** Unmarked rows were measured in a single same-process mirrored run (averaging forward and reverse orders after warm-up, default production environment) on one exclusive **RTX 4000 Ada**. Relative to default PBE0/`pcSseg-2` (`28.57 s`), `v10 fast=True` is **1.07×** and `v11` is **1.33×**; relative to matched-settings PBE0 (`22.85 s`), `v10 fast=True` is **1.34×** and `v11` is **1.66×**.
 
-\* PBE0/`pcSseg-3` took **71.438 s** on one **RTX A4000** with exclusive use. All timings average mirrored forward and reverse orders after warm-up. **Do not compute speed ratios across the two GPUs.**
+\* Separate exclusive **RTX A4000** run (`71.438 s`). **Do not compute speed ratios across the two GPUs.**  
+† Separate exclusive **RTX 4000 Ada** run (`201.730 s`; `v10/pcSseg-2` took `77.968 s` on that build).
 
-All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` errors include basis mismatch. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes.
+All rows use the same GIAO-CCSD(T)/`pcSseg-3` reference, so `pcSseg-2` and `v11` errors include basis mismatch. S13 averages 100 times each site's absolute error divided by its isotope's fixed retained reference range. Unlike mean absolute error (MAE) in ppm, it gives more weight per ppm to narrow-range isotopes. On the **97 non-development molecules** (314 sites), S13 is **0.4635%** for `v11` vs **0.6000%** for `v10/pcSseg-2`, **0.6014%** for `v10/pcSseg-2 (fast=True)` and **0.4738%** for `v10/pcSseg-3`.
 
-**Within-molecule ¹H spacings** remove a common shielding offset. Across 62 pairs in 29 molecules, contrast MAEs for `pcSseg-2` and `pcSseg-3`, respectively, were **0.0953 ppm** and **0.0950 ppm** for PBE0, and **0.0807 ppm** and **0.0387 ppm** for TenXC v10.
+**Within-molecule ¹H spacings & environment split.** Across 62 pairs in 29 molecules, contrast MAEs were **0.0953 / 0.0950 ppm** for PBE0 (`pcSseg-2` / `pcSseg-3`), **0.0807 / 0.0813 / 0.0387 ppm** for TenXC v10 (`pcSseg-2` / `pcSseg-2 fast` / `pcSseg-3`), and **0.0514 ppm** for **TenXC v11**. Part of v11's ¹H gain comes from bias cancellation on C–H bonds (70 sites: `0.0507 ppm` MAE, `+0.020 ppm` bias, `0.058 ppm` SD); on other H (54 sites, O–H / N–H / etc.) uniform `v10/pcSseg-3` (`0.0531 ppm`) remains better than `v11` (`0.0881 ppm`). Individual heavy sites can worsen on `v11` relative to `v10/pcSseg-2` (largest regressions: `CH₃COCH₃/¹⁷O` `+4.80 → +9.85 ppm`, `CH₃CHO/¹⁷O` `+3.36 → +7.13 ppm`, `H₂S/³³S` `-0.64 → +4.03 ppm`).
 
-**Settings.** All rows used `def2-universal-jkfit`, main grid level 3, SCF tolerances `1e-10`/`1e-7`, centroid GIAO and no fitted offsets. TenXC v10 used coarse/Dyson grids 0/1, frozen core, 16 frequencies and response `tol=1e-9`.
+**Settings.** All rows used `def2-universal-jkfit`, centroid GIAO and no fitted offsets. Strict rows used grid level 3, SCF `1e-10`/`1e-7`, `nomega=16`, `tol=1e-9`; `v10 (fast=True)` and `v11` used [fast numerics](tenxc.md#convergence-and-limits) (`v10 fast` max shift vs strict `v10`: `0.006 ppm` ¹H, `0.365 ppm` heavy on `PN/³¹P`; `v11` shared H-lean grid max shift vs level-1 grid: `0.013 ppm` ¹H, `0.750 ppm` heavy on `CH₃COCH₃/¹⁷O`).
 
 ### Mixed basis: eight-molecule diagnostic { #mixed-basis-diagnostic }
 
@@ -192,7 +196,7 @@ Times are sums of per-molecule estimates on **one RTX 4000 Ada**, averaging both
 ### Protocol and attribution { #ns372-protocol }
 
 - Source: Schattenberg & Kaupp, [NS372 paper](https://doi.org/10.1021/acs.jctc.1c00919) and [supporting workbook](https://doi.org/10.1021/acs.jctc.1c00919.s002), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The tables are derived aggregate errors, not reproduced reference data. Use the original S23 geometries, S2 absolute GIAO-CCSD(T)/`pcSseg-3` shieldings and S13 inclusion rules. Average trace/3 over equivalent atoms first; each retained assignment counts once.
-- Calculations: gas-phase native PBE0 and [TenXC v10 (SignedMid)](tenxc.md#energy-model) with the settings above. The panel includes 20 development molecules; it is **not blind validation**. Neither the absolute shielding errors nor the ¹H contrasts measure agreement with experimental chemical shifts.
+- Calculations: gas-phase native PBE0 and [TenXC v11 / v10 (SignedMid)](tenxc.md#energy-model) with the settings above. The panel includes 20 development molecules; it is **not blind validation**. Neither the absolute shielding errors nor the ¹H contrasts measure agreement with experimental chemical shifts.
 - The [water example](tenxc.md#run-a-calculation) uses independent illustrative coordinates. [Numerical verification](verification.md#tenxc-v10-verification) checks the solver, not agreement with a reference chemistry method.
 
 ---

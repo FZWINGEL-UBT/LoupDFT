@@ -275,16 +275,17 @@ Bidirectional coupling between LoupDFT molecular SCF / GIAO NMR and LoupMD `MACE
 
 Crystal GIPAW NMR is invoked on a periodic `System` via `System.nmr()` (documented under [Plane-Wave Core](#plane-wave-core)). Closed-shell and open-shell molecular GIAO NMR shielding (including meta-GGA / Dobson current-density `c-r2SCAN0`, solvation/embedding, hyperfine couplings, and Kurland-McGarvey / Curie pNMR) lives in `loupdft.molecular_nmr`. For correlated GIAO-TenXC NMR, see [Correlated GIAO-TenXC NMR](#correlated-giao-tenxc-nmr).
 
-### TenXC v10 options { #tenxc-v10-options }
+### TenXC v11 & v10 options { #tenxc-v10-options }
 
-Call `shielding(symbols, positions, xc="tenxc-v10", device="native")` (alias `"tenxc_v10"`). The function's general defaults are `xc="pbe0"` and `device="gpu"`; neither opts into v10. `xc="tenxc"` selects v4.
+Call `shielding(symbols, positions, xc="tenxc-v11", device="native")` (alias `"tenxc_v11"`) for two-level GIAO shielding, or `xc="tenxc-v10"` (alias `"tenxc_v10"`) for uniform-basis shielding and correlated energies. The function's general defaults are `xc="pbe0"` and `device="gpu"`; neither opts into v10 or v11. `xc="tenxc"` selects v4. On `xc="tenxc-v11"`, `basis` must be omitted or `"pcSseg-2"`, `grid_level` and `conv_tol` must stay at defaults, `scf_options` must be omitted, and `return_mf=True` is unsupported (use `loupdft.tenxc_v11.two_level_shielding` for custom two-level PySCF molecules).
 
 | Input | Meaning on the v10 route |
 | --- | --- |
 | `symbols`, `positions` | One element and one Cartesian triple in Å per atom, in matching order. `charge=0` by default; ions must remain closed shell. |
 | `basis` | Omit for uniform `pcSseg-2`. Use `"pcSseg-3"` for a uniform larger basis or a [list of names](../guide/nmr.md#mixed-basis-for-protons) of length `len(symbols)`. Do not pass an element dictionary here. |
 | `auxbasis` | `def2-universal-jkfit` by default. `None` is invalid. `"etb"` generates an even-tempered fit; no automatic replacement based on overlap. |
-| `grid_level`, `conv_tol`, `scf_options` | Main grid 3, energy tolerance `1e-10` Ha, `conv_tol_grad=1e-7`. Pass constructor options such as `{"max_cycle": 120, "nomega": 24}` in `scf_options`. The response has its own fixed `tol=1e-9`, `max_cycle=80` in this wrapper. |
+| `grid_level`, `conv_tol`, `scf_options` | Main grid 3, energy tolerance `1e-10` Ha, `conv_tol_grad=1e-7`. Pass constructor options such as `{"max_cycle": 120, "nomega": 24}` in `scf_options`. The response has its own fixed `tol=1e-9`, `max_cycle=80` in this wrapper (under `fast=True`: CPHF certified to `1e-5`, inner FP32 Z solves to `1e-4` with FP64 fallback). |
+| `fast` | Default `False`. Set `True` to opt into relaxed shielding numerics (`grid_level=1`, `nomega=10`, SCF `1e-6`/`1e-4`, CPHF `1e-5`, inner FP32 Z solves `1e-4` with FP64 fallback, FP32 correlated contractions; same energy model). Leave `grid_level` and `conv_tol` at their defaults and override through `scf_options`. |
 | `probes` | Optional `MagneticProbes` from `loupdft.tenxc_v9_magnetic`. Centres in bohr in the original molecular frame, `zeta` in bohr⁻² (zero for a point). These replace, rather than append to, the nuclear sites. |
 | `return_mf` | Default `False`: return `(sigma, iso)` and release the fit. `True`: return `(sigma, iso, tx)`; [use `with tx:`](../quickstart.md#tenxc-v10-water) or call `tx.close()`. |
 
@@ -330,7 +331,8 @@ Choose the **preset**, not the module number. `loupdft.tenxc_v7.TenXCV7` is a sh
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
-| Closed-shell molecular energy or absolute GIAO tensors | [`TenXCV7.v10(mol)`](../tenxc.md#explicit-molecule-energy-and-residuals) | Keeps the prebuilt PySCF molecule and basis. Use `kernel()` for energy, or `run_scf_only()` then `tx.giao_shielding()` for full response. Check convergence before using results. No gradients. |
+| Closed-shell two-level GIAO shieldings | [`loupdft.tenxc_v11.two_level_shielding`](../tenxc.md#two-level-decomposition) | Evaluates $\sigma_{\text{GKS}}[\text{large}] + \sigma_{\text{corr}}[\text{small}]$ on two PySCF molecules of one geometry using the SignedMid energy model, fast numerics and a shared H-lean grid. |
+| Closed-shell molecular energy or uniform-basis GIAO tensors | [`TenXCV7.v10(mol)`](../tenxc.md#explicit-molecule-energy-and-residuals) | Keeps the prebuilt PySCF molecule and basis (pass `fast=True` for relaxed shielding numerics). Use `kernel()` for energy, or `run_scf_only()` then `tx.giao_shielding()` for full response. Check convergence before using results. No gradients. |
 | Molecular energy, gradients, closed-shell correlated GIAO | `TenXCV7.v8`, `TenXCV7.v8_tm`, `v7_2`, `v7_1` and corresponding TM presets | For v8 GIAO use `lr_compress=0.0, for_response=True`, then converged SCF and `tx.giao_shielding(ralda_mode=2)`. Tier-2 gradients require RKS. See the [quickstart](../quickstart.md) and [limits](../limitations.md). |
 | Molecular v9 experiments | `TenXCV7.v9(mol, mr_eta=...)` | Requires explicit `abs(mr_eta) < 9/32`; zero recovers v8. `exchange_residual_tol` bounds the discarded fraction of the residual AO-pair Gram trace, not a ppm error. |
 | Solvation, open shells and other molecular models | `TenXC.v4`, `TenXC.v6`, `TenXC.screened` | Check the [NMR guide](../guide/nmr.md#supported-functionals-bases-and-backends) for model-specific options; `TenXC.screened` is restricted to closed shells. |
@@ -351,6 +353,10 @@ For [v9 comparison tools and reproducibility](../verification.md#ns372-reproduct
       show_if_no_docstring: true
 
 ::: loupdft.tenxc_v7_nmr.giao_shielding
+    options:
+      heading_level: 3
+
+::: loupdft.tenxc_v11.two_level_shielding
     options:
       heading_level: 3
 

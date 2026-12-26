@@ -1,6 +1,6 @@
 # Quickstart
 
-Start with a plane-wave calculation or jump to [TenXC v10 molecular shielding](#tenxc-v10-water). The examples also cover slabs, ASE, molecular SCF and gradients, solvation, QM/MACE, crystal and molecular NMR, and molecular and periodic TenXC v8.
+Start with a plane-wave calculation or jump to [TenXC v11 / v10 molecular shielding](#tenxc-v10-water). The examples also cover slabs, ASE, molecular SCF and gradients, solvation, QM/MACE, crystal and molecular NMR, and molecular and periodic TenXC v8.
 
 Before running these examples, build `libloupdft.so` and set `PYTHONPATH` and `LOUPDFT_LIB` (or `LOUPDFT_ARCH`) as described in [Install & Build](install.md).
 
@@ -340,24 +340,29 @@ For polarizable embedding (`Embedding`), Mode B live coupled QM/ML-MD (`CoupledQ
 
 Pass `spin=2*S` and `temperature=298.15` to `shielding(...)` for open-shell Curie pNMR, or pass `solvent=ImplicitSolvent(...)` / `embedding=Embedding(...)` for solvated/embedded GIAO. If you already hold a converged `NativeRKS`, `NativeUKS`, `TenXC`, PySCF, or GPU4PySCF mean field `mf`, call `giao_shielding(mf)` or `pnmr_shielding(mf, temperature=298.15)` directly. See [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md).
 
-### TenXC v10: water on one GPU { #tenxc-v10-water }
+### TenXC v11 / v10: water on one GPU { #tenxc-v10-water }
 
-For a closed-shell molecule in vacuum, use [the native CUDA build](install.md#tenxc-v10-setup). The coordinates below are in Å. Omitting `basis` gives `pcSseg-2` on every atom. Request `return_mf=True` to inspect the correlated total energy and SCF iteration count alongside the NMR result:
+For a closed-shell molecule in vacuum, use [the native CUDA build](install.md#tenxc-v10-setup). The coordinates below are in Å. Use `xc="tenxc-v11"` for fast two-level GIAO shieldings, or `xc="tenxc-v10"` (optionally `fast=True` or `basis="pcSseg-3"`) for uniform-basis shieldings and correlated energies (`return_mf=True`):
 
 ```python
 from loupdft.molecular_nmr import shielding
 
 symbols = ["O", "H", "H"]
 positions = [[0, 0, 0.11], [0, 0.76, -0.47], [0, -0.76, -0.47]]
+
+# Two-level v11 shielding (fast numerics + shared H-lean grid)
+sigma11, iso11 = shielding(symbols, positions, xc="tenxc-v11", device="native")
+
+# Uniform-basis v10 shielding + correlated total energy
 sigma, iso, tx = shielding(symbols, positions, xc="tenxc-v10", device="native",
                            return_mf=True)
 with tx:
-    print("Energy (Ha):", tx.e_tot, "SCF cycles:", tx.result.n_iter)
-    for symbol, value in zip(symbols, iso):
-        print(f"{symbol}: {value:.3f} ppm")
+    print("v10 Energy (Ha):", tx.e_tot, "SCF cycles:", tx.result.n_iter)
+    for symbol, v11, v10 in zip(symbols, iso11, iso):
+        print(f"{symbol}: v11={v11:.3f} ppm, v10={v10:.3f} ppm")
 ```
 
-`with tx:` releases the GPU fit. Without `return_mf=True`, unpack only `sigma, iso`; the driver releases the fit for you. These are **absolute shieldings**, not shifts. For absolute ¹H, consider `basis="pcSseg-3"` on all atoms. [Compare uniform bases](tenxc.md#run-a-calculation) or [opt into a per-atom list](guide/nmr.md#mixed-basis-for-protons). The `xc="tenxc"` and default PBE0 routes have not changed.
+`with tx:` releases the GPU fit. Without `return_mf=True`, unpack only `sigma, iso`; the driver releases the fit for you. These are **absolute shieldings**, not shifts. [Compare presets and bases](tenxc.md#run-a-calculation) or [opt into a v10 per-atom list](guide/nmr.md#mixed-basis-for-protons). The `xc="tenxc"` and default PBE0 routes have not changed.
 
 ## 7. Molecular `TenXC v8` energy, GIAO NMR, and analytic nuclear gradients
 
@@ -428,5 +433,5 @@ See [TenXC API and preset selection](reference/api.md#tenxc-functional) and [gra
 ## Where to go next
 
 - **Plane-wave physics and tuning:** [Plane-Wave DFT](guide/plane-wave.md), [DFT+U](guide/dft-plus-u.md), [Eigensolvers & SCF Mixing](guide/solvers-and-mixing.md), [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md), and [Workflows & ASE](guide/workflows-and-ase.md).
-- **Molecular, solvation & NMR guides:** [Molecular GTO (DF-RKS / UKS)](guide/molecular-gto.md), [Solvation, Embedding & QM/MACE](guide/solvation-and-qmml.md), [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md), and [TenXC v10](tenxc.md).
+- **Molecular, solvation & NMR guides:** [Molecular GTO (DF-RKS / UKS)](guide/molecular-gto.md), [Solvation, Embedding & QM/MACE](guide/solvation-and-qmml.md), [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md), and [TenXC v11](tenxc.md).
 - **Internals, benchmarks, and reference:** [Architecture](architecture.md), [Performance Benchmarks](benchmarks.md), [Limitations & Roadmap](limitations.md), [Python API](reference/api.md), and [Environment Variables](reference/environment.md).

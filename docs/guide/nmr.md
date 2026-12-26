@@ -5,7 +5,7 @@ LoupDFT computes GPU-native nuclear magnetic resonance (NMR) chemical shielding 
 - **Periodic crystals (and box-isolated molecules):** Gauge-Including Projector Augmented Waves (**GIPAW**) in the plane-wave engine via `System.nmr()` (`src/derived/nmr.cu`). Supports norm-conserving, ultrasoft, and PAW pseudopotentials with GIPAW reconstruction data, multi-GPU $\mathbf{k}$-point and single-$\mathbf{k}$ ($\Gamma$) scaling, and projected Newton shifted-subspace solves, verified against QE-GIPAW 7.5/7.6.
 - **Molecules:** Gauge-Including Atomic Orbitals (**GIAO** / London orbitals) in `loupdft.molecular_nmr` (`shielding()`, `giao_shielding()`, `hyperfine_coupling()`, `pnmr_shielding()`) and analytic GPU correlated fifth-rung NMR in `loupdft.tenxc_nmr` and `loupdft.tenxc_nmr_uks`. On `device="native"` (zero GPU4PySCF dependency), LoupDFT supports closed-shell `NativeRKS`, open-shell `NativeUKS` (including Fermi-contact/spin-dipole hyperfine tensors and Curie pNMR), meta-GGAs (`r2SCAN`, `c-r2SCAN0` with Dobson current response), range-separated hybrids, implicit continuum solvation (C-PCM / IEF-PCM / SMD / ddCOSMO / ddPCM), polarizable embedding (Thole PE and `MACE-POLAR`), and analytic correlated `TenXC.v4-FULL` NMR (including $\kappa$-regularized SR-MP2).
 
-For **closed-shell molecules in vacuum**, [TenXC v10](#native-tenxc-v10) computes correlated absolute shieldings on one GPU. Choose the [orbital basis](../tenxc.md#choose-an-orbital-basis) for the observable of interest. The solvation, pNMR and multi-GPU options on this page do not apply to v10.
+For **closed-shell molecules in vacuum**, [TenXC v11 and v10](#native-tenxc-v10) compute correlated absolute shieldings on one GPU. Choose the [preset and orbital basis](../tenxc.md#choose-an-orbital-basis) for the observable of interest. The solvation, pNMR and multi-GPU options on this page do not apply to v10 or v11.
 
 !!! tip "Solvated & QM/ML liquid-phase molecular NMR"
     Molecular GIAO shielding supports continuum solvation, variational Thole polarizable embedding, and coupled QM/`MACE-POLAR` snapshot workflows natively via `solvent=` and `embedding=` on `device="native"`. See [Implicit Solvation, Polarizable Embedding & QM/MACE](solvation-and-qmml.md) for the full solvation, embedding, and MD-averaged `SnapshotNMRPipeline` guide. Crystal GIPAW (`System.nmr()`) runs in periodic boundary conditions (or vacuum supercells for isolated molecules).
@@ -298,11 +298,11 @@ For full setup instructions, solvent parameters, and MD-averaged liquid-phase ch
 
 ### Analytic GPU correlated GIAO-TenXC NMR and UKS pNMR
 
-#### Native TenXC v10 { #native-tenxc-v10 }
+#### Native TenXC v11 and v10 { #native-tenxc-v10 }
 
-Use `shielding(symbols, positions, xc="tenxc-v10", device="native")`. The two keywords select the model and backend independently: `xc="tenxc"` still means v4 and `device="gpu"` selects GPU4PySCF, **not** LoupDFT's native engine. The v10 preset uses one uncompressed Coulomb fit for the entire molecule. It requires `spin=0`, an even electron count, no effective core potentials and no solvent or embedding.
+Use `shielding(symbols, positions, xc="tenxc-v11", device="native")` for the two-level preset (fast numerics, shared H-lean grid, improved ¹H accuracy at ~2× the speed of default `v10/pcSseg-2`), or `xc="tenxc-v10"` for uniform-basis shieldings and correlated energies. The two keywords select the model and backend independently: `xc="tenxc"` still means v4 and `device="gpu"` selects GPU4PySCF, **not** LoupDFT's native engine. Both presets use an uncompressed Coulomb fit on one GPU and require `spin=0`, an even electron count, no effective core potentials and no solvent or embedding.
 
-[Run the uniform-basis example](../tenxc.md#run-a-calculation) first. `pcSseg-2` is the default; `basis="pcSseg-3"` applies to **all** atoms and is preferable for absolute proton shieldings when feasible.
+[Run the water example](../tenxc.md#run-a-calculation) first. On `xc="tenxc-v10"`, `pcSseg-2` is the default; pass `fast=True` for near-PBE0 speed with relaxed shielding numerics, or `basis="pcSseg-3"` on **all** atoms for tight absolute O–H / N–H proton shieldings (see [Convergence and limits](../tenxc.md#convergence-and-limits)).
 
 #### Mixed basis for protons { #mixed-basis-for-protons }
 
@@ -381,7 +381,7 @@ For native closed-shell PBE0 only in this example, `loop=LoopConfig(strength=1.0
 
 | Backend (`device=`) | Supported functionals & spin | Basis sets, ECPs & environment | Two-electron GIAO (`giao_2e`) |
 | --- | --- | --- | --- |
-| `"native"` · [TenXC v10](../tenxc.md#run-a-calculation) | `xc="tenxc-v10"`; closed-shell, single GPU | `pcSseg-2` by default; opt into `basis="pcSseg-3"`; all-electron, vacuum only | Full correlated RI response with `def2-universal-jkfit` by default |
+| `"native"` · [TenXC v11 / v10](../tenxc.md#run-a-calculation) | `xc="tenxc-v11"` (two-level) or `xc="tenxc-v10"` (uniform, optional `fast=True`); closed-shell, single GPU | Fixed two-level basis on v11; `pcSseg-2` default / `pcSseg-3` opt-in on v10; all-electron, vacuum only | Full correlated RI response with `def2-universal-jkfit` by default |
 | `"native"` (recommended) | `hf`, `lda`, `pbe`, `pbe0`; meta-GGAs (`r2scan`, `c-r2scan`, `r2scan0`, `c-r2scan0`, `r2scan50`, `c-r2scan50`); `TenXC.v4` (`tenxc`, `tenxc-full`, `tenxc-gks`, `c-tenxc`, `tenxc-nocurrent`); closed-shell (`NativeRKS`) & open-shell (`NativeUKS`) + hyperfine / Curie pNMR | PySCF library or `basis_set_exchange` (e.g., `pcSseg-2`), scalar ECPs (`ECPscalar_ignuc`), requires auxiliary basis (`def2-universal-jkfit`, `"etb"`, etc.); full `solvent=` & `embedding=` hooks | GPU dense or local DF (`GtoDf::giao_jk` / `GtoLdf::giao_jk`, including compressed RSH $\omega > 0$), or CPU `"exact"` |
 | `"gpu"` (GPU4PySCF) | Closed-shell & open-shell UKS: HF, LDA, GGA, global hybrids ($\omega = 0$, no meta-GGAs) | PySCF / `basis_set_exchange`, scalar ECPs, vacuum only | `"df"` (GPU raised-basis 3c) or `"exact"` (CPU libcint 4c) |
 | `"cpu"` (PySCF) | Closed-shell & open-shell UKS: HF, LDA, GGA, global hybrids ($\omega = 0$, no meta-GGAs) | PySCF / `basis_set_exchange`, scalar ECPs, vacuum only | `"df"` (default for DF mean fields) or `"exact"` |
@@ -607,7 +607,7 @@ Historical single-card comparisons against CPU PySCF and GPU4PySCF on workstatio
 - [Molecular GTO & DF-RKS / UKS](molecular-gto.md) — Underlying `DensityFit`, `NativeRKS`, `NativeUKS`, LDF, COSX, CIAH SOSCF, gradients, and geometry optimization.
 - [Implicit Solvation, Polarizable Embedding & QM/MACE](solvation-and-qmml.md) — SwIG PCM/SMD, ddCOSMO/ddPCM, Thole PE, `MACE-POLAR` coupling, and MD-averaged `SnapshotNMRPipeline`.
 - [Multi-GPU & ROCm/HIP](multi-gpu-and-rocm.md) — Multi-GPU execution model, NCCL/RCCL scaling, and HIP status.
-- [TenXC v10](../tenxc.md) — Closed-shell molecular energy, GIAO tensors, basis selection and response residuals.
+- [TenXC v11](../tenxc.md) — Closed-shell two-level GIAO shieldings, SignedMid energy model, fast mode and NS372 benchmarks.
 - [Other TenXC presets](../reference/api.md#tenxc-functional) — Molecular and periodic drivers and their supported derivatives.
 - [Oracle Verification](../verification.md) & [Performance Benchmarks](../benchmarks.md) — Complete test gates and benchmark tables.
 - [Limitations & Roadmap](../limitations.md) — Full list of unsupported features across LoupDFT.
