@@ -108,3 +108,35 @@ def test_v11_keeps_v10_unchanged():
     b, _ = shielding(*WATER, xc="tenxc-v10", device="native")
     assert np.isfinite(s11).all()
     np.testing.assert_allclose(b, a, atol=1e-12, rtol=0.0)
+
+
+def test_v11_gpu_grid_falls_back_above_128_atoms(monkeypatch):
+    """Molecules above the 128-atom GPU Becke kernel limit select the CPU lean grid builder."""
+    from types import SimpleNamespace
+    from loupdft import tenxc_v7, tenxc_v11
+
+    seen = {}
+
+    class _Sentinel(RuntimeError):
+        pass
+
+    class _FakeTx:
+        def __init__(self):
+            self._gpu_grid_builder = None
+            self._grid_builder = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run_scf_only(self, *args, **kwargs):
+            seen["gpu"] = self._gpu_grid_builder
+            seen["cpu"] = self._grid_builder
+            raise _Sentinel()
+
+    monkeypatch.setattr(tenxc_v7.TenXCV7, "v10", classmethod(lambda cls, mol, **kw: _FakeTx()))
+    with pytest.raises(_Sentinel):
+        tenxc_v11.two_level_shielding(None, SimpleNamespace(natm=129))
+    assert seen["gpu"] is None and seen["cpu"] is tenxc_v11._build_lean_nmr_grids

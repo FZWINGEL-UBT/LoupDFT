@@ -225,7 +225,7 @@ These are single-device operators, not a second high-level shielding API. The [P
 - `ldft_gto_build_window` rotates the fitting matrix before building the Coulomb fit. `ldft_gto_window_view` creates an exchange-only view. The immutable Coulomb pack remains alive until **both** handles are released. Do not rebuild a window source in place; create a fresh fit.
 - `ldft_gto_window_fields` leases London fields for one magnetic response. Release a successful lease with `no=0`. `ldft_gto_window_response` prepares the correction cache for the given occupied and virtual orbitals; release it with `no=0` as well. `ldft_gto_window_product` applies cached corrections, not the final FP64 convergence test.
 - `ldft_gto_fxc_project_v10` and `ldft_gto_v10_nmr_projected` provide projected XC and correlation response actions for the restricted model.
-- `ldft_gto_set_nmr_fast_opts(g, f32_int3c, f32_giao_xc, v_rank_thr)` configures per-fit FP32 3-center Coulomb/GIAO Rys integrals, FP32 `vxc_giao`/`fxc_giao` SGEMMs, and exact `V_lo`/`V_hi` eigenvalue rank reduction (`v_rank_thr`) without global environment variables.
+- `ldft_gto_set_nmr_fast_opts(g, f32_int3c, f32_giao_xc, v_rank_thr)` configures per-fit FP32 3-center Coulomb/GIAO Rys integrals, FP32 `vxc_giao`/`fxc_giao` SGEMMs, and `V_lo`/`V_hi` rank reduction with an eigenvalue cutoff (`v_rank_thr`) without global environment variables.
 
 ### XC Grids, UKS XC, VV10 & TenXC Correlation
 
