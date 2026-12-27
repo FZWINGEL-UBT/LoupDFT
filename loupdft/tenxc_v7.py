@@ -1207,6 +1207,14 @@ class TenXCV7:
         self._v11 = False  # set by tenxc_v11: allows mean-field-only response
         self._shared_grids = None  # internal v11 hook: reuse an already-centred SCF grid across levels
         self._grid_builder = None  # internal v11 hook: custom centred grid builder
+        self._gpu_grid_builder = None  # internal v11 hook: (mol, fit_j) -> Grids using GPU Becke weights
+        self._window_pre = None  # internal v11 hook: reuse (W_win, window_scale) from sibling level
+        self._fp32_scf_only = False  # internal v11 hook: converge M-level SCF directly in FP32
+        self._nmr_fast_opts = None  # tuple (f32_int3c, f32_giao_xc, v_rank_thr) for DensityFit
+        self._fast_diis = False  # O(N^2 n_occ) DIIS commutator f @ co @ (ovlp @ co)^T
+        self._fixed_gl_quad = False  # fixed tangent-mapped Gauss-Legendre imaginary-frequency quadrature
+        self._cphf_verify = True  # False in v11: accept converged FP32 inner CPHF with FP64 fallback
+        self._zvec_tol = None  # optional Z-vector tolerance override in fast mode
         self._validate_sigma2_consistency()
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
@@ -2328,7 +2336,9 @@ class TenXCV7:
                 _unpack_mb=self._unpack_j_mb,
                 _np_res=self._np_res_j,
                 _window=(self.a_sr, self.delta_srx, self.omega_x, self.omega_f)
-                        if self.srx_fit_mode == "common" else None,
+                        if (self.srx_fit_mode == "common" and self._window_pre is None) else None,
+                _window_pre=self._window_pre if self.srx_fit_mode == "common" else None,
+                _nmr_fast_opts=self._nmr_fast_opts,
             )
         self._fit_j_arena_bytes = int(arena_gib_j * _GIB)
         self._fit_j_response_ready = want_resp
@@ -2426,6 +2436,7 @@ class TenXCV7:
                 _wfit_pre=self._wfit_x_cache,
                 _np_res=self._np_res_x,
                 _window_j=self.fit_j if common else None,
+                _nmr_fast_opts=self._nmr_fast_opts,
             )
         self.exchange_stats = self.fit_x.exchange_stats
         if self.exchange_stats is not None:
@@ -2568,17 +2579,18 @@ class TenXCV7:
                 return self._grid_builder(m)
             return _build_pyscf_grids(m, lvl)
 
-        if self._shared_grids is not None:
+        if self._shared_grids is not None or self._gpu_grid_builder is not None:
             if overlap_core:
                 grid_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="tenxc_v7_grid")
                 self._grid_executor = grid_ex
                 core = grid_ex.submit(self._one_electron, mol.copy())
-            self._scf_grids_val = self._shared_grids
-            self._coarse_grids = None
-            self._dyson_grids_val = self._shared_grids
-            self._dyson_pts_val = _pack_dyson_pts(self._shared_grids)
-            self._build_timings["t_grids"] = 0.0
-            self._build_timings["t_grids_cpu"] = 0.0
+            if self._shared_grids is not None:
+                self._scf_grids_val = self._shared_grids
+                self._coarse_grids = None
+                self._dyson_grids_val = self._shared_grids
+                self._dyson_pts_val = _pack_dyson_pts(self._shared_grids)
+                self._build_timings["t_grids"] = 0.0
+                self._build_timings["t_grids_cpu"] = 0.0
             overlap_grids = False
         elif overlap_grids:
             # Order coarse -> scf -> dyson sequentially on a single background worker thread so
@@ -2678,6 +2690,17 @@ class TenXCV7:
                 self._dyson_pts_val = _pack_dyson_pts(dyson_g)
                 self._build_timings["t_grids"] = time.perf_counter() - t_gw0
                 self._build_timings["t_grids_cpu"] = time.perf_counter() - self._grid_t0
+
+        if self._gpu_grid_builder is not None and self._shared_grids is None:
+            tg0 = time.perf_counter()
+            scf_g = self._gpu_grid_builder(mol, self.fit_j)
+            self._scf_grids_val = scf_g
+            self._coarse_grids = None
+            self._dyson_grids_val = scf_g
+            self._dyson_pts_val = _pack_dyson_pts(scf_g)
+            dt_g = time.perf_counter() - tg0
+            self._build_timings["t_grids"] = dt_g
+            self._build_timings["t_grids_cpu"] = dt_g
 
         t_sg0 = time.perf_counter()
         self._on_grid = None
@@ -3212,7 +3235,12 @@ class TenXCV7:
 
                     f, e_scf, e_xc, dm = self._fock_rks(co, delta_v_only=delta_v_only)
                     t_d0 = time.perf_counter()
-                    fds = f @ (dm @ self._ovlp)
+                    if self._fast_diis:
+                        fco = f @ co
+                        sco = self._ovlp @ co
+                        fds = 2.0 * (fco @ sco.T)
+                    else:
+                        fds = f @ (dm @ self._ovlp)
                     err = fds - fds.T
                     gmax = float(np.max(np.abs(err)))
                     self._scf_profile["t_diis"] += time.perf_counter() - t_d0
@@ -3254,6 +3282,18 @@ class TenXCV7:
                             de_var_ub = 2.0 * float(np.sum(f_ov * f_ov)) / gap_hl
                             if de_var_ub < 0.1 * self.conv_tol:
                                 var_cert_ok = True
+                    if self._fp32_scf_only and on_fine and single:
+                        stationary = (
+                            e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad
+                        )
+                        if stationary:
+                            diis_f, diis_e = [*diis_f, f][-8:], [*diis_e, err][-8:]
+                            t_e1 = time.perf_counter()
+                            eps, c = self._eigh(_pulay_diis_rks(diis_f, diis_e))
+                            self._scf_profile["t_eigh"] += time.perf_counter() - t_e1
+                            converged = True
+                            break
+                        e_prev = e_scf
                     stationary = (
                         (exact_now or ref_build_now or tight_delta_ok) and e_prev is not None
                         and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad
@@ -3294,6 +3334,7 @@ class TenXCV7:
                     to_double = (
                         single
                         and on_fine
+                        and ((not self._fp32_scf_only) or fp32_fine_iters >= 8)
                         and (gmax < eff_single_switch or fp32_stalled or (fp32_fine_iters >= 14 and gmax < 2.0e-3))
                     )
                     if single and on_fine:
@@ -3385,7 +3426,10 @@ class TenXCV7:
                             prev_fp64_gmax = np.inf
                         e_prev = None
                     else:
-                        e_prev = e_scf if (exact_now or ref_build_now or tight_delta_ok or (delta_v_only and not single)) else None
+                        e_prev = e_scf if (
+                            exact_now or ref_build_now or tight_delta_ok or (delta_v_only and not single)
+                            or (self._fp32_scf_only and on_fine and single)
+                        ) else None
             finally:
                 self.fit_j.set_k_single(False)
                 self.fit_x.set_k_single(False)

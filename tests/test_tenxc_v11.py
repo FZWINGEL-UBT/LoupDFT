@@ -7,6 +7,8 @@ pytest.importorskip("basis_set_exchange")
 
 from loupdft.molecular_nmr import shielding
 from loupdft.tenxc_v7 import TenXCV7
+from loupdft.tenxc_v9_magnetic import MagneticProbes
+from loupdft.tenxc_v11 import _build_gpu_lean_nmr_grids, _build_lean_nmr_grids
 
 WATER = ["O", "H", "H"], np.array([[0, 0, 0.11], [0, 0.76, -0.47], [0, -0.76, -0.47]])
 
@@ -28,9 +30,11 @@ def test_levels_match_tight_v10():
 
 def test_without_hydrogen_is_one_level():
     n2 = ["N", "N"], np.array([[0, 0, 0], [0, 0, 1.098]])
-    sigma, _ = shielding(*n2, xc="tenxc_v11", device="native")
+    sigma, iso = shielding(*n2, xc="tenxc_v11", device="native")
     parts = _v10_parts(*n2, "pcSseg-3")
     assert np.abs(sigma - parts["gks"] - parts["corr"]).max() < 0.6
+    np.testing.assert_allclose(sigma[0], sigma[1], atol=1e-2)
+    np.testing.assert_allclose(iso[0], iso[1], atol=5e-3)
 
 
 def test_v11_fp32_vs_fp64_correlated_parity(monkeypatch):
@@ -38,6 +42,40 @@ def test_v11_fp32_vs_fp64_correlated_parity(monkeypatch):
     monkeypatch.setenv("LOUPDFT_V7_NMR_F32", "0")
     b, _ = shielding(*WATER, xc="tenxc-v11", device="native")
     assert np.abs(a - b).max() < 0.01
+
+
+def test_v11_giao_f32_override_parity(monkeypatch):
+    a, _ = shielding(*WATER, xc="tenxc-v11", device="native")
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    b, _ = shielding(*WATER, xc="tenxc-v11", device="native")
+    assert np.abs(a - b).max() < 0.01
+
+
+def test_v11_gpu_becke_grid_matches_cpu():
+    from pyscf import gto
+
+    mol = gto.M(atom="O 0 0 0.11; H 0 0.76 -0.47; H 0 -0.76 -0.47", basis="pcSseg-1", unit="Angstrom", verbose=0)
+    with TenXCV7.v10(mol, fast=True, auxbasis="def2-universal-jkfit") as tx:
+        tx.build()
+        g_cpu = _build_lean_nmr_grids(tx._integral_mol)
+        g_gpu = _build_gpu_lean_nmr_grids(tx._integral_mol, tx.fit_j)
+        atoms = tx._integral_mol.atom_coords()
+    for a in atoms:
+        def qint(g):
+            d2 = np.sum((g.coords - a) ** 2, axis=1)
+            return np.array([
+                np.dot(g.weights, np.exp(-d2)),
+                np.dot(g.weights, np.exp(-0.5 * d2) * g.coords[:, 2] ** 2),
+            ])
+        np.testing.assert_allclose(qint(g_gpu), qint(g_cpu), atol=1e-13, rtol=1e-13)
+
+
+def test_v11_custom_probes():
+    symbols, pos = WATER
+    probes = MagneticProbes(np.array([[0.0, 0.0, 2.5], [1.0, 0.0, 0.0]]))
+    sig, iso = shielding(symbols, pos, xc="tenxc-v11", device="native", probes=probes)
+    assert sig.shape == (2, 3, 3) and iso.shape == (2,)
+    assert np.isfinite(sig).all()
 
 
 def test_translation():
@@ -62,3 +100,11 @@ def test_v10_keeps_its_restrictions():
         tx.run_scf_only()
         with pytest.raises(NotImplementedError):
             tx.giao_shielding(correlated=False)
+
+
+def test_v11_keeps_v10_unchanged():
+    a, _ = shielding(*WATER, xc="tenxc-v10", device="native")
+    s11, _ = shielding(*WATER, xc="tenxc-v11", device="native")
+    b, _ = shielding(*WATER, xc="tenxc-v10", device="native")
+    assert np.isfinite(s11).all()
+    np.testing.assert_allclose(b, a, atol=1e-12, rtol=0.0)

@@ -54,6 +54,7 @@ struct V7NmrOpts {
   int mr_mode = kMrLegacy;  // kMrLegacy (0): legacy sigma2 convention;
                             // kMrRingDiff (3): v7.2 c*[R_OS(V_hi) - R_OS(V_lo)];
                             // kMrLogRpa (4): v8 Log-RPA OS-MR (sigma2 carries mr_beta > 0)
+  double v_rank_thr = 0.0;  // optional exact V_lo/V_hi eigenvalue cutoff (0 = full rank)
 };
 
 // Exact closed-shell RKS GPU TenXC v7 post-SCF response using ONLY the existing Coulomb-metric fit_j (omega == 0):

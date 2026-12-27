@@ -70,6 +70,7 @@ struct GtoXc {
   double mr_beta = 1.0;
   double mr_eta = 0.0;  // 5 = TenXC v9 Log-RPA with rematched quartic increment
   bool window_source = false;  // common Coulomb J handle, not a split range fit
+  bool f32_giao_xc = false;    // optional FP32 SGEMM contractions in vxc_giao / fxc_giao
 };
 
 // Host-only spatial split. Order maps sorted positions to the caller's indices.

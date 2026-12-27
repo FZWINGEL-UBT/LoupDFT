@@ -405,8 +405,49 @@ __global__ void add_symmetric_moment(int na, int pitch, const int* sums, const i
 // M_a = grad(Phi)^T diag(r_a q) grad(Phi) is symmetric. Keep the
 // existing six source digits, generate the weighted operand directly
 // while slicing, and add each distinct dot to both sides of C_a.
+inline bool vxc_giao_f32_enabled(const GtoXc& xc) {
+  if (!xc.f32_giao_xc) return false;
+  const char* mode = std::getenv("LOUPDFT_GIAO_F32");
+  return !mode || std::atoi(mode) != 0;
+}
+
+bool tn_f32_gemm(Device& dev, int na, int width, int rows, const double* a, int lda,
+                 const double* b, int ldb, double beta, double* c) {
+  auto& ar = dev.arena();
+  const i64 n_a = i64(rows) * na, n_b = i64(rows) * width, n_c = i64(na) * width;
+  if ((n_a + n_b + n_c) * sizeof(float) + 4096 > ar.capacity() - ar.used()) return false;
+  ArenaScope sc(ar);
+  float* af = ar.alloc<float>(n_a);
+  float* bf = ar.alloc<float>(n_b);
+  float* cf = ar.alloc<float>(n_c);
+  if (lda == rows) {
+    parallel_for(dev, n_a, [=] __device__(i64 i) { af[i] = static_cast<float>(a[i]); });
+  } else {
+    parallel_for(dev, n_a, [=] __device__(i64 i) {
+      const int r = static_cast<int>(i) % rows, col = static_cast<int>(i) / rows;
+      af[i] = static_cast<float>(a[r + i64(col) * lda]);
+    });
+  }
+  if (ldb == rows) {
+    parallel_for(dev, n_b, [=] __device__(i64 i) { bf[i] = static_cast<float>(b[i]); });
+  } else {
+    parallel_for(dev, n_b, [=] __device__(i64 i) {
+      const int r = static_cast<int>(i) % rows, col = static_cast<int>(i) / rows;
+      bf[i] = static_cast<float>(b[r + i64(col) * ldb]);
+    });
+  }
+  gemm_batched(dev, 'T', 'N', na, width, rows, 1.0f, af, rows, 0, bf, rows, 0, 0.0f, cf, na, 0, 1);
+  if (beta == 0.0) {
+    parallel_for(dev, n_c, [=] __device__(i64 i) { c[i] = static_cast<double>(cf[i]); });
+  } else {
+    parallel_for(dev, n_c, [=] __device__(i64 i) { c[i] = beta * c[i] + static_cast<double>(cf[i]); });
+  }
+  return true;
+}
+
 bool symmetric_moment(Device& dev, const GtoXc& xc, int n, int na, const double* phi,
                       const double* pts, int axis, const double* q, double* weights, double* sub) {
+  if (vxc_giao_f32_enabled(xc)) return false;
 #if defined(LDFT_OZAKI_IMMA)
   if (na < 192 || na > 640 || n < 1024 || n > 4096 || !window_digits(dev, xc)) return false;
   auto& ar = dev.arena();
@@ -446,6 +487,7 @@ bool symmetric_moment(Device& dev, const GtoXc& xc, int n, int na, const double*
 bool window_field_tn(Device& dev, const GtoXc& xc, int na, int rows, const double* a, int lda,
                      const double* b, int ldb, double beta, double* c, int cols = 0) {
   const int width = cols ? cols : na;
+  if (vxc_giao_f32_enabled(xc) && tn_f32_gemm(dev, na, width, rows, a, lda, b, ldb, beta, c)) return true;
   const int w = std::min(na, width);
   if (w < 32 || (w > 64 && w <= 128) || !window_digits(dev, xc)) return false;
   return dgemm_ozaki(dev, 'T', 'N', na, width, rows, 1., a, lda, b, ldb, beta, c, na, w <= 64 ? 8 : 6);
@@ -2545,8 +2587,9 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     }
   }
   if (rotations) {
-    parallel_for(dev_, 3LL * nshell_ * nao, [=] __device__(i64 k) {
-      const int axis = k % 3, s = k / 3 % nshell_, q = k / (3 * nshell_);
+    const int nshell = nshell_;
+    parallel_for(dev_, 3LL * nshell * nao, [=] __device__(i64 k) {
+      const int axis = k % 3, s = k / 3 % nshell, q = k / (3 * nshell);
       const int width = 2 * sh[s].l + 1, start = so[s];
       for (int m = 0; m < width; ++m) {
         const auto* mix = rotations + (3LL * (start + m) + axis) * max_sph;
@@ -3708,7 +3751,7 @@ void fxc_dm_points(Device& dev, const GtoXc& xc, int n, int na, int nao, const i
     v[n + g] = inv2h * 2. * wg * (vsp * gxp - vsm * gxm);
     v[2 * n + g] = inv2h * 2. * wg * (vsp * gyp - vsm * gym);
     v[3 * n + g] = inv2h * 2. * wg * (vsp * gzp - vsm * gzm);
-    if (mgga) v[4LL * n + g] = inv2h * .25 * wg * (vtp - vtm);
+    v[4LL * n + g] = mgga ? (inv2h * .25 * wg * (vtp - vtm)) : 0.0;
   });
 }
 
@@ -3875,7 +3918,8 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
         // Same AO-centred decomposition as vxc_giao, with the directional potential.
         if (mgga) L[i] += 2.0 * vv[4LL * n + g] * ph[m * ld + (a + 1) * n + g];
       });
-      response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub);
+      if (!(vxc_giao_f32_enabled(xc) && tn_f32_gemm(dev_, na, na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub)))
+        response_gemm(dev_, xc, 'T', na, n, phi, static_cast<int>(ld), lhs, n, 0.0, sub);
       if (mgga) {
         const i64 n3 = 3LL * n;
         double* ww3 = w3;
@@ -3884,8 +3928,11 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
           const i64 g = k % n;
           ww3[i] = pts[4 * g + a] * vv[4LL * n + g] * ph[m * ld + n + k];
         });
-        response_gemm(dev_, xc, 'T', na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
-                      static_cast<int>(n3), 1.0, sub);
+        if (!(vxc_giao_f32_enabled(xc)
+              && tn_f32_gemm(dev_, na, na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
+                             static_cast<int>(n3), 1.0, sub)))
+          response_gemm(dev_, xc, 'T', na, static_cast<int>(n3), phi + n, static_cast<int>(ld), w3,
+                        static_cast<int>(n3), 1.0, sub);
       }
       scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
     }

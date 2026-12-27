@@ -424,7 +424,7 @@ class DensityFit:
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
                  _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None,
                  _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None, _exchange=None,
-                 _window=None, _window_j=None):
+                 _window=None, _window_j=None, _window_pre=None, _nmr_fast_opts=None):
         import ctypes
 
         from ._lib import check, lib
@@ -651,12 +651,14 @@ class DensityFit:
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
             if not self.direct and self.b_device_cols < plan_aux:
                 check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
+        if _nmr_fast_opts is not None:
+            self.set_nmr_fast_opts(*_nmr_fast_opts)
         self.naux_raw = self.naux
         wfit = None
         cholesky = os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0"
         # Amortize the solver setup only for large, uncompressed Coulomb fits.
-        device_factor = (cholesky and _window is None and _window_j is None and self.fit_method == "dense"
-                         and self.naux >= 512 and compress <= 0.0 and self.omega == 0.0)
+        device_factor = (cholesky and _window is None and _window_j is None and _window_pre is None
+                         and self.fit_method == "dense" and self.naux >= 512 and compress <= 0.0 and self.omega == 0.0)
         built = False
         self._fused_giao = False
         self._prepared_core = None
@@ -668,6 +670,17 @@ class DensityFit:
                 if self.direct or self.work_host:
                     raise MemoryError("common window requires resident exchange work")
                 check(lib().ldft_gto_window_view(self._h, _window_j._h, _ptr(_window_j._window_scale)))
+                built = True
+            if not built and _window_pre is not None:
+                if self.direct or self.work_host or self.b_device_cols < self.naux:
+                    raise MemoryError("common window requires a resident Coulomb fit")
+                wfit = np.ascontiguousarray(_window_pre[0], dtype=np.float64)
+                self._window_scale = np.ascontiguousarray(_window_pre[1], dtype=np.float64)
+                if wfit.shape != (self.naux, self.naux) or self._window_scale.shape != (self.naux,):
+                    raise ValueError("precomputed common window shape does not match auxiliary basis")
+                check(lib().ldft_gto_build_window(self._h, ctypes.c_double(0.0), ctypes.c_double(0.0),
+                                                   ctypes.c_double(0.0), ctypes.c_double(0.0),
+                                                   _ptr(wfit), _ptr(self._window_scale)))
                 built = True
             if _exchange is not None:
                 values = np.empty(10)
@@ -1032,6 +1045,18 @@ class DensityFit:
             fn.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_double]
             fn.restype = ctypes.c_int
         check(fn(self._h, float(x_sr2_scale), float(omega_x2), float(mr_eta)))
+
+    def set_nmr_fast_opts(self, f32_int3c=False, f32_giao_xc=False, v_rank_thr=0.0):
+        """Set per-fit fast NMR precision and rank-reduction options (no global env vars)."""
+        import ctypes
+        from ._lib import check, lib
+        fn = getattr(lib(), "ldft_gto_set_nmr_fast_opts", None)
+        if fn is None:
+            raise NotImplementedError("ldft_gto_set_nmr_fast_opts is not compiled in this libloupdft.so")
+        if fn.argtypes is None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_double]
+            fn.restype = ctypes.c_int
+        check(fn(self._h, int(bool(f32_int3c)), int(bool(f32_giao_xc)), float(v_rank_thr)))
 
     def set_j_mode(self, mode):
         """LDF direct J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J."""
