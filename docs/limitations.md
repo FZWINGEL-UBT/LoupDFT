@@ -57,7 +57,7 @@ Use [v11 / v10](tenxc.md) for **absolute orbital shieldings** (`xc="tenxc-v11"` 
 
 | If you need… | Use or check… |
 | --- | --- |
-| Absolute ¹H (especially O–H / N–H) | `xc="tenxc-v11"` halves ¹H MAE vs `v10/pcSseg-2` at `2.74×` faster runtime (partly via C–H bias cancellation), but uniform `v10/pcSseg-3` remains better on O–H / N–H protons (`0.053` vs `0.089 ppm`) and avoids v11's heavy-site basis-mismatch shifts (such as carbonyl `¹⁷O` and `H₂S/³³S`). |
+| Absolute ¹H (especially O–H / N–H) | `xc="tenxc-v11"` halves ¹H MAE vs `v10/pcSseg-2` at `2.72×` faster runtime (partly via C–H bias cancellation), but uniform `v10/pcSseg-3` remains better on O–H / N–H protons (`0.053` vs `0.089 ppm`) and avoids v11's heavy-site basis-mismatch shifts (such as carbonyl `¹⁷O` and `H₂S/³³S`). |
 | A chemical shift | Supply a consistent reference and consider geometry, environment and averaging. The returned `iso` is a shielding. No shift calibration or Dobson current correction is included. |
 | Open shells, ECPs, solvent, embedding or temperature-dependent Curie terms | Select a compatible [molecular NMR method](guide/nmr.md#supported-functionals-bases-and-backends). These are not v10 options. |
 | Molecular nuclear gradients or periodic forces and stress | See the supported presets below. v10 has neither nuclear gradients (even SCF-only) nor a periodic implementation. |

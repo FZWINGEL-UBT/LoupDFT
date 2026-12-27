@@ -113,11 +113,12 @@ def two_level_shielding(large, small, *, auxbasis="def2-universal-jkfit", grid_l
     """Shielding tensors (natm, 3, 3) in ppm and a dict of their parts, from two PySCF molecules of one geometry.
 
     ``large=None`` takes both parts from ``small`` (the two bases agree, as without hydrogen).
-    Both levels share one centred molecular grid (GPU Becke weights when ``lean_grid=True`` and
-    ``gpu_grid=True``), reuse the precomputed common-window fitting matrix across levels, and use
-    fixed tangent-mapped Gauss-Legendre quadrature, exact ``V_lo``/``V_hi`` rank reduction
-    (``1e-5``), FP32 3-center/GIAO/correlated contractions, ``O(N^2 n_occ)`` DIIS, and FP32 SCF
-    on the warm-started mean-field level.
+    Both levels share one centred molecular grid (GPU Becke weights when ``lean_grid=True``,
+    ``gpu_grid=True`` and ``small.natm <= 128``; CPU PySCF Becke weights otherwise), reuse the
+    precomputed common-window fitting matrix across levels, and use fixed tangent-mapped
+    Gauss-Legendre quadrature, ``V_lo``/``V_hi`` rank reduction with a ``1e-5`` eigenvalue cutoff,
+    FP32 3-center/GIAO/correlated contractions, ``O(N^2 n_occ)`` DIIS, and FP32 SCF on the
+    warm-started mean-field level.
     """
     from .tenxc_v7 import TenXCV7
 
@@ -134,7 +135,7 @@ def two_level_shielding(large, small, *, auxbasis="def2-universal-jkfit", grid_l
         tx._cphf_verify = False
         tx._zvec_tol = 5e-4
         if lean_grid:
-            if gpu_grid:
+            if gpu_grid and small.natm <= 128:
                 tx._gpu_grid_builder = _build_gpu_lean_nmr_grids
             else:
                 tx._grid_builder = _build_lean_nmr_grids
