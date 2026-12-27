@@ -248,20 +248,20 @@ __global__ __launch_bounds__(32 * (std::is_same_v<Real, float> ? 4 : kWarps)) vo
         double p_d, kab, P[3];
         if (!primitive_product<false>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p_d, kab, P)) continue;
         const Real p = static_cast<Real>(p_d);
-        const Real inv_p = Real(1) / p;
+        const Real inv_p = std::is_same_v<Real, float> ? (Real(1) / p) : Real(0);
         const Real PA[3] = {static_cast<Real>(P[0] - A.center[0]),
                             static_cast<Real>(P[1] - A.center[1]),
                             static_cast<Real>(P[2] - A.center[2])};
         for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
           const double q_d = exps[C.prim + ic_];
           const Real q = static_cast<Real>(q_d);
-          const Real inv_q = Real(1) / q;
+          const Real inv_q = std::is_same_v<Real, float> ? (Real(1) / q) : Real(0);
           const Real PC[3] = {static_cast<Real>(P[0] - C.center[0]),
                               static_cast<Real>(P[1] - C.center[1]),
                               static_cast<Real>(P[2] - C.center[2])};
           const Real pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
-          const Real inv_pq = Real(1) / (p + q);
-          const Real rho = p * q * inv_pq;
+          const Real inv_pq = std::is_same_v<Real, float> ? (Real(1) / (p + q)) : Real(0);
+          const Real rho = std::is_same_v<Real, float> ? (p * q * inv_pq) : (p * q / (p + q));
           if constexpr (kMode == 2) {
             const double rho_d = p_d * q_d / (p_d + q_d);
             const double theta_sr = omega2 / (rho_d + omega2);
@@ -289,11 +289,20 @@ __global__ __launch_bounds__(32 * (std::is_same_v<Real, float> ? 4 : kWarps)) vo
               if ((!concurrent || r == 0) && lane < (concurrent ? 3 * nr : 3)) {
                 const int root = concurrent ? lane / 3 : r, x = lane % 3;
                 const Real u = use_erf ? (rw[root] * theta) : rw[root];
-                const Real b00 = Real(0.5) * u * inv_pq;
-                const Real b10 = Real(0.5) * (Real(1) - rho * u * inv_p) * inv_p;
-                const Real b01 = Real(0.5) * (Real(1) - rho * u * inv_q) * inv_q;
-                const Real c00 = PA[x] - rho * inv_p * u * PC[x];
-                const Real c00p = rho * inv_q * u * PC[x];
+                Real b00, b10, b01, c00, c00p;
+                if constexpr (std::is_same_v<Real, float>) {
+                  b00 = Real(0.5) * u * inv_pq;
+                  b10 = Real(0.5) * (Real(1) - rho * u * inv_p) * inv_p;
+                  b01 = Real(0.5) * (Real(1) - rho * u * inv_q) * inv_q;
+                  c00 = PA[x] - rho * inv_p * u * PC[x];
+                  c00p = rho * inv_q * u * PC[x];
+                } else {
+                  b00 = 0.5 * u / (p + q);
+                  b10 = 0.5 * (1.0 - rho * u / p) / p;
+                  b01 = 0.5 * (1.0 - rho * u / q) / q;
+                  c00 = PA[x] - rho / p * u * PC[x];
+                  c00p = rho / q * u * PC[x];
+                }
                 Real* g = G + lane * gp;
                 g[0] = x == 0 ? rw[nr + root] * pref : Real(1);
                 if (E >= 1) g[1] = c00 * g[0];
@@ -396,20 +405,20 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
       double p_d, kab, P[3];
       if (!primitive_product<true>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p_d, kab, P)) continue;
       const Real p = static_cast<Real>(p_d);
-      const Real inv_p = Real(1) / p;
+      const Real inv_p = std::is_same_v<Real, float> ? (Real(1) / p) : Real(0);
       const Real PA[3] = {static_cast<Real>(P[0] - A.center[0]),
                           static_cast<Real>(P[1] - A.center[1]),
                           static_cast<Real>(P[2] - A.center[2])};
       for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
         const double q_d = exps[C.prim + ic_];
         const Real q = static_cast<Real>(q_d);
-        const Real inv_q = Real(1) / q;
+        const Real inv_q = std::is_same_v<Real, float> ? (Real(1) / q) : Real(0);
         const Real PC[3] = {static_cast<Real>(P[0] - C.center[0]),
                             static_cast<Real>(P[1] - C.center[1]),
                             static_cast<Real>(P[2] - C.center[2])};
         const Real pc2 = PC[0] * PC[0] + PC[1] * PC[1] + PC[2] * PC[2];
-        const Real inv_pq = Real(1) / (p + q);
-        const Real rho = p * q * inv_pq;
+        const Real inv_pq = std::is_same_v<Real, float> ? (Real(1) / (p + q)) : Real(0);
+        const Real rho = std::is_same_v<Real, float> ? (p * q * inv_pq) : (p * q / (p + q));
         if constexpr (kMode == 2) {
           const double rho_d = p_d * q_d / (p_d + q_d);
           const double theta_sr = omega2 / (rho_d + omega2);
@@ -437,11 +446,19 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
               u = use_erf ? (rys_value(rys, nr, T, r) * theta) : rys_value(rys, nr, T, r);
               w = rys_value(rys, nr, T, nr + r);
             }
-            const Real b00 = Real(0.5) * u * inv_pq;
-            const Real b10 = Real(0.5) * (Real(1) - rho * u * inv_p) * inv_p;
-            const Real b01 = Real(0.5) * (Real(1) - rho * u * inv_q) * inv_q;
+            Real b00, b10, b01;
+            if constexpr (std::is_same_v<Real, float>) {
+              b00 = Real(0.5) * u * inv_pq;
+              b10 = Real(0.5) * (Real(1) - rho * u * inv_p) * inv_p;
+              b01 = Real(0.5) * (Real(1) - rho * u * inv_q) * inv_q;
+            } else {
+              b00 = 0.5 * u / (p + q);
+              b10 = 0.5 * (1.0 - rho * u / p) / p;
+              b01 = 0.5 * (1.0 - rho * u / q) / q;
+            }
           for (int x = 0; x < 3; ++x) {
-            const Real c00 = PA[x] - rho * inv_p * u * PC[x], c00p = rho * inv_q * u * PC[x];
+            const Real c00 = std::is_same_v<Real, float> ? (PA[x] - rho * inv_p * u * PC[x]) : (PA[x] - rho / p * u * PC[x]);
+            const Real c00p = std::is_same_v<Real, float> ? (rho * inv_q * u * PC[x]) : (rho / q * u * PC[x]);
             Real* g = G[x];
             g[0] = x == 0 ? w * pref : Real(1);
             if (E >= 1) g[1] = c00 * g[0];
