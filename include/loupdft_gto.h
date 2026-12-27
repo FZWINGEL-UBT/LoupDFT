@@ -148,6 +148,8 @@ int ldft_gto_scf_occupied(ldft_gto* g, double* c);
 /* Diagonalize the current unextrapolated Fock before checking the canonical density. Subsequent
  * evaluations preserve these orbitals for end() unless advance() starts another iteration. */
 int ldft_gto_scf_canonicalize(ldft_gto* g);
+/* F C (n x nocc, column-major) of the last evaluate, only between evaluate and advance. */
+int ldft_gto_scf_occupied_fock(ldft_gto* g, double* fc);
 /* Returns final canonical orbital energies, column-major coefficients and K seconds. Pass null eps to
  * abandon an incomplete solve. Releases the SCF workspace in both cases. */
 int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time);
@@ -199,6 +201,15 @@ int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
  * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);
+/* Frozen neighbours in the XC potential. ldft_gto_density_values: rho and grad rho of 2 X X^T (x: nao x ncol) on the
+ * grid points, 4 values per point in the order given to ldft_gto_set_grid. ldft_gto_set_frozen_density: such values for
+ * the same points (null: none); closed-shell XC then includes PBE[rho + rho_f] - PBE[rho] - PBE[rho_f]. */
+int ldft_gto_density_values(ldft_gto* g, const double* x, int ncol, double* rho);
+int ldft_gto_set_frozen_density(ldft_gto* g, const double* rho);
+/* Both in one step on the device: the density of 2 X X^T in source's basis (its grid: the same points as g's). */
+int ldft_gto_set_frozen_orbitals(ldft_gto* g, ldft_gto* source, const double* x, int ncol);
+/* PBE potential at n points; rho and v: n x 4 (rho, grad rho; de/drho, 2 de/dsigma grad rho). */
+int ldft_gto_pbe_points(ldft_gto* g, long long n, const double* rho, double* v);
 /* Split host work from activation. order[npoints] depends on xyz, rank count and block, not weights. */
 int ldft_gto_grid_order(int npoints, const double* points, int ranks, int block, int* order);
 int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, const double* centres, int block,
@@ -358,11 +369,11 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
 /* In-core dense DF: contract fields with Co before reduction or download. Outputs are
  * column-major nao x nocc blocks. XC: x = sqrt(2) Co, out = Vxc^(1) Co (3 blocks).
  * J/K: D = 2 Co Co^T (formed on device if d is NULL), out = (-J^(1) + hybrid/2 K^(1)) Co,
- * three blocks; caches B Co.
+ * three blocks; caches B Co. c_ext_far (may be NULL): as for ldft_gto_giao_jk_ext.
  * Right: out = K[X Co^T] Co for each of nset blocks of X, using that same cache. */
 int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const double* x, int nocc, double* out);
 int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
-                             double hybrid, double* out);
+                             double hybrid, const double* c_ext_far, double* out);
 int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out);
 /* Cached B Co from the same orbitals. For three column-major nocc x nocc rotations L,
  * return K[2 Co L Co^T] Co in three column-major nao x nocc blocks (FP64). */

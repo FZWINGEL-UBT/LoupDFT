@@ -1766,6 +1766,7 @@ class Embedding:
         self.freeze_polarizer = bool(freeze_polarizer)
         self._coupled_pcm = False
         self._last_final = False
+        self.responsive = None    # responsive_water.ResponsiveWaters, see attach_responsive
         self._last_v_sites: Optional[np.ndarray] = None    # last polarizer V_ext, density and energy
         self._last_dm: Optional[np.ndarray] = None
         self._last_e_sites = 0.0
@@ -1892,6 +1893,18 @@ class Embedding:
             return {"pauli_amps": self.pauli_amps, "pauli_betas": self.pauli_betas}
         return {}
 
+    def attach_responsive(self, waters) -> "Embedding":
+        """Let the waters near the solute respond to it (responsive_water.py). They replace their own multipoles and
+        projector in V_ext; MACE-POLAR still sees and polarizes the whole solvent."""
+        if self.polarizer is None or self.split_zval is None or self.projector is None or self.pauli_amps is not None:
+            raise ValueError("responsive waters need a polarizer with split charges and the projector")
+        self.responsive = waters
+        # The resident SCF (gto_scf) hands over its orbitals and energy-weighted density and calls the hook every cycle;
+        # full_refresh tells whether MACE-POLAR is due as well
+        self.set_energy_weighted, self.set_occupied = waters.set_energy_weighted, waters.set_occupied
+        self.follow_each_cycle = self.full_refresh = True
+        return self
+
     def bind(self, mf) -> "Embedding":
         self._frozen, self._last_v_sites, self._last_dm = False, None, None
         self._last_charges = self._last_dipoles = None
@@ -1899,11 +1912,19 @@ class Embedding:
         if self.images is not None and self.polarizer is None:
             from .periodic_images import _require_neutral
             _require_neutral(mf.mol.charge, self.charges)
+        self._last_solvent, self._fixed_sites = None, slice(None)
         self._bind_sites(mf)
         if self.images is not None:
             self.images.bind(mf.mol.atom_coords(), self.coords)
         if self.projector is not None:
+            if self.responsive is not None:   # waters are the first part of a mixture
+                getattr(self.projector, "parts", [self.projector])[0].skip = self.responsive.select(mf.mol)
             self.projector.bind(mf.mol, self._engine)
+        if self.responsive is not None:
+            fixed = np.ones(len(self.coords), dtype=bool)
+            fixed[self.responsive.rows[self.responsive.near]] = False
+            self._fixed_sites = fixed
+            self.responsive.bind(self, mf)
         return self
 
     def _bind_sites(self, mf) -> "Embedding":
@@ -2078,6 +2099,24 @@ class Embedding:
                                  or not np.array_equal(self._last_dm, dm)):
             self.energy_vmat(dm, is_final=is_final)
 
+    def _external_multipoles(self):
+        """(coords, charges, dipoles, zetas, zval) of the sites in V_ext: all but the responsive waters."""
+        sites = (self.coords,) + tuple(self._multipoles())
+        if self.responsive is None:
+            return sites
+        return tuple(None if a is None else np.ascontiguousarray(np.asarray(a)[self._fixed_sites]) for a in sites)
+
+    def external_sites(self):
+        """(coords, charges, dipoles, zetas) of the same with nucleus and cloud as sites of their own; zeta 0: point."""
+        x, q, p, z, zv = self._external_multipoles()
+        q = np.zeros(len(x)) if q is None else q
+        p = np.zeros_like(x) if p is None else p
+        z = np.zeros(len(x)) if z is None else z
+        if zv is None:
+            return x, q, p, z
+        return (np.concatenate([x, x]), np.concatenate([zv, q - zv]), np.concatenate([np.zeros_like(p), p]),
+                np.concatenate([np.zeros_like(z), z]))
+
     def eval_qm_fields(self, dm_tot: np.ndarray, sites_bohr: np.ndarray,
                        sigmas_bohr: Sequence[float] = (1.5 * ANG_TO_BOHR, 3.0 * ANG_TO_BOHR),
                        need_hess: bool = True):
@@ -2090,6 +2129,21 @@ class Embedding:
                               need_hess=need_hess, engine=self._engine)
 
     def energy_vmat(self, dm_tot: np.ndarray, is_final: bool = False) -> tuple[float, np.ndarray]:
+        if self.responsive is None:
+            return self._energy_vmat_solvent(dm_tot, is_final)
+        renewed = self._last_solvent is None or is_final or self.full_refresh
+        if renewed:
+            e, v = self._energy_vmat_solvent(dm_tot, is_final)
+            self._last_solvent = e, v, np.array(dm_tot)
+        else:   # E is linear in the density with V_ext fixed
+            e, v, dm = self._last_solvent
+            e = e + float(np.einsum("ij,ij->", dm_tot - dm, v))
+        # Once the multipoles are held, the waters may settle for good
+        e_w, v_w = self.responsive.energy_vmat(np.asarray(dm_tot, dtype=np.float64), renewed and not self._frozen)
+        self.e_tot = e + e_w
+        return self.e_tot, v + v_w
+
+    def _energy_vmat_solvent(self, dm_tot: np.ndarray, is_final: bool = False) -> tuple[float, np.ndarray]:
         if self._frozen:   # E is linear in the density with V_ext fixed
             v = self._last_v_sites
             e = self.e_tot = self._last_e_sites + float(np.einsum("ij,ij->", dm_tot - self._last_dm, v))
@@ -2183,18 +2237,18 @@ class Embedding:
                     ps = self._last_fock_dgrad[:, s_idx, :] if self._last_fock_dgrad is not None else None
                     v_emb += self._engine.ext_vmat(self.coords, qs, ps, zs)
             else:
-                q, p, zeta, zv = self._multipoles()
-                v_emb = self._engine.ext_vmat(self.coords, q, p, zeta, zval=zv)
+                x, q, p, zeta, zv = self._external_multipoles()
+                v_emb = self._engine.ext_vmat(x, q, p, zeta, zval=zv)
 
             if self._physical_mode() and (self.split_zval is not None or self.zetas is not None):
                 # The polarizer probes and the operator can have different widths. Cache the
                 # geometry-only nuclear terms: q*phi_cloud + Z*(phi_bare - phi_cloud) - p.E_cloud.
                 if self._phi_nuc is None:
                     mol = self._engine.mol
-                    x, z = mol.atom_coords(), np.asarray(mol.atom_charges(), float)
-                    self._phi_nuc, self._e_nuc, _ = _nuclear_fields_at_sites(x, z, self.coords, zeta, need_hess=False)
+                    r, z = mol.atom_coords(), np.asarray(mol.atom_charges(), float)
+                    self._phi_nuc, self._e_nuc, _ = _nuclear_fields_at_sites(r, z, x, zeta, need_hess=False)
                     if zv is not None:
-                        bare, _, _ = _nuclear_fields_at_sites(x, z, self.coords, None, need_hess=False)
+                        bare, _, _ = _nuclear_fields_at_sites(r, z, x, None, need_hess=False)
                         self._e_nuc_static = float(zv @ (bare - self._phi_nuc))
                 e_dir = float(np.einsum("ij,ij->", dm, v_emb)) + self._e_nuc_static
                 if q is not None:
@@ -2247,6 +2301,8 @@ class Embedding:
 
     def far_field_cfit(self, dm_tot: np.ndarray) -> Optional[np.ndarray]:
         """Raw-aux c_ext_far (positive for q_a > 0) for zero-cost gauge-invariant GIAO injection in GtoDf::giao_jk."""
+        if self.responsive is not None and self.responsive.n:
+            return self.responsive.far_field_cfit()
         if self._use_ri and self._c_ext_far is not None:
             return self._c_ext_far.copy()
         return None
@@ -2256,6 +2312,8 @@ class Embedding:
         if self.images is not None:
             c = self._image_charges() + self.images.w @ self._phi_src(dm_tot)
             h1 = h1 + self._engine.ext_giao_h1(self.images.src, c)
+        if self.responsive is not None and self.responsive.n:
+            h1 = h1 + self.responsive.giao_h1()
         return h1 if self.projector is None else h1 + self.projector.giao_h1()
 
     def _giao_h1_sites(self, dm_tot: np.ndarray) -> np.ndarray:
@@ -2280,8 +2338,8 @@ class Embedding:
                     h1 += self._engine.ext_giao_h1(self.coords, qs, ps, zs, **kw)
                     pauli_done = pauli_done or bool(kw)
             else:
-                q, p, zeta, zv = self._multipoles()
-                h1 += self._engine.ext_giao_h1(self.coords, q, p, zeta, zval=zv, **pk)
+                x, q, p, zeta, zv = self._external_multipoles()
+                h1 += self._engine.ext_giao_h1(x, q, p, zeta, zval=zv, **pk)
                 pauli_done = bool(pk)
         elif self.polarizabilities is not None:
             if self._mu_ind is None:
@@ -2323,6 +2381,8 @@ class Embedding:
         """
         if self.images is not None:
             raise NotImplementedError("nuclear gradients with periodic images")
+        if self.responsive is not None:
+            raise NotImplementedError("nuclear gradients with responsive waters")
         g_qm, g_mm = self._grad_sites(mf, dm)
         if self.projector is not None:
             gq, gm = self.projector.grad(_dm_total(mf) if dm is None else np.asarray(dm, dtype=np.float64))

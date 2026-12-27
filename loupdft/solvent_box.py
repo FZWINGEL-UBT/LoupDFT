@@ -178,11 +178,12 @@ def build_solvent_box(symbols, positions, components: Sequence[Component], box_a
         cells = (np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * edge / side
         gap = cells[:, None] - x_sol[None]
         gap = np.linalg.norm(gap - edge * np.round(gap / edge), axis=-1).min(axis=1)
-        cells = cells[np.argsort(-gap)]
-        if len(cells) >= len(kinds) and gap.max() > 0 and np.sort(gap)[::-1][len(kinds) - 1] > 1.5:
+        cells = cells[gap > 2.2]
+        if len(cells) >= len(kinds):
             break
         side += 1
-    cells = cells[rng.permutation(len(kinds))]
+    # The spare cells are vacancies anywhere in the box (not next to the solute, which would leave an empty shell).
+    cells = cells[rng.permutation(len(cells))[:len(kinds)]]
     sym, pos, mol = list(symbols), [x_sol], [0] * len(symbols)
     for m, (k, at) in enumerate(zip(kinds, cells), 1):
         c = comps[k]
