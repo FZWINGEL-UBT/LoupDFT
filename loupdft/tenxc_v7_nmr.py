@@ -308,7 +308,8 @@ def _v7_nmr_response_rks(
                 _ptr(p0_oo), _ptr(p0_vv), _ptr(p1_oo), _ptr(p1_vv), _ptr(l0_ai), _ptr(l1_ai), _ptr(l0_ic),
                 _ptr(l1_ic), _ptr(out_e), _ptr(e_omega), _ptr(de_dw))
         _check_v7(rc, c_lib, "ldft_gto_v10_nmr_projected")
-        return p0_oo, p0_vv, (l0_ai, l0_ic), p1_oo, p1_vv, (l1_ai, l1_ic), out_e, e_omega, de_dw
+        base_proj = (p0_oo, p0_vv, (l0_ai, l0_ic), p1_oo, p1_vv, (l1_ai, l1_ic), out_e)
+        return base_proj + (e_omega, de_dw) if return_freq_derivs else base_proj
     gam0 = np.zeros((naux, noc, nv), dtype=np.float64)
     gam1 = np.zeros((3, naux, noc, nv), dtype=np.float64) if need_mag else None
     m_v_lo = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
@@ -845,10 +846,11 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
         from .tenxc_v10_solver import solve_response
         from .tenxc_v7 import _resolve_use_thc
 
+        fixed_quad = bool(getattr(tx, "_fixed_gl_quad", False))
         tx._validate_v10(reuse=True)
         if ((not correlated and not v11) or not include_dyson or not include_mros or current_mgga or ralda_mode != 2
-                or include_quad_deriv is False or include_pgg_deriv or _resolve_use_thc(use_thc) == "on"
-                or not _use_gpu_corr()):
+                or (include_quad_deriv is False and not fixed_quad) or include_pgg_deriv
+                or _resolve_use_thc(use_thc) == "on" or not _use_gpu_corr()):
             raise NotImplementedError("TenXC v10 requires complete native RI GIAO response without current or PGG")
         if not tx.result.converged:
             raise RuntimeError("TenXC v10 requires a converged closed-shell SCF")
@@ -1041,10 +1043,11 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     # Fold the FP64 occupied connection into the AO field once: the same
     # matrix enters the CPHF source and the later full vv/oo Fock blocks.
     f1_ao = h1
+    cphf_verify_flag = bool(getattr(tx, "_cphf_verify", True))
     for fk, wk in k_fits:
         if not cache_right:
             fk.set_k_right(Co)
-        fk.set_k_single(bool(v11 and not correlated and not fast_verify))
+        fk.set_k_single(bool(v11 and (not correlated or not cphf_verify_flag) and not fast_verify))
         f1_ao -= (0.5 * wk) * fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
         fk.set_k_single(False)
     rhs_cphf = (Cv.T @ s1 @ Co) * eo[None, None, :] - Cv.T @ f1_ao @ Co
@@ -1109,7 +1112,7 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
             u_vo, it_cphf = solve_response(
                 apply_a_mag, rhs_cphf, de, tol, max_cycle, [fk for fk, _ in k_fits],
                 stage="cphf", timings=timings, inner_apply=inner_mag, floor=solver_floor,
-                verify=True if correlated else fast_verify,
+                verify=(cphf_verify_flag or fast_verify) if correlated else fast_verify,
             )
         elif k_fits:
             u_vo, it_cphf = _cphf_refined(
@@ -1261,10 +1264,18 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
     raw_dmax = float(ev.max() - eo_act.min())
     dmin = max(1e-4, raw_dmin)
     dmax = max(dmin + 1.0, raw_dmax)
-    omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
+    fixed_quad = bool(getattr(tx, "_fixed_gl_quad", False))
+    if fixed_quad:
+        gl_x, gl_w = np.polynomial.legendre.leggauss(int(tx.nomega))
+        gl_t = 0.25 * np.pi * (gl_x + 1.0)
+        gl_c = np.cos(gl_t)
+        omegas = np.ascontiguousarray(np.tan(gl_t), dtype=np.float64)
+        weights = np.ascontiguousarray((0.25 * np.pi * gl_w) / (gl_c * gl_c), dtype=np.float64)
+    else:
+        omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
     nmr_ozaki = int(tx.ozaki_slices) if int(tx.ozaki_slices) >= 2 else 0
     want_pgg = (int(ralda_mode) == 2) if include_pgg_deriv is None else bool(include_pgg_deriv)
-    want_quad = (int(ralda_mode) == 2) if include_quad_deriv is None else bool(include_quad_deriv)
+    want_quad = False if fixed_quad else ((int(ralda_mode) == 2) if include_quad_deriv is None else bool(include_quad_deriv))
     do_pgg_deriv = want_pgg and do_dyson and int(tx.fxc_mode) in (0, 1) and nocc >= 2
     do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff", "log_rpa"))
 
@@ -1404,7 +1415,8 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
                 _apply_nmr_quad_endpoints(a_min, a_max)
     else:
         need_q = want_quad and (do_dyson or do_mros_ring)
-        project = (strict_response and need_q and do_dyson and do_mros and noc > 0 and nv > 0
+        project = (strict_response and (need_q or fixed_quad)
+                   and do_dyson and do_mros and noc > 0 and nv > 0
                    and tx.fxc_mode == -1 and mr_mode == "log_rpa" and not getattr(tx, "mr_eta", 0.0))
         if project:
             b0_j = b1_j = None
@@ -1739,8 +1751,10 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
             try:
                 inner = (lambda z: apply_z0(z, inner=True)) if cache.value else None
                 if strict_response:
+                    ztol_cfg = getattr(tx, "_zvec_tol", None)
+                    ztol = max(tol, float(ztol_cfg) if ztol_cfg is not None else 1.e-4) if not fast_verify else tol
                     z0_sol, it_z0 = solve_response(
-                        apply_z0, rhs_z0[None], de, max(tol, 1.e-4) if not fast_verify else tol,
+                        apply_z0, rhs_z0[None], de, ztol,
                         max_cycle, z0_fits if cache.value else (),
                         stage="zvec_real", timings=timings, inner_apply=inner, floor=solver_floor,
                         verify=fast_verify,
@@ -1867,8 +1881,10 @@ def _giao_shielding(tx, leases, correlated, include_dyson, include_mros, current
 
     if (k_fits or current_mgga) and nv > 0 and nocc > 0:
         if strict_response:
+            ztol_cfg = getattr(tx, "_zvec_tol", None)
+            ztol = max(tol, float(ztol_cfg) if ztol_cfg is not None else 1.e-4) if not fast_verify else tol
             z1, it_z1 = solve_response(
-                apply_a_mag, rhs_z1, de, max(tol, 1.e-4) if not fast_verify else tol,
+                apply_a_mag, rhs_z1, de, ztol,
                 max_cycle, [fk for fk, _ in k_fits],
                 stage="zvec_imag", timings=timings, inner_apply=inner_mag, floor=solver_floor,
                 verify=fast_verify,

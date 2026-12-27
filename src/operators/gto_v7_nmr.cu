@@ -1748,6 +1748,11 @@ struct DysonAuxSolver {
   double* d_vmr_half = nullptr;
   double* d_vhi_half = nullptr;
   double* d_vlo_half_rd = nullptr;
+  double* d_l_hi = nullptr;
+  double* d_l_lo = nullptr;
+  double* d_z_lo = nullptr;
+  int r_hi = 0;
+  int r_lo = 0;
   double* d_tmpp = nullptr;
   double* d_tmpp2 = nullptr;
   double* d_tmpp3 = nullptr;
@@ -1851,13 +1856,14 @@ struct DysonAuxSolver {
     return std::log1p(x) - x;
   }
 
-  void factor_log(LogFactor& f, double s_log) {
+  void factor_log(LogFactor& f, double s_log, int dim = 0) {
     auto& a = f.a;
+    const int m = (dim > 0) ? dim : naux;
     auto& diag = scalar_logs && &f == &log_factor[0] ? log_diag_hi : log_diag;
-    if (dense_psd) diag.resize(naux);
+    if (dense_psd) diag.resize(m);
     f.valid = false;
     double tr_x = 0.0, frob2_x = 0.0;
-    const i64 n = naux;
+    const i64 n = m;
     // potrf_inverse uses the upper triangle only. Save s X_ii before adding one.
     for (int j = 0; j < n; ++j) {
       const i64 col = j * n;
@@ -1879,7 +1885,7 @@ struct DysonAuxSolver {
     }
     if (!dense_psd && !(tr_x > 0.0 && s_log * frob2_x >= 1.0e-2 * tr_x)) return;
     f.inv.resize(n * n);
-    if (host_lapack::potrf_inverse(naux, a.data(), f.inv.data()) != 0) return;
+    if (host_lapack::potrf_inverse(m, a.data(), f.inv.data()) != 0) return;
     double e_log = 0.0;
     for (int i = 0; i < n; ++i) {
       const double* u = a.data() + i * n;
@@ -1904,31 +1910,45 @@ struct DysonAuxSolver {
     v7_gemm(*dev, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, vh, naux, 0.0, d_tmpp2, naux, oz);
   }
 
+  void form_log_sub(const double* l_sub, int r, const double* pi0) {
+    v7_gemm(*dev, 'N', 'N', naux, r, naux, 1.0, pi0, naux, l_sub, naux, 0.0, d_tmpp, naux, oz);
+    v7_gemm(*dev, 'T', 'N', r, r, naux, 1.0, l_sub, naux, d_tmpp, naux, 0.0, d_tmpp2, r, oz);
+  }
+
   // For K=V the LR integrand is 2*g_2, not g_2. Both shifts of
   // X_lo=V_lo^(1/2) Pi V_lo^(1/2) use the identical unscaled product.
   // Streaming the next frequency here uses only dead ground scratch;
   // the current three field directions need only the completed screens.
   void stage_scalar(const double* pi0) {
     const i64 nn = static_cast<i64>(naux) * naux;
-    auto read_x = [&](LogFactor& f, const double* vh) {
-      f.a.resize(nn);
-      form_log(vh, pi0);
-      dev->download(f.a.data(), d_tmpp2, nn * sizeof(double));
+    auto read_x = [&](LogFactor& f, const double* vh, const double* l_sub, int r) {
+      if (l_sub && r > 0) {
+        const i64 rr = static_cast<i64>(r) * r;
+        f.a.resize(rr);
+        form_log_sub(l_sub, r, pi0);
+        dev->download(f.a.data(), d_tmpp2, rr * sizeof(double));
+      } else {
+        f.a.resize(nn);
+        form_log(vh, pi0);
+        dev->download(f.a.data(), d_tmpp2, nn * sizeof(double));
+      }
     };
-    read_x(log_factor[1], d_vlo_half_rd);
-    read_x(log_factor[0], d_vhi_half);
+    read_x(log_factor[1], d_vlo_half_rd, d_l_lo, r_lo);
+    read_x(log_factor[0], d_vhi_half, d_l_hi, r_hi);
     const bool local = host_lapack::can_overlap();
-    auto solve = [this, local] {
+    const int dim_hi = (d_l_hi && r_hi > 0) ? r_hi : naux;
+    const int dim_lo = (d_l_lo && r_lo > 0) ? r_lo : naux;
+    auto solve = [this, local, dim_hi, dim_lo] {
       // High and low use distinct matrices and diagonal workspaces. Join
       // both before publishing a screen or taking the ordinary fallback.
-      auto solve_hi = [this] { factor_log(log_factor[0], 0.5 * mr_beta); };
+      auto solve_hi = [this, dim_hi] { factor_log(log_factor[0], 0.5 * mr_beta, dim_hi); };
       std::future<void> hi;
-      if (local && naux >= 192) hi = host_task(solve_hi);
+      if (local && dim_hi >= 192) hi = host_task(solve_hi);
       if (mr_beta != 2.0) {
         drpa_factor.a = log_factor[1].a;
-        factor_log(drpa_factor, 1.0);
+        factor_log(drpa_factor, 1.0, dim_lo);
       }
-      factor_log(log_factor[1], 0.5 * mr_beta);
+      factor_log(log_factor[1], 0.5 * mr_beta, dim_lo);
       if (hi.valid()) hi.get();
       else solve_hi();
       return 0;
@@ -1945,6 +1965,14 @@ struct DysonAuxSolver {
     dev->upload(d_tmpp2, f.inv.data(), f.inv.size() * sizeof(double));
     v7_gemm(*dev, 'N', 'N', naux, naux, naux, 1.0, vh, naux, d_tmpp2, naux, 0.0, d_tmpp, naux, precision);
     v7_gemm(*dev, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp, naux, 0.0, w, naux, precision);
+    symmetrize_cm(*dev, naux, w);
+  }
+
+  // Exact subspace screen W_s = L (I_r + s L^T Pi0 L)^{-1} L^T = Z Z^T, Z = L U_r^{-1} (naux x r).
+  void log_screen_sub(const LogFactor& f, const double* l_sub, int r, double* w, int precision, double* z_dst) {
+    dev->upload(d_tmpp2, f.inv.data(), f.inv.size() * sizeof(double));
+    v7_gemm(*dev, 'N', 'N', naux, r, r, 1.0, l_sub, naux, d_tmpp2, r, 0.0, z_dst, naux, precision);
+    v7_gemm(*dev, 'N', 'T', naux, naux, r, 1.0, z_dst, naux, z_dst, naux, 0.0, w, naux, precision);
     symmetrize_cm(*dev, naux, w);
   }
 
@@ -2214,6 +2242,39 @@ struct DysonAuxSolver {
         d_vlo_half_rd = ar.alloc<double>(nn);
         build_psd_sqrt(d_v_lo, d_vlo_half_rd);
       }
+      // Exact algebraic rank reduction of V_hi and V_lo when window_roots/stage_sqrt owns their spectra.
+      const double v_rank_thr = opts.v_rank_thr;
+      if (v_rank_thr > 0.0 && do_mr_log_rpa && mr_eta == 0.0 && (stage_sqrt || window_roots) && naux >= 64) {
+        auto build_thin = [&](int j, double*& d_l, int& r_out) {
+          const double* eig = h_eig.data() + j * naux;
+          const double* u = log_factor[j].a.data();
+          double vmax = 0.0;
+          for (int p = 0; p < naux; ++p) vmax = std::max(vmax, eig[p]);
+          const double cut = v_rank_thr * std::max(vmax, 1.0);
+          std::vector<int> keep;
+          keep.reserve(naux);
+          for (int p = 0; p < naux; ++p) {
+            if (eig[p] > cut) keep.push_back(p);
+          }
+          const int rk = static_cast<int>(keep.size());
+          if (rk > 0 && rk <= static_cast<int>(0.90 * naux)) {
+            std::vector<double> hl(static_cast<std::size_t>(naux64) * rk);
+            for (int c = 0; c < rk; ++c) {
+              const int p = keep[static_cast<std::size_t>(c)];
+              const double sv = std::sqrt(eig[p]);
+              const double* src = u + static_cast<std::size_t>(p) * naux;
+              double* dst = hl.data() + static_cast<std::size_t>(c) * naux;
+              for (int i = 0; i < naux; ++i) dst[i] = src[i] * sv;
+            }
+            d_l = ar.alloc<double>(naux64 * rk);
+            device.upload(d_l, hl.data(), hl.size() * sizeof(double));
+            r_out = rk;
+          }
+        };
+        build_thin(0, d_l_hi, r_hi);
+        build_thin(1, d_l_lo, r_lo);
+        if (d_l_lo != nullptr) d_z_lo = ar.alloc<double>(naux64 * r_lo);
+      }
     }
 
     d_tmpp = ar.alloc<double>(nn);
@@ -2288,7 +2349,11 @@ struct DysonAuxSolver {
       const auto& lr = mr_beta == 2.0 ? log_factor[1] : drpa_factor;
       ec_dyson += scale * (2.0 * lr.energy);
       ew_m_total += 2.0 * lr.energy;
-      log_screen(lr, d_vlo_half_rd, d_wtilde, oz);
+      if (d_l_lo && r_lo > 0) {
+        log_screen_sub(lr, d_l_lo, r_lo, d_wtilde, oz, d_z_lo);
+      } else {
+        log_screen(lr, d_vlo_half_rd, d_wtilde, oz);
+      }
       // Keep stock W-V for LR, and leave the V Pi W MR branch in its
       // original precision and accumulation order (including the low sign).
     } else if (!run_dyson) {
@@ -2902,12 +2967,24 @@ struct DysonAuxSolver {
     //     the Cholesky response even in the tail, accumulating logdet - trace at second order.
     //     Other inputs keep the original Cholesky gate and clipped spectral tail.
     if (run_dyson && is_drpa) {
-      const double* wt = d_wtilde;
-      const double* vl = d_v_lo;
-      parallel_for(device, nn, [=] __device__(i64 idx) { d_wc0[idx] = wt[idx] - vl[idx]; });
-      if (d_m_v_lo) {
-        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_wtilde, naux, 0.0, d_tmpp, naux, oz);
-        v7_gemm(device, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_lo, naux, oz);
+      if (scalar && d_l_lo && r_lo > 0 && d_z_lo) {
+        // Exact subspace form: W_tilde - V_sub = -V_sub Pi0 W_tilde = -(L_lo (L_lo^T (Pi0 Z_lo))) Z_lo^T.
+        v7_gemm(device, 'N', 'N', naux, r_lo, naux, 1.0, d_pi0, naux, d_z_lo, naux, 0.0, d_tmpp3, naux, oz);
+        v7_gemm(device, 'T', 'N', r_lo, r_lo, naux, 1.0, d_l_lo, naux, d_tmpp3, naux, 0.0, d_tmpp2, r_lo, oz);
+        v7_gemm(device, 'N', 'N', naux, r_lo, r_lo, 1.0, d_l_lo, naux, d_tmpp2, r_lo, 0.0, d_tmpp4, naux, oz);
+        v7_gemm(device, 'N', 'T', naux, naux, r_lo, -1.0, d_tmpp4, naux, d_z_lo, naux, 0.0, d_wc0, naux, oz);
+        symmetrize_cm(device, naux, d_wc0);
+        if (d_m_v_lo) {
+          v7_gemm(device, 'N', 'T', naux, naux, r_lo, -scale, d_tmpp3, naux, d_tmpp3, naux, 1.0, d_m_v_lo, naux, oz);
+        }
+      } else {
+        const double* wt = d_wtilde;
+        const double* vl = d_v_lo;
+        parallel_for(device, nn, [=] __device__(i64 idx) { d_wc0[idx] = wt[idx] - vl[idx]; });
+        if (d_m_v_lo) {
+          v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_wtilde, naux, 0.0, d_tmpp, naux, oz);
+          v7_gemm(device, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_lo, naux, oz);
+        }
       }
     }
 
@@ -2975,7 +3052,30 @@ struct DysonAuxSolver {
           double* d_wlog = (need_mag && w_dst1) ? w_dst1 : ar.alloc<double>(nn);
           // Z = V^{1/2} U^{-1}, W_log = Z Z^T. Form the response as V Pi0 W_log
           // instead of subtracting nearly equal screens in the high-frequency tail.
-          if (scalar && d_vh == d_vlo_half_rd && mr_beta == 2.0) {
+          const bool is_lo = (d_vh == d_vlo_half_rd);
+          const double* l_sub = is_lo ? d_l_lo : d_l_hi;
+          const int r_sub = is_lo ? r_lo : r_hi;
+          if (scalar && l_sub && r_sub > 0) {
+            double* z_sub = d_tmpp;
+            if (is_lo && mr_beta == 2.0 && d_z_lo) {
+              device.copy(d_wlog, d_wtilde, nn * sizeof(double));
+              z_sub = d_z_lo;
+            } else {
+              log_screen_sub(factor, l_sub, r_sub, d_wlog, oz_lr, z_sub);
+            }
+            // P_r = Pi0 @ Z_r (naux x r); Q_r = L^T @ P_r (r x r); VP_r = L @ Q_r (naux x r)
+            v7_gemm(device, 'N', 'N', naux, r_sub, naux, 1.0, d_pi0, naux, z_sub, naux, 0.0, d_tmpp3, naux, oz_lr);
+            v7_gemm(device, 'T', 'N', r_sub, r_sub, naux, 1.0, l_sub, naux, d_tmpp3, naux, 0.0, d_tmpp2, r_sub, oz_lr);
+            v7_gemm(device, 'N', 'N', naux, r_sub, r_sub, 1.0, l_sub, naux, d_tmpp2, r_sub, 0.0, d_tmpp4, naux, oz_lr);
+            v7_gemm(device, 'N', 'T', naux, naux, r_sub, neg_half_w, d_tmpp4, naux, z_sub, naux, 1.0, d_wc0, naux, oz_lr);
+            symmetrize_cm(device, naux, d_wc0);
+            if (d_mv_pos) {
+              v7_gemm(device, 'N', 'T', naux, naux, r_sub, neg_half_w * scale, d_tmpp3, naux, d_tmpp3, naux, 1.0,
+                      d_mv_pos, naux, oz_lr);
+            }
+            return;
+          }
+          if (scalar && is_lo && mr_beta == 2.0) {
             device.copy(d_wlog, d_wtilde, nn * sizeof(double));
           } else {
             log_screen(factor, d_vh, d_wlog, oz_lr);

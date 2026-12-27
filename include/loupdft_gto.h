@@ -912,6 +912,7 @@ int ldft_gto_v9_thc_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* c
                                  double* l1_ic, double* m_v_lo, double* m_v_hi, double* m_k_aux, double* l_j_aux,
                                  double* grad_df_ao, double* grad_df_aux, double* grad_thc_atoms, double* out_e,
                                  double* out_e_omega, double* out_de_dw, double mr_eta);
+int ldft_gto_set_nmr_fast_opts(ldft_gto* g, int f32_int3c, int f32_giao_xc, double v_rank_thr);
 #ifdef __cplusplus
 }
 #endif

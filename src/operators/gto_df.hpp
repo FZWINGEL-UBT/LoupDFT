@@ -334,6 +334,8 @@ class GtoDf {
   const HostBasis& auxiliary_host() const { return aux_h_; }
   const double* fitting_w() const { return w_; }
   const double* rys() const { return rys_; }
+  void set_f32_int3c(bool on) { f32_int3c_ = on; }
+  bool f32_int3c() const { return f32_int3c_; }
 
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
@@ -379,6 +381,7 @@ class GtoDf {
   bool bh_pinned_ = true;  // true iff bh_ was allocated with gpuMallocHost
   double* b_ = nullptr;    // packed: npair x naux (device part: npair x nd_)
   float* b_f32_ = nullptr; // optional device-resident FP32 copy (npair x naux) paired with FP64 pinned bh_
+  bool f32_int3c_ = false; // optional FP32 3-center Coulomb / GIAO integrals
   double* bcol(int p) const { return p < nd_ ? b_ + static_cast<i64>(p) * npair_ : bh_ + static_cast<i64>(p - nd_) * npair_; }
   // Host columns p0 .. p0 + pb - 1 (one unpack block, p0 >= nd_) staged on the device: returns the staged copy
   // (the main stream waits for its copy) and prefetches the next host block; release_block after the last use

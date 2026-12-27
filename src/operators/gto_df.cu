@@ -1210,7 +1210,7 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
     pt.mark("setup");
     // Only the direct path transforms the full square. Stored fits use pack_3c.
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x - c0 * sxc, 1, nco, sxc,
-               direct_, nsmall, omega_, triples.compact, cache);
+               direct_, nsmall, omega_, triples.compact, cache, f32_int3c_ && single_giao());
     pt.mark("int3c");
     int pb = 0;
     for (int s = s0; s < s1; ++s) pb += 2 * aux_h_.shells[s].l + 1;
@@ -1251,6 +1251,12 @@ void GtoDf::pack_exchange_raw(double* out) {
 void GtoDf::build_window(double a, double delta, double omega_x, double omega_f, double* w, double* scale) {
   const int n = naux_raw();
   const i64 nn = i64(n) * n;
+  if (a == 0.0 && delta == 0.0 && omega_x == 0.0 && omega_f == 0.0) {
+    // Reuse a precomputed (W_win, scale) from a sibling level with the identical auxiliary basis.
+    LDFT_REQUIRE(omega_ == 0. && !b_ && !direct_ && w && scale, "gto: invalid cached Coulomb window");
+    build(w, n);
+    return;
+  }
   LDFT_REQUIRE(omega_ == 0. && !b_ && !direct_ && a > 0. && a < 1. && delta < 0.
                && omega_x > 0. && omega_f > omega_x, "gto: invalid Coulomb window");
   {
@@ -2867,7 +2873,7 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
         if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
         pt.mark("setup");
         coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
-                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc, f32_int3c_ && single_giao());
       });
       pt.mark("int3c");
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
@@ -2887,7 +2893,8 @@ void GtoDf::giao_jk_pass(const double* co, int nocc, const double* d, const std:
             for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
           pt.mark("setup");
           coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc,
+                       f32_int3c_ && single_giao());
           pt.mark("int3c");
           panel.accumulate_fields(p0 + q0, qb, c0, x, sblk, vj, bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
           pt.mark("fields_j");
@@ -2996,7 +3003,7 @@ void GtoDf::giao_panels(const std::vector<double>& centres, double omega_, i64 w
         const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
         if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
         coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
-                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc, f32_int3c_ && single_giao());
       });
       for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
         const int qb = std::min(plan.pmax, pb - q0);
@@ -3014,7 +3021,8 @@ void GtoDf::giao_panels(const std::vector<double>& centres, double omega_, i64 w
           if (need_zero_x)
             for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
           coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+                       nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc,
+                       f32_int3c_ && single_giao());
           giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
                       bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
         }
@@ -3759,7 +3767,7 @@ void GtoDf::giao_k_mat_pass(const double* dm, const std::vector<double>& centres
         if (need_zero_x)
           for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
         coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+                     nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc, f32_int3c_ && single_giao());
         for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
           const int qb = std::min(plan.pmax, pb - q0);
           // giao_fields computes -0.5 [(R_mu - R_nu) x (mu r nu | P)]_x matching giao_k_mat sign.
@@ -3776,7 +3784,8 @@ void GtoDf::giao_k_mat_pass(const double* dm, const std::vector<double>& centres
             if (need_zero_x)
               for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
             coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc,
+                         f32_int3c_ && single_giao());
             giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
                         bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
           }
@@ -4143,7 +4152,7 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
           const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
           if (need_zero_x) dev_.zero(dst, 3 * sblk * sizeof(double));
           coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, dst, nco, c0, sblk,
-                       nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc);
+                       nsmall, omega_, triples.compact, nullptr, cache, 0, bc.sxc, f32_int3c_ && single_giao());
         });
         for (int q0 = 0; q0 < pb; q0 += plan.pmax) {
           const int qb = std::min(plan.pmax, pb - q0);
@@ -4161,7 +4170,8 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
             if (need_zero_x)
               for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, bc.sxc * cb * sizeof(double));
             coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc);
+                         nsmall, omega_, triples.compact, nullptr, cache, bc.pair_off, bc.sxc,
+                         f32_int3c_ && single_giao());
             giao_fields(dev_, orb_, aux_, p0 + q0, qb, c0, x, sblk, rn, nullptr, nullptr, fields, false, row_index_,
                         bc.b_sph0, bc.b_sph1, bc.pair_off, bc.sxc, false);
           }

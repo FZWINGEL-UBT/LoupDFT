@@ -62,11 +62,14 @@ struct ldft_gto {
   int v72_mr_mode_xc = 0;        // TenXC v7.2/v8: 0=legacy v7 signed omega_hi, 3=ring_diff, 4=log_rpa
   double v72_mr_beta = 1.0;      // TenXC v8: universal Log-RPA screening parameter mr_beta > 0
   double v72_mr_eta = 0.0;       // TenXC v9: per-fit quartic coupling, including all response calls
+  bool nmr_f32_int3c = false;    // optional FP32 3-center Coulomb / GIAO integrals
+  bool nmr_f32_giao_xc = false;  // optional FP32 SGEMM contractions in vxc_giao / fxc_giao
+  double nmr_v_rank_thr = 0.0;   // optional exact V_lo/V_hi eigenvalue rank cutoff (0 = full rank)
   gto::GtoXc xc_v7(double x, double c, double omega_x, double lo, double hi, double mr) const {
     LDFT_REQUIRE(v72_mr_mode_xc != gto::kV9MrLogRpa || (lo == 0.45 && hi == 2.60),
                  "gto_v9_xc: mr_eta requires omega_lo=0.45 and omega_hi=2.60");
     return {gto::kGtoSrR2ScanItyhV7, x, c, omega_x, lo, hi, mr, v72_x_sr2_scale, v72_omega_x2,
-            v72_mr_mode_xc, v72_mr_beta, v72_mr_eta, window_source};
+            v72_mr_mode_xc, v72_mr_beta, v72_mr_eta, window_source, nmr_f32_giao_xc};
   }
   gto::HostBasis orb;  // Cartesian offsets set
   double* d_mat = nullptr;  // nao x nao scratch (persistent)
@@ -3594,6 +3597,7 @@ int ldft_gto_v10_nmr_projected(ldft_gto* g, const double* co, int nocc, int ncor
     opts.mr_mode = gto::kMrLogRpa;
     opts.common_window = true;
     opts.projection = &projection;
+    opts.v_rank_thr = g->nmr_v_rank_thr;
     gto::v7_nmr_response_rks(*g->df, co, nocc, ncore, cv, nv, eo, ev, nullptr, nullptr, f1_oo, f1_vv,
                              nullptr, 0, om, wt, nq, opts, p0_oo, p0_vv, nullptr, p1_oo, p1_vv, nullptr,
                              nullptr, nullptr, energy, nullptr, e_omega, de_dw);
@@ -3644,9 +3648,20 @@ int ldft_gto_v9_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, 
     opts.mr_mode = mr_mode;
     opts.mr_eta = mr_eta;
     opts.common_window = g->window_source;
+    opts.v_rank_thr = g->nmr_v_rank_thr;
     gto::v7_nmr_response_rks(*g->df, co_full, nocc_full, ncore, cv, nvirt, eo_act, ev, b0_ia, b1_ia, f1_oo_act, f1_vv,
                              points, npoints, omegas, weights, nomega, opts, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1,
                              m_v_lo, m_v_hi, out_e, m_k_aux, out_e_omega, out_de_dw);
+  });
+}
+
+int ldft_gto_set_nmr_fast_opts(ldft_gto* g, int f32_int3c, int f32_giao_xc, double v_rank_thr) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(v_rank_thr >= 0.0 && v_rank_thr < 1.0, "gto_set_nmr_fast_opts: v_rank_thr must be in [0, 1)");
+    g->nmr_f32_int3c = (f32_int3c != 0);
+    g->nmr_f32_giao_xc = (f32_giao_xc != 0);
+    g->nmr_v_rank_thr = v_rank_thr;
+    if (g->df) g->df->set_f32_int3c(g->nmr_f32_int3c);
   });
 }
 
